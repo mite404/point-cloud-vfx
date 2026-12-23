@@ -4,6 +4,8 @@ import math
 import subprocess
 import sys
 from contextlib import closing
+from itertools import chain
+from typing import Literal, NamedTuple
 
 import cv2 as cv
 import numpy as np
@@ -13,6 +15,14 @@ ANALYSIS_WIDTH = 640
 # Allow only containers that can be decoded from the pinned descriptor. Even if a container
 # requests external data, the decoder can neither open a pathname nor connect to a network.
 INPUT = ["-protocol_whitelist", "fd", "-format_whitelist", "mov,matroska", "-i", "fd:"]
+
+
+class Fit(NamedTuple):
+    displacement: float
+    parallax: Literal["none", "localized", "distributed"]
+    zoom: bool
+    log_scale: float
+    wobble: bool
 
 
 def frame_times(source):
@@ -86,6 +96,28 @@ def video_frames(source):
             raise ValueError("Video decode failed")
 
 
+def residual_support(coherent, supported):
+    # ponytail: spaced image regions screen out one foreground patch; ruling out multiple
+    # moving objects would require identifying and tracking fixed scene features.
+    localized = False
+    for reference in coherent.values():
+        columns = {}
+        tolerance = max(2, np.linalg.norm(reference) * 0.45)
+        for (x, y), delta in coherent.items():
+            if np.linalg.norm(delta - reference) < tolerance:
+                columns.setdefault(x, set()).add(y)
+        if len(set().union(*columns.values())) >= 3:
+            localized = True
+            for left, rows in columns.items():
+                for right, other in columns.items():
+                    if left + 1 >= right:
+                        continue
+                    between = {y for x, y in supported if left < x < right and x not in columns}
+                    if len(rows & other & between) >= 2:
+                        return "distributed"
+    return "localized" if localized else "none"
+
+
 def fitted_motion(before, after, shape):
     points, descriptors = before
     next_points, next_descriptors = after
@@ -140,29 +172,68 @@ def fitted_motion(before, after, shape):
         for y in range(bent_rows[0] + 1, bent_rows[-1])
         if y not in bent_rows
     )
-    aligned = [(y, delta) for (_, y), delta in coherent.items()]
-    layered = any(
-        len(
-            {
-                y
-                for y, candidate in aligned
-                if np.linalg.norm(candidate - reference) < max(2, np.linalg.norm(reference) * 0.45)
-            }
-        )
-        >= 3
-        for reference in coherent.values()
-    )
     grid = np.float32([[[x * width, y * height] for y in (0.2, 0.5, 0.8) for x in (0.2, 0.5, 0.8)]])
     mapped = cv.perspectiveTransform(grid, model)[0]
     if not np.isfinite(mapped).all():
         return None
-    motion = np.median(np.linalg.norm(mapped - grid[0], axis=1))
+    displacement = float(np.median(np.linalg.norm(mapped - grid[0], axis=1)))
     horizontal = np.linalg.norm(mapped[[2, 5, 8]] - mapped[[0, 3, 6]], axis=1) / (0.6 * width)
     vertical = np.linalg.norm(mapped[[6, 7, 8]] - mapped[[0, 1, 2]], axis=1) / (0.6 * height)
     scale = np.r_[horizontal, vertical] - 1
     # Perspective alone can change scale; require similar scale changes across both axes.
-    zoom = (min(scale) > 0.025 or max(scale) < -0.025) and np.ptp(scale) < 0.045
-    return bool(layered and motion >= 2.0 and not row_bend), bool(zoom), bool(row_bend)
+    uniform = np.ptp(scale) < 0.045
+    zoom = uniform and (min(scale) > 0.025 or max(scale) < -0.025)
+    log_scale = (
+        math.log1p(float(np.median(scale)))
+        if uniform and (min(scale) > 0.005 or max(scale) < -0.005)
+        else 0.0
+    )
+    parallax = (
+        residual_support(coherent, supported) if displacement >= 2 and not row_bend else "none"
+    )
+    return Fit(displacement, parallax, bool(zoom), log_scale, row_bend)
+
+
+def scale_ranges(attempted):
+    zoom = set()
+    total = 0.0
+    start, last = 0, None
+    for (a, b), fit in attempted:
+        scale = fit.log_scale if fit else 0.0
+        if fit and fit.zoom:
+            zoom.add((a, b))
+        if not scale or a != last or total * scale < 0:
+            total, start = 0.0, a
+        total += scale
+        last = b
+        if abs(total) >= math.log(1.08):
+            zoom.add((start, b))
+    merged = []
+    for a, b in sorted(zoom):
+        if merged and merged[-1][1] >= a:
+            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def discontinuity(sift, before, previous, current, after, sharp):
+    previous_features = sift.detectAndCompute(previous, None)
+    current_features = sift.detectAndCompute(current, None)
+    jump = fitted_motion(previous_features, current_features, current.shape)
+    if jump is None:
+        return "cut" if sharp else "unknown"
+    if jump.displacement < max(current.shape) * 0.045:
+        return None
+
+    # A match across an edit can still be valid. A large jump between two still pairs is
+    # strong cut evidence; without those still pairs, an abrupt camera move is plausible.
+    if before is not None and after is not None:
+        left = fitted_motion(sift.detectAndCompute(before, None), previous_features, current.shape)
+        right = fitted_motion(current_features, sift.detectAndCompute(after, None), current.shape)
+        if left and right and max(left.displacement, right.displacement) <= 1:
+            return "cut"
+    return "unknown"
 
 
 def contact_sheet(tiles):
@@ -217,30 +288,30 @@ def measure(frames, times):
     unknown_cuts = []
     sample_indexes = set(np.round(np.linspace(0, len(times) - 1, min(len(times), 12))).astype(int))
     sift = cv.SIFT_create(nfeatures=900)
-    previous_gray = previous_thumb = previous_features = None
+    before = previous_gray = previous_thumb = previous_features = None
     anchor = 0
-    for index, (seconds, frame) in enumerate(zip(times, frames, strict=True)):
+    timed = zip(times, frames, strict=True)
+    current = next(timed)
+    for index, following in enumerate(chain(timed, [None])):
+        seconds, frame = current
+        current = following
         if index in sample_indexes:
             tiles.append((index, seconds, frame))
         gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
         scores.append((float(cv.Laplacian(gray, cv.CV_32F).var()), float(gray.std())))
         thumb = cv.resize(gray, (96, 64), interpolation=cv.INTER_AREA)
-        boundary = False
+        boundary = None
         # Fine texture can change abruptly even when downsampling leaves the same thumbnail.
         if index > 0 and (
             cv.absdiff(thumb, previous_thumb).mean() > 11
             or cv.absdiff(gray, previous_gray).mean() > 22
         ):
-            continuity = fitted_motion(
-                sift.detectAndCompute(previous_gray, None),
-                sift.detectAndCompute(gray, None),
-                gray.shape,
+            after = cv.cvtColor(following[1], cv.COLOR_BGR2GRAY) if following else None
+            boundary = discontinuity(
+                sift, before, previous_gray, gray, after, min(scores[-1][0], scores[-2][0]) > 18
             )
-            if continuity is None:
-                boundary = True
-                (cuts if min(scores[-1][0], scores[-2][0]) > 18 else unknown_cuts).append(
-                    (index - 1, index)
-                )
+            if boundary:
+                (cuts if boundary == "cut" else unknown_cuts).append((index - 1, index))
         if index == 0 or boundary:
             if anchor < index:
                 motion.append(((anchor, index - 1), None))
@@ -250,7 +321,7 @@ def measure(frames, times):
             features = sift.detectAndCompute(gray, None)
             motion.append(((anchor, index), fitted_motion(previous_features, features, gray.shape)))
             anchor, previous_features = index, features
-        previous_gray, previous_thumb = gray, thumb
+        before, previous_gray, previous_thumb = previous_gray, gray, thumb
     return tiles, cuts, unknown_cuts, scores, motion
 
 
@@ -267,9 +338,10 @@ def assess(source):
     )
     missing = [span for span, fit in attempted if fit is None]
     motion = [(span, fit) for span, fit in attempted if fit is not None]
-    layered = [span for span, fit in motion if fit[0]]
-    zoom = [span for span, fit in motion if fit[1]]
-    wobble = [span for span, fit in motion if fit[2]]
+    layered = [span for span, fit in motion if fit.parallax == "distributed"]
+    localized = [span for span, fit in motion if fit.parallax == "localized"]
+    zoom = scale_ranges(attempted)
+    wobble = [span for span, fit in motion if fit.wobble]
     spans = [span for span, _ in motion]
     enough = len(motion) >= 2 and not missing
     coverage = f"{len(motion)} of {len(attempted)} intervals fit a scene warp."
@@ -278,14 +350,14 @@ def assess(source):
         cut_finding = finding(
             "risk",
             cuts,
-            "Abrupt image change without matching scene geometry.",
+            "Abrupt scene change or an isolated framing jump between still frames.",
             "Make a new trim on one side of each cut. Assess that trim as a new shot.",
         )
     elif unknown_cuts or not enough:
         cut_finding = finding(
             "unknown",
             sorted(set(unknown_cuts + missing)) or whole,
-            "Too little matching detail to verify continuity.",
+            "An abrupt move or insufficient matching detail leaves continuity unverified.",
             "Check the source for edits. Use a single continuous trim.",
         )
     else:
@@ -308,7 +380,7 @@ def assess(source):
         zoom=finding(
             "risk" if zoom else "clear" if enough else "unknown",
             zoom or missing or spans or whole,
-            f"{len(zoom)} of {len(motion)} fitted intervals showed uniform image scaling. "
+            f"{len(zoom)} ranges showed abrupt or sustained uniform image scaling. "
             f"Lens zoom or camera motion can cause this. {coverage}",
             "Lock focal length and disable digital zoom. Check for a push-in or stabilization.",
         ),
@@ -328,7 +400,7 @@ def assess(source):
             "with scene motion.",
             "Check framing. Confirm shifting features belong to fixed objects at different depths.",
         )
-    elif enough and not layered and not wobble:
+    elif enough and not layered and not localized and not wobble:
         parallax = finding(
             "weak",
             spans,
@@ -339,8 +411,9 @@ def assess(source):
     else:
         parallax = finding(
             "unknown",
-            missing or layered or spans or whole,
-            f"Too little repeatable motion beyond the global warp, or possible wobble. {coverage}",
+            missing or sorted(layered + localized) or spans or whole,
+            "A single moving region, wobble or insufficient matches can explain the evidence. "
+            f"{coverage}",
             "Check for fixed detail at two depths. If it does not shift, reshoot.",
         )
     findings["parallax"] = parallax

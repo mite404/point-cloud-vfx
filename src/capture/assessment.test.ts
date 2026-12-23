@@ -48,6 +48,8 @@ test.each([
   ["pan", "reshoot", "weak", "clear", "Move the camera"],
   ["roll", "reshoot", "weak", "clear", "Move the camera"],
   ["zoom", "reshoot", "weak", "risk", "Move the camera"],
+  ["slow-zoom", "reshoot", "weak", "risk", "Move the camera"],
+  ["moving-subject-pan", "review", "unknown", "clear", "Check for fixed detail"],
   ["static", "reshoot", "weak", "clear", "Move the camera"],
   ["blank", "review", "unknown", "unknown", "Check for fixed detail"],
 ])(
@@ -95,6 +97,32 @@ test("finds a hard cut even when coarse luminance matches", async () => {
     const { report } = await assess(dir);
     expect(report.verdict).toBe("new-trim-required");
     expect(report.findings.cuts.ranges).toEqual([{ start: 22, end: 23 }]);
+  });
+}, 60_000);
+
+test.each([
+  ["framing-cut", "new-trim-required", "risk"],
+  ["rapid-pan", "review", "unknown"],
+])(
+  "assesses an abrupt same-scene jump in %s",
+  async (mode, verdict, status) => {
+    await withTake(mode, async (dir) => {
+      const { report } = await assess(dir);
+      expect(report.findings.cuts).toMatchObject({
+        status,
+        ranges: expect.arrayContaining([{ start: 22, end: 23 }]),
+      });
+      expect(report.verdict).toBe(verdict);
+    });
+  },
+  60_000,
+);
+
+test("does not accumulate small zooms across a cut", async () => {
+  await withTake("zoom-cut", async (dir) => {
+    const { report } = await assess(dir);
+    expect(report.verdict).toBe("new-trim-required");
+    expect(report.findings.zoom.status).not.toBe("risk");
   });
 }, 60_000);
 

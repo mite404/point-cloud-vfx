@@ -69,7 +69,7 @@ const managed = ".shot";
 const artifact = "result.json";
 const defaultTarget: Stage = "finish";
 const fixtureVersion = 2;
-const assessmentVersion = 2;
+const assessmentVersion = 3;
 const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const now = () => new Date().toISOString();

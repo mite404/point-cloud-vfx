@@ -27,15 +27,24 @@ def matched_luminance(seed):
 def render(path, mode):
     back, front, other = (texture(seed) for seed in (11, 47, 99))
     mask = np.zeros((HEIGHT, WIDTH), dtype=np.uint8)
-    mask[:, 25:175] = 255
+    if mode in {"arc", "arc-tail"}:
+        mask[:, 20:110] = 255
+        mask[:, 375:465] = 255
+    else:
+        mask[:, 25:175] = 255
     writer = cv.VideoWriter(path, cv.VideoWriter_fourcc(*"FFV1"), 24, (WIDTH, HEIGHT))
     assert writer.isOpened()
     x, y = np.meshgrid(np.arange(WIDTH, dtype=np.float32), np.arange(HEIGHT, dtype=np.float32))
     if mode == "matched-cut":
         back, other = (matched_luminance(seed) for seed in (63, 97))
-    for index in range(73 if mode == "arc-tail" else 49):
+    length = {"arc-tail": 73, "slow-zoom": 171, "zoom-cut": 102}.get(mode, 49)
+    for index in range(length):
         t = min(index, 48) / 48
-        angle = 0.13 * t if mode in {"arc", "arc-tail", "pan"} else 0.0
+        angle = 0.13 * t if mode in {"arc", "arc-tail", "pan", "moving-subject-pan"} else 0.0
+        if mode == "framing-cut":
+            angle = 0.18 if index >= 23 else 0.0
+        if mode == "rapid-pan":
+            angle = 0.35 * t + (0.18 if index >= 23 else 0.0)
         roll = t * np.deg2rad(45) if mode == "roll" else 0.0
         rotation = cv.Rodrigues(np.array([0, angle, roll]))[0]
         center = np.array([2.4 * np.sin(angle), 0, 2.4 * (1 - np.cos(angle))])
@@ -43,17 +52,23 @@ def render(path, mode):
         lens = K.copy()
         if mode == "zoom":
             lens[:2, :2] *= 1 + 0.33 * t
+        if mode in {"slow-zoom", "zoom-cut"}:
+            lens[:2, :2] *= 1.02 ** ((index % 51 if mode == "zoom-cut" else index) / 17)
 
         far_plane, near_plane = (
             lens @ (rotation + np.outer(translation, [0, 0, 1 / depth])) @ np.linalg.inv(K)
             for depth in (8, 2)
         )
         frame = cv.warpPerspective(back, far_plane, (WIDTH, HEIGHT))
+        if mode == "moving-subject-pan":
+            near_plane = near_plane @ np.array([[1, 0, 27 * index / 17], [0, 1, 0], [0, 0, 1]])
         near = cv.warpPerspective(front, near_plane, (WIDTH, HEIGHT))
         occupied = cv.warpPerspective(mask, near_plane, (WIDTH, HEIGHT)) > 127
         frame[occupied] = near[occupied]
         if mode == "cut" and index >= 23:
             frame = other
+        if mode == "zoom-cut" and index == 50:
+            back, front = other, texture(157)
         if mode == "matched-cut":
             frame = back if index < 23 else other
         if mode == "arc-tail" and index >= 35:
