@@ -4,8 +4,41 @@ The goal is to turn a moving shot into an editable Blender point cloud and film 
 a new angle. The original video guides appearance. The point render guides motion and layout.
 
 This repository contains the [seven-stage PRD](docs/point-cloud-prd.md),
-[source tutorial](docs/claude-point-cloud-mirror.md), [Blender notes](docs/blender-automation.md)
-and [reference stills](references/contact.jpg). The full video pipeline is not implemented.
+[source tutorial](docs/claude-point-cloud-mirror.md) and
+[Blender notes](docs/blender-automation.md). The full video pipeline is not implemented.
+
+## Video references
+
+- [MIRROR](https://www.youtube.com/watch?v=8ufp9DB_oOU) by Masaki Mizuno shows the 3D mirror
+  and camera moves that inspired this project.
+- [WAVE](https://www.youtube.com/watch?v=43h61QAXjpY) by Masaki Mizuno uses animated trajectories
+  to distort the city around the dancers.
+
+### MIRROR breakdown
+
+[Eight full-resolution stills](references/stills/) from the making-of video:
+
+| Point cloud | Finished shot |
+| --- | --- |
+| ![Gate rendered as points][gate] | ![Finished gate with two performers][gate-final] |
+| ![Mirrored walkway as points][points] | ![Walkway after Meridian and MiniMax H3][final] |
+
+| 3D reconstruction | Blender scene |
+| --- | --- |
+| ![Vista4D walkway and camera frame][walkway] | ![Shared mirror in Geometry Nodes][mirror] |
+
+| Frame dimensions and length | Padding and resizing |
+| --- | --- |
+| ![ComfyUI frame dimensions and length][length] | ![ComfyUI padding and resizing][padding] |
+
+[walkway]: references/stills/c171581c-Screenshot-2026-12-19-at-8.56.41-PM.png
+[mirror]: references/stills/1e85f1b5-Screenshot-2026-12-19-at-8.57.42-PM.png
+[gate]: references/stills/b102a94a-Screenshot-2026-12-19-at-8.56.57-PM.png
+[gate-final]: references/stills/52744124-Screenshot-2026-12-19-at-8.57.09-PM.png
+[points]: references/stills/5221c488-Screenshot-2026-12-19-at-8.58.16-PM.png
+[final]: references/stills/c4aaa3d6-Screenshot-2026-12-19-at-8.58.29-PM.png
+[length]: references/stills/9c5dbff8-Screenshot-2026-12-19-at-8.57.59-PM.png
+[padding]: references/stills/f6bbf29b-Screenshot-2026-12-19-at-8.58.49-PM.png
 
 ## Check the ComfyUI graph
 
