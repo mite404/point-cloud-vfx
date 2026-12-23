@@ -9,6 +9,7 @@
   },
   "scripts": {
     "prepare": "lefthook install",
+    "preflight": "bun scripts/preflight.ts",
     "snapshot:baku": "bun scripts/snapshot-baku.ts",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint --type-aware --type-check --deny-warnings src scripts && uv run ruff check",
