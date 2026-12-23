@@ -1,0 +1,17 @@
+pre-commit:
+  jobs:
+    - name: ruff
+      glob: "*.py"
+      run: uv run ruff check {staged_files} && uv run ruff format --check {staged_files}
+    - name: lint
+      glob: "*.ts"
+      run: bunx oxlint --type-aware {staged_files}
+    - name: format
+      glob: "*.{ts,yml}"
+      run: bunx prettier --check {staged_files}
+    - name: typecheck
+      glob: "{*.ts,**/*.ts,package.json,tsconfig.json,bun.lock}"
+      run: bun run typecheck
+    - name: fallow
+      glob: "{*.ts,**/*.ts,package.json}"
+      run: git diff --cached --no-ext-diff --unified=0 | bunx fallow audit --base HEAD --diff-stdin

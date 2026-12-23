@@ -1,0 +1,33 @@
+{
+  "name": "point-cloud-vfx",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.5.0",
+  "engines": {
+    "bun": "1.5.x",
+    "node": "26.15.1"
+  },
+  "scripts": {
+    "prepare": "lefthook install",
+    "snapshot:baku": "bun scripts/snapshot-baku.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint --type-aware --type-check --deny-warnings src scripts && uv run ruff check",
+    "format:check": "prettier --check \"{src,scripts}/**/*.ts\" \"*.yml\" \".github/**/*.yml\" && uv run ruff format --check",
+    "fallow": "fallow --ci",
+    "test": "bun test src",
+    "check": "bun run format:check && bun run lint && bun run typecheck && bun run fallow && CI=true bun run test"
+  },
+  "dependencies": {
+    "psychoscript": "0.21.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "1.5.0",
+    "fallow": "3.59.1",
+    "lefthook": "2.3.3",
+    "oxlint": "1.99.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "prettier": "3.10.3",
+    "typescript": "7.1.2"
+  }
+}

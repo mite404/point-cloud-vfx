@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Prepares a fresh orb: pinned Bun, Node, Python and Baku, then locked dependencies. Safe to rerun.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+bun_version="$(cat .bun-version)"
+bin="$HOME/.local/bin"
+mkdir -p "$bin"
+export PATH="$bin:$PATH"
+
+if [ "$(bun --version 2>/dev/null || true)" != "$bun_version" ]; then
+  curl -fsSL https://bun.sh/install | BUN_INSTALL="$HOME/.bun" bash -s "bun-v$bun_version"
+  ln -sf "$HOME/.bun/bin/bun" "$bin/bun"
+  ln -sf "$HOME/.bun/bin/bun" "$bin/bunx"
+fi
+node_version="$(cat .node-version)"
+if [ "$(node --version 2>/dev/null || true)" != "v$node_version" ]; then
+  curl -fsSL "https://nodejs.org/dist/v$node_version/node-v$node_version-linux-x64.tar.xz" |
+    tar -xJ -C "$HOME/.local" --strip-components=1
+fi
+uv sync --locked
+scripts/install-baku.sh
+bun install --frozen-lockfile

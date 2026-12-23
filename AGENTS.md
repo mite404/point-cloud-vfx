@@ -1,0 +1,22 @@
+# Agent instructions
+
+- Run `.agents/setup` once, then `bun run check` before every commit.
+- Use Bun as runtime and package manager, and uv for Python. Versions are pinned in `.bun-version`,
+  `.node-version` and `.python-version`.
+- Start each behaviour with a failing test. Prefer the live Baku tests over fakes for anything
+  Blender does.
+- Tickets are ETH-170 to ETH-191 in the Linear project point-cloud-vfx. The
+  [PRD](docs/point-cloud-prd.md) sets their order.
+- Ship by committing to `main` and pushing. No pull request is needed.
+- Never download model weights, upload footage or start paid compute without the owner's approval.
+
+## GitHub follow-ups in Amp
+
+- After every push, subscribe the working Amp thread to CI results for the exact pushed commit
+  and branch using `create_github_subscription` with `filter_kind: ci` and `automatic: true`.
+- Before handing back work, verify matching subscriptions exist and are active. Reuse equivalent
+  active subscriptions; do not treat a paused subscription as active. If subscription tools or
+  access are unavailable, report that CI feedback will not return automatically.
+- On CI failure, inspect the failed checks and logs, fix failures caused by your changes, and
+  subscribe to the new commit after pushing an authorized fix. A subscription grants no new
+  permission to push, merge, deploy, or change unrelated code.

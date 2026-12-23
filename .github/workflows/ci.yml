@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - uses: astral-sh/setup-uv@v7
+      - run: bun install --frozen-lockfile
+      - run: uv sync --locked
+      - name: Install headless Blender through Baku
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-6 libxext6 libsm6 libice6 libgl1 zstd
+          scripts/install-baku.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: bun run format:check
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun run fallow
+      - run: bun run test
+      - name: Check the Meridian graph
+        run: uv run python experiments/meridian/graph_probe.py
