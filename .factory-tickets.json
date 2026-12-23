@@ -14,5 +14,59 @@
       "Prove one image roundtrip",
       "Document the command"
     ]
+  },
+  {
+    "id": "F002-resumable-shot",
+    "brief": "Implement docs/feats/setup/F002-resumable-shot.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F001-readiness-preflight"
+    ],
+    "size": "large",
+    "risky": true,
+    "outcome": "One shot can be planned, run, inspected, cancelled and resumed safely",
+    "steps": [
+      "Record one shot manifest",
+      "Publish outputs atomically",
+      "Resume from verified input",
+      "Derive stale stages",
+      "Refuse unsafe requests",
+      "Bind spend approval"
+    ]
+  },
+  {
+    "id": "F003-capture-assessment",
+    "brief": "Implement docs/feats/prepare/F003-capture-assessment.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F002-resumable-shot"
+    ],
+    "size": "medium",
+    "risky": false,
+    "outcome": "Each take gets a numbered contact sheet and an actionable capture verdict",
+    "steps": [
+      "Number the contact sheet",
+      "Find cuts and blur",
+      "Separate zoom from translation",
+      "Report actionable findings",
+      "Keep the user override",
+      "Write the shooting checklist"
+    ]
+  },
+  {
+    "id": "F004-conform-plate",
+    "brief": "Implement docs/feats/prepare/F004-conform-plate.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F003-capture-assessment"
+    ],
+    "size": "medium",
+    "risky": true,
+    "outcome": "Working plate conforms to 24 fps with an invertible frame and lens map",
+    "steps": [
+      "Map output to source",
+      "Conform without speed change",
+      "Preserve master and audio",
+      "Record picture transforms",
+      "Invert the lens map",
+      "Prove 73 frames"
+    ]
   }
 ]
