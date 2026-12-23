@@ -40,12 +40,29 @@ This repository contains the [seven-stage PRD](docs/point-cloud-prd.md),
 [length]: references/stills/9c5dbff8-Screenshot-2026-12-19-at-8.57.59-PM.png
 [padding]: references/stills/f6bbf29b-Screenshot-2026-12-19-at-8.58.49-PM.png
 
+## Set up and check
+
+`.agents/setup` installs the pinned Bun, Node, Python and Baku versions, then the locked
+dependencies. Python stays on 3.13 because Blender 5.3 embeds it and `bpy` accepts no other
+version. Run every check with `bun run check`. The Blender tests need no GPU.
+
+## Script Blender through the contract
+
+[`runBakuScript`](src/baku/contract.ts) runs a Psychoscript program against a short list of
+[Baku] operations. Scripts can inspect the scene, duplicate a camera, change its lens and render
+capped previews. They cannot edit the solved camera, overwrite a file or run other code.
+
+The Zod schemas come from [`snapshot.json`](src/baku/snapshot.json), recorded from the installed
+Baku and Blender. After an upgrade, run `bun run snapshot:baku` and review the diff.
+
+[Baku]: https://github.com/anomalyco/baku
+
 ## Check the ComfyUI graph
 
-Run the static probe with Python 3.9 or later from the repository root.
+Run the static probe from the repository root.
 
 ```sh
-python3 experiments/meridian/graph_probe.py
+uv run python experiments/meridian/graph_probe.py
 ```
 
 The probe reads the [Meridian graph](experiments/meridian/graph.json) and adds a second output

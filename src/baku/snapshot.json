@@ -1,0 +1,1490 @@
+{
+  "baku": "ba 0.7.5 (9664773 2026-12-18)",
+  "blender": "5.3.0",
+  "tools": {
+    "camera_project": {
+      "input": {
+        "properties": {
+          "camera": {
+            "type": "string"
+          },
+          "exact": {
+            "type": "boolean"
+          },
+          "frame": {
+            "type": "integer"
+          },
+          "frame_end": {
+            "type": "integer"
+          },
+          "frame_start": {
+            "type": "integer"
+          },
+          "frame_step": {
+            "default": 1,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "include_children": {
+            "type": "boolean"
+          },
+          "limit": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_coverage": {
+            "default": 0,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "objects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "occlusion": {
+            "type": "boolean"
+          },
+          "occlusion_resolution": {
+            "default": 512,
+            "maximum": 4096,
+            "minimum": 16,
+            "type": "integer"
+          },
+          "per_frame": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "output": {
+        "anyOf": [
+          {
+            "properties": {
+              "camera": {
+                "type": "string"
+              },
+              "camera_info": {
+                "type": "object"
+              },
+              "cameras": {
+                "type": "array"
+              },
+              "candidates": {
+                "type": "integer"
+              },
+              "frame_count": {
+                "type": "integer"
+              },
+              "frame_end": {
+                "type": "integer"
+              },
+              "frame_start": {
+                "type": "integer"
+              },
+              "hint": {
+                "type": "string"
+              },
+              "objects": {
+                "type": "array"
+              },
+              "occlusion_buffer": {
+                "type": "array"
+              },
+              "per_frame": {
+                "type": "array"
+              },
+              "resolution": {
+                "type": "array"
+              },
+              "visible_count": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "camera",
+              "resolution",
+              "frame_start",
+              "frame_end",
+              "frame_count",
+              "objects"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "background": {
+                "const": true
+              },
+              "job_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "background",
+              "job_id"
+            ],
+            "type": "object"
+          }
+        ],
+        "type": "object"
+      }
+    },
+    "render_frame": {
+      "input": {
+        "properties": {
+          "attach": {
+            "description": "Full comparison, current view ≤512px, or numbers only",
+            "enum": [
+              "full",
+              "small",
+              "none"
+            ],
+            "type": "string"
+          },
+          "background": {
+            "type": "boolean"
+          },
+          "camera": {
+            "type": "string"
+          },
+          "device": {
+            "default": "AUTO",
+            "description": "Render device",
+            "enum": [
+              "AUTO",
+              "GPU",
+              "CPU"
+            ],
+            "type": "string"
+          },
+          "engine": {
+            "enum": [
+              "BLENDER_EEVEE",
+              "BLENDER_WORKBENCH",
+              "CYCLES"
+            ],
+            "type": "string"
+          },
+          "file_format": {
+            "enum": [
+              "PNG",
+              "JPEG",
+              "OPEN_EXR"
+            ],
+            "type": "string"
+          },
+          "film_transparent": {
+            "type": "boolean"
+          },
+          "frame": {
+            "type": "integer"
+          },
+          "height": {
+            "maximum": 65536,
+            "minimum": 4,
+            "type": "integer"
+          },
+          "job_name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "percentage": {
+            "maximum": 32767,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "preset": {
+            "default": "scene",
+            "description": "scene: the scene's settings; the others: small fast previews",
+            "enum": [
+              "scene",
+              "workbench",
+              "wireframe",
+              "eevee_fast",
+              "eevee_full"
+            ],
+            "type": "string"
+          },
+          "reference": {
+            "description": "Target image. reference.guide gives camera.fit, colour, lighting and local error cues; global and regions measure alignment",
+            "type": "string"
+          },
+          "samples": {
+            "maximum": 16777216,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "width": {
+            "maximum": 65536,
+            "minimum": 4,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "output": {
+        "anyOf": [
+          {
+            "properties": {
+              "bytes": {
+                "type": "integer"
+              },
+              "camera": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "camera_source": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "device": {
+                "type": "string"
+              },
+              "elapsed_ms": {
+                "type": "number"
+              },
+              "engine": {
+                "type": "string"
+              },
+              "file_format": {
+                "type": "string"
+              },
+              "first_render_in_session": {
+                "type": "boolean"
+              },
+              "frame": {
+                "type": "integer"
+              },
+              "gpu_slot": {
+                "type": "object"
+              },
+              "gpu_wait_ms": {
+                "type": "number"
+              },
+              "height": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              },
+              "preset": {
+                "type": "string"
+              },
+              "preview": {
+                "type": "object"
+              },
+              "reference": {
+                "type": "object"
+              },
+              "render_ms": {
+                "type": "number"
+              },
+              "samples": {
+                "type": "integer"
+              },
+              "simplify_subdiv": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "stats": {
+                "type": "object"
+              },
+              "warnings": {
+                "type": "array"
+              },
+              "width": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path",
+              "frame",
+              "width",
+              "height",
+              "bytes",
+              "render_ms",
+              "stats"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "background": {
+                "const": true
+              },
+              "job_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "background",
+              "job_id"
+            ],
+            "type": "object"
+          }
+        ],
+        "type": "object"
+      }
+    },
+    "scene_inspect": {
+      "input": {
+        "properties": {
+          "detail": {
+            "type": "boolean"
+          },
+          "include_bounds": {
+            "type": "boolean"
+          },
+          "limit": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name_prefix": {
+            "type": "string"
+          },
+          "type_filter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "output": {
+        "anyOf": [
+          {
+            "properties": {
+              "actions": {
+                "type": "array"
+              },
+              "actions_omitted": {
+                "type": "integer"
+              },
+              "anchors": {
+                "type": "array"
+              },
+              "anchors_omitted": {
+                "type": "integer"
+              },
+              "armatures": {
+                "type": "array"
+              },
+              "armatures_omitted": {
+                "type": "integer"
+              },
+              "camera": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "cameras": {
+                "type": "array"
+              },
+              "cameras_omitted": {
+                "type": "integer"
+              },
+              "collections": {
+                "type": "array"
+              },
+              "collections_omitted": {
+                "type": "integer"
+              },
+              "collections_unlinked": {
+                "type": "array"
+              },
+              "collections_unlinked_omitted": {
+                "type": "integer"
+              },
+              "counts": {
+                "type": "object"
+              },
+              "custom_props": {
+                "type": "array"
+              },
+              "custom_props_omitted": {
+                "type": "integer"
+              },
+              "engine": {
+                "type": "string"
+              },
+              "fps": {
+                "type": "integer"
+              },
+              "fps_base": {
+                "type": "number"
+              },
+              "frame_current": {
+                "type": "integer"
+              },
+              "frame_end": {
+                "type": "integer"
+              },
+              "frame_start": {
+                "type": "integer"
+              },
+              "libraries": {
+                "type": "array"
+              },
+              "libraries_omitted": {
+                "type": "integer"
+              },
+              "lights": {
+                "type": "array"
+              },
+              "lights_omitted": {
+                "type": "integer"
+              },
+              "markers": {
+                "type": "array"
+              },
+              "markers_omitted": {
+                "type": "integer"
+              },
+              "materials": {
+                "type": "array"
+              },
+              "materials_omitted": {
+                "type": "integer"
+              },
+              "modifiers": {
+                "type": "object"
+              },
+              "more": {
+                "type": "object"
+              },
+              "names_omitted": {
+                "type": "integer"
+              },
+              "objects": {
+                "type": "array"
+              },
+              "objects_omitted": {
+                "type": "integer"
+              },
+              "objects_total": {
+                "type": "integer"
+              },
+              "objects_unlinked": {
+                "type": "array"
+              },
+              "objects_unlinked_omitted": {
+                "type": "integer"
+              },
+              "output": {
+                "type": "object"
+              },
+              "parents": {
+                "type": "array"
+              },
+              "parents_omitted": {
+                "type": "integer"
+              },
+              "resolution": {
+                "type": "array"
+              },
+              "samples": {
+                "type": "integer"
+              },
+              "scene_name": {
+                "type": "string"
+              },
+              "shots": {
+                "type": "array"
+              },
+              "shots_omitted": {
+                "type": "integer"
+              },
+              "view_settings": {
+                "type": "object"
+              },
+              "world": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "scene_name",
+              "frame_current",
+              "frame_start",
+              "frame_end",
+              "fps",
+              "engine",
+              "resolution",
+              "samples"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "background": {
+                "const": true
+              },
+              "job_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "background",
+              "job_id"
+            ],
+            "type": "object"
+          }
+        ],
+        "type": "object"
+      }
+    },
+    "scene_object_inspect": {
+      "input": {
+        "properties": {
+          "bones": {
+            "type": "boolean"
+          },
+          "frame": {
+            "type": "integer"
+          },
+          "frames": {
+            "items": {
+              "type": "number"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "objects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "output": {
+        "anyOf": [
+          {
+            "properties": {
+              "constraints": {
+                "type": "array"
+              },
+              "custom_props": {
+                "type": "object"
+              },
+              "drivers": {
+                "type": "array"
+              },
+              "fcurves": {
+                "type": "array"
+              },
+              "frame": {
+                "type": "integer"
+              },
+              "frames": {
+                "type": "array"
+              },
+              "hide_render": {
+                "type": "boolean"
+              },
+              "hide_viewport": {
+                "type": "boolean"
+              },
+              "key_blocks": {
+                "type": "array"
+              },
+              "materials": {
+                "type": "array"
+              },
+              "mesh": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "modifiers": {
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "parent": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "transform": {
+                "type": "object"
+              },
+              "type": {
+                "type": "string"
+              },
+              "world_bbox": {
+                "type": "object"
+              },
+              "world_matrix": {
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          {
+            "properties": {
+              "background": {
+                "const": true
+              },
+              "job_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "background",
+              "job_id"
+            ],
+            "type": "object"
+          }
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "camera": [
+    {
+      "animatable": true,
+      "default": "PERSP",
+      "description": "Camera types",
+      "enum": [
+        "PERSP",
+        "ORTHO",
+        "PANO",
+        "CUSTOM"
+      ],
+      "inherited_from": null,
+      "name": "type",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "ENUM"
+    },
+    {
+      "animatable": true,
+      "default": "AUTO",
+      "description": "Method to fit image and field of view angle inside the sensor",
+      "enum": [
+        "AUTO",
+        "HORIZONTAL",
+        "VERTICAL"
+      ],
+      "inherited_from": null,
+      "name": "sensor_fit",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "ENUM"
+    },
+    {
+      "animatable": true,
+      "default": 0.5,
+      "description": "Opacity (alpha) of the darkened overlay in Camera view",
+      "hard_max": 1,
+      "hard_min": 0,
+      "inherited_from": null,
+      "name": "passepartout_alpha",
+      "readonly": false,
+      "required": false,
+      "soft_max": 1,
+      "soft_min": 0,
+      "subtype": "FACTOR",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": false,
+      "default": 0,
+      "description": "Camera lens horizontal field of view",
+      "hard_max": 3.016749143600464,
+      "hard_min": 0.006405358202755451,
+      "inherited_from": null,
+      "name": "angle_x",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.016749143600464,
+      "soft_min": 0.006405358202755451,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": false,
+      "default": 0,
+      "description": "Camera lens vertical field of view",
+      "hard_max": 3.016749143600464,
+      "hard_min": 0.006405358202755451,
+      "inherited_from": null,
+      "name": "angle_y",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.016749143600464,
+      "soft_min": 0.006405358202755451,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": false,
+      "default": 0.691150426864624,
+      "description": "Camera lens field of view",
+      "hard_max": 3.016749143600464,
+      "hard_min": 0.006405358202755451,
+      "inherited_from": null,
+      "name": "angle",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.016749143600464,
+      "soft_min": 0.006405358202755451,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 0.10000000149011612,
+      "description": "Camera near clipping distance",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": 9.999999974752427e-7,
+      "inherited_from": null,
+      "name": "clip_start",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.4028234663852886e+38,
+      "soft_min": 0.0010000000474974513,
+      "subtype": "DISTANCE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 1000,
+      "description": "Camera far clipping distance",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": 9.999999974752427e-7,
+      "inherited_from": null,
+      "name": "clip_end",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.4028234663852886e+38,
+      "soft_min": 0.0010000000474974513,
+      "subtype": "DISTANCE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 50,
+      "description": "Perspective Camera focal length value in millimeters",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": 1,
+      "inherited_from": null,
+      "name": "lens",
+      "readonly": false,
+      "required": false,
+      "soft_max": 5000,
+      "soft_min": 1,
+      "subtype": "DISTANCE_CAMERA",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 36,
+      "description": "Horizontal size of the image sensor area in millimeters",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": 1,
+      "inherited_from": null,
+      "name": "sensor_width",
+      "readonly": false,
+      "required": false,
+      "soft_max": 100,
+      "soft_min": 1,
+      "subtype": "DISTANCE_CAMERA",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 24,
+      "description": "Vertical size of the image sensor area in millimeters",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": 1,
+      "inherited_from": null,
+      "name": "sensor_height",
+      "readonly": false,
+      "required": false,
+      "soft_max": 100,
+      "soft_min": 1,
+      "subtype": "DISTANCE_CAMERA",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 6,
+      "description": "Orthographic Camera scale (similar to zoom)",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": 0,
+      "inherited_from": null,
+      "name": "ortho_scale",
+      "readonly": false,
+      "required": false,
+      "soft_max": 10000,
+      "soft_min": 0.0010000000474974513,
+      "subtype": "NONE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 1,
+      "description": "Apparent size of the Camera object in the 3D View",
+      "hard_max": 1000,
+      "hard_min": 0.009999999776482582,
+      "inherited_from": null,
+      "name": "display_size",
+      "readonly": false,
+      "required": false,
+      "soft_max": 100,
+      "soft_min": 0.009999999776482582,
+      "subtype": "DISTANCE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 0,
+      "description": "Camera horizontal shift",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "shift_x",
+      "readonly": false,
+      "required": false,
+      "soft_max": 2,
+      "soft_min": -2,
+      "subtype": "NONE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 0,
+      "description": "Camera vertical shift",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "shift_y",
+      "readonly": false,
+      "required": false,
+      "soft_max": 2,
+      "soft_min": -2,
+      "subtype": "NONE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": false,
+      "description": "",
+      "fixed_type": "CameraStereoData",
+      "inherited_from": null,
+      "name": "stereo",
+      "readonly": true,
+      "required": false,
+      "subtype": "NONE",
+      "type": "POINTER"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Display the clipping range and focus point on the camera",
+      "inherited_from": null,
+      "name": "show_limits",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Display a line from the Camera to indicate the mist area",
+      "inherited_from": null,
+      "name": "show_mist",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": true,
+      "description": "Show a darkened overlay outside the image area in Camera view",
+      "inherited_from": null,
+      "name": "show_passepartout",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Show TV title safe and action safe areas in Camera view",
+      "inherited_from": null,
+      "name": "show_safe_areas",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Show safe areas to fit content in a different aspect ratio",
+      "inherited_from": null,
+      "name": "show_safe_center",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Show the active Camera's name in Camera view",
+      "inherited_from": null,
+      "name": "show_name",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Show sensor size (film gate) in Camera view",
+      "inherited_from": null,
+      "name": "show_sensor",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Display reference images behind objects in the 3D View",
+      "inherited_from": null,
+      "name": "show_background_images",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": "MILLIMETERS",
+      "description": "Unit to edit lens in for the user interface",
+      "enum": [
+        "MILLIMETERS",
+        "FOV"
+      ],
+      "inherited_from": null,
+      "name": "lens_unit",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "ENUM"
+    },
+    {
+      "animatable": true,
+      "array_length": 4,
+      "default": [
+        0.5,
+        0.5,
+        0.5,
+        1
+      ],
+      "description": "Color and alpha for compositional guide overlays",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": 0,
+      "inherited_from": null,
+      "name": "composition_guide_color",
+      "readonly": false,
+      "required": false,
+      "soft_max": 1,
+      "soft_min": 0,
+      "subtype": "COLOR",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Display center composition guide inside the camera view",
+      "inherited_from": null,
+      "name": "show_composition_center",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Display diagonal center composition guide inside the camera view",
+      "inherited_from": null,
+      "name": "show_composition_center_diagonal",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Display rule of thirds composition guide inside the camera view",
+      "inherited_from": null,
+      "name": "show_composition_thirds",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Display golden ratio composition guide inside the camera view",
+      "inherited_from": null,
+      "name": "show_composition_golden",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Display golden triangle A composition guide inside the camera view",
+      "inherited_from": null,
+      "name": "show_composition_golden_tria_a",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Display golden triangle B composition guide inside the camera view",
+      "inherited_from": null,
+      "name": "show_composition_golden_tria_b",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Display harmony A composition guide inside the camera view",
+      "inherited_from": null,
+      "name": "show_composition_harmony_tri_a",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": false,
+      "description": "Display harmony B composition guide inside the camera view",
+      "inherited_from": null,
+      "name": "show_composition_harmony_tri_b",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "BOOLEAN"
+    },
+    {
+      "animatable": true,
+      "default": "FISHEYE_EQUISOLID",
+      "description": "Distortion to use for the calculation",
+      "enum": [
+        "EQUIRECTANGULAR",
+        "EQUIANGULAR_CUBEMAP_FACE",
+        "MIRRORBALL",
+        "FISHEYE_EQUIDISTANT",
+        "FISHEYE_EQUISOLID",
+        "FISHEYE_LENS_POLYNOMIAL",
+        "CENTRAL_CYLINDRICAL"
+      ],
+      "inherited_from": null,
+      "name": "panorama_type",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "ENUM"
+    },
+    {
+      "animatable": true,
+      "default": 3.1415927410125732,
+      "description": "Field of view for the fisheye lens",
+      "hard_max": 31.415925979614258,
+      "hard_min": 0.1745000034570694,
+      "inherited_from": null,
+      "name": "fisheye_fov",
+      "readonly": false,
+      "required": false,
+      "soft_max": 6.2831854820251465,
+      "soft_min": 0.1745000034570694,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 10.5,
+      "description": "Lens focal length (mm)",
+      "hard_max": 100,
+      "hard_min": 0.009999999776482582,
+      "inherited_from": null,
+      "name": "fisheye_lens",
+      "readonly": false,
+      "required": false,
+      "soft_max": 15,
+      "soft_min": 0.009999999776482582,
+      "subtype": "NONE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": -1.5707963705062866,
+      "description": "Minimum latitude (vertical angle) for the equirectangular lens",
+      "hard_max": 1.5707963705062866,
+      "hard_min": -1.5707963705062866,
+      "inherited_from": null,
+      "name": "latitude_min",
+      "readonly": false,
+      "required": false,
+      "soft_max": 1.5707963705062866,
+      "soft_min": -1.5707963705062866,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 1.5707963705062866,
+      "description": "Maximum latitude (vertical angle) for the equirectangular lens",
+      "hard_max": 1.5707963705062866,
+      "hard_min": -1.5707963705062866,
+      "inherited_from": null,
+      "name": "latitude_max",
+      "readonly": false,
+      "required": false,
+      "soft_max": 1.5707963705062866,
+      "soft_min": -1.5707963705062866,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": -3.1415927410125732,
+      "description": "Minimum longitude (horizontal angle) for the equirectangular lens",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "longitude_min",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.1415927410125732,
+      "soft_min": -3.1415927410125732,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 3.1415927410125732,
+      "description": "Maximum longitude (horizontal angle) for the equirectangular lens",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "longitude_max",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.1415927410125732,
+      "soft_min": -3.1415927410125732,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": -0.000011735100088117179,
+      "description": "Coefficient K0 of the lens polynomial",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "fisheye_polynomial_k0",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.4028234663852886e+38,
+      "soft_min": -3.4028234663852886e+38,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": -0.019988736137747765,
+      "description": "Coefficient K1 of the lens polynomial",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "fisheye_polynomial_k1",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.4028234663852886e+38,
+      "soft_min": -3.4028234663852886e+38,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": -0.0000033525000162626384,
+      "description": "Coefficient K2 of the lens polynomial",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "fisheye_polynomial_k2",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.4028234663852886e+38,
+      "soft_min": -3.4028234663852886e+38,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 0.000003099300101894187,
+      "description": "Coefficient K3 of the lens polynomial",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "fisheye_polynomial_k3",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.4028234663852886e+38,
+      "soft_min": -3.4028234663852886e+38,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": -2.6100000383166844e-8,
+      "description": "Coefficient K4 of the lens polynomial",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "fisheye_polynomial_k4",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.4028234663852886e+38,
+      "soft_min": -3.4028234663852886e+38,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": -3.1415927410125732,
+      "description": "Minimum Longitude value for the central cylindrical lens",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "central_cylindrical_range_u_min",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.1415927410125732,
+      "soft_min": -3.1415927410125732,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 3.1415927410125732,
+      "description": "Maximum Longitude value for the central cylindrical lens",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "central_cylindrical_range_u_max",
+      "readonly": false,
+      "required": false,
+      "soft_max": 3.1415927410125732,
+      "soft_min": -3.1415927410125732,
+      "subtype": "ANGLE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": -1,
+      "description": "Minimum Height value for the central cylindrical lens",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "central_cylindrical_range_v_min",
+      "readonly": false,
+      "required": false,
+      "soft_max": 10,
+      "soft_min": -10,
+      "subtype": "DISTANCE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 1,
+      "description": "Maximum Height value for the central cylindrical lens",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": -3.4028234663852886e+38,
+      "inherited_from": null,
+      "name": "central_cylindrical_range_v_max",
+      "readonly": false,
+      "required": false,
+      "soft_max": 10,
+      "soft_min": -10,
+      "subtype": "DISTANCE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": true,
+      "default": 1,
+      "description": "Radius of the virtual cylinder",
+      "hard_max": 3.4028234663852886e+38,
+      "hard_min": 0.000009999999747378752,
+      "inherited_from": null,
+      "name": "central_cylindrical_radius",
+      "readonly": false,
+      "required": false,
+      "soft_max": 10,
+      "soft_min": 0.000009999999747378752,
+      "subtype": "DISTANCE",
+      "type": "FLOAT"
+    },
+    {
+      "animatable": false,
+      "default": "",
+      "description": "Path to the shader defining the custom camera",
+      "inherited_from": null,
+      "name": "custom_filepath",
+      "readonly": false,
+      "required": false,
+      "subtype": "FILE_PATH",
+      "type": "STRING"
+    },
+    {
+      "animatable": false,
+      "description": "Shader defining the custom camera",
+      "fixed_type": "Text",
+      "inherited_from": null,
+      "name": "custom_shader",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "POINTER"
+    },
+    {
+      "animatable": true,
+      "default": "INTERNAL",
+      "description": "",
+      "enum": [
+        "INTERNAL",
+        "EXTERNAL"
+      ],
+      "inherited_from": null,
+      "name": "custom_mode",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "ENUM"
+    },
+    {
+      "animatable": false,
+      "default": "",
+      "description": "Compiled bytecode of the custom shader",
+      "inherited_from": null,
+      "name": "custom_bytecode",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "STRING"
+    },
+    {
+      "animatable": false,
+      "default": "",
+      "description": "Hash of the compiled bytecode of the custom shader, for quick equality checking",
+      "inherited_from": null,
+      "name": "custom_bytecode_hash",
+      "readonly": false,
+      "required": false,
+      "subtype": "NONE",
+      "type": "STRING"
+    },
+    {
+      "animatable": false,
+      "description": "",
+      "fixed_type": "CameraDOFSettings",
+      "inherited_from": null,
+      "name": "dof",
+      "readonly": true,
+      "required": false,
+      "subtype": "NONE",
+      "type": "POINTER"
+    },
+    {
+      "animatable": false,
+      "description": "List of background images",
+      "fixed_type": "CameraBackgroundImage",
+      "inherited_from": null,
+      "name": "background_images",
+      "readonly": true,
+      "required": false,
+      "subtype": "NONE",
+      "type": "COLLECTION"
+    },
+    {
+      "animatable": false,
+      "description": "Animation data for this data-block",
+      "fixed_type": "AnimData",
+      "inherited_from": null,
+      "name": "animation_data",
+      "readonly": true,
+      "required": false,
+      "subtype": "NONE",
+      "type": "POINTER"
+    },
+    {
+      "animatable": false,
+      "description": "Parameters for custom (OSL-based) cameras",
+      "fixed_type": "CyclesCustomCameraSettings",
+      "inherited_from": null,
+      "name": "cycles_custom",
+      "readonly": true,
+      "required": false,
+      "subtype": "NONE",
+      "type": "POINTER"
+    }
+  ]
+}

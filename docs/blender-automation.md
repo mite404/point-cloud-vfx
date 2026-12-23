@@ -5,8 +5,9 @@ combine those operations in Psychoscript. Keep permissions and spending controls
 
 For the [MIRROR tutorial](claude-point-cloud-mirror.md), an agent should be able to try five lenses
 on a duplicate camera without changing the original solve. RNA can tell us whether Blender permits
-a property change. Only the host knows whether the agent should make it. This is a proposed design,
-not a tested integration.
+a property change. Only the host knows whether the agent should make it. The camera
+and preview operations are implemented in [the contract](../src/baku/contract.ts) and tested against
+Blender 5.3. The rest of this note is a proposed design.
 
 ## One tool contract serves direct calls and scripts
 
