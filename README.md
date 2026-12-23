@@ -103,9 +103,10 @@ CPU orb report, version 1, recorded at `2026-12-23T07:14:14.005Z` for 73 frames:
 
 ## Plan and resume a local fixture shot
 
-The shot runner requires Linux with `/proc` and util-linux `flock`. It writes small JSON fixtures,
-without running Blender, processing video, contacting a provider or spending money. Run preflight
-separately to check the tools for future pipeline stages.
+The shot runner requires Linux with `/proc` and util-linux `flock`. The pipeline stages write
+small JSON fixtures without running Blender, contacting a provider or spending money. The optional
+`assess` target reads video locally using FFprobe and OpenCV. Run preflight separately to check
+the tools for future pipeline stages.
 
 Put a source clip and this `shot.json` in a shot directory, for example `shots/take-a/`:
 
@@ -143,6 +144,38 @@ fake dispatch reserves 800 cents for that exact input hash, even if it fails. A 
 new approval. An unknown attempt blocks further dispatches. This fixture runner has no provider
 reconciliation command. `SHOT_FIXTURE_RESULT=failed` or `unknown` lets you exercise those paths
 without a remote service.
+
+## Assess a take before reconstruction
+
+Prepare a shot directory as above with the exact continuous clip or exported trim to assess.
+Install FFprobe and run `uv sync --locked`, then run:
+
+```sh
+bun run shot run shots/take-a assess
+```
+
+Open `stages.assess.output` for the report and `contact-sheet.jpg` beside it. The sheet labels
+zero-based frame indexes and source presentation times in seconds. Finding ranges are inclusive.
+The report distinguishes a candidate for review, weak parallax that warrants a reshoot, an
+inconclusive result, and a cut that requires a new trim. It estimates image cues only. It does
+not solve a camera, calibrate a lens or estimate distance.
+
+To record a decision to accept a risk, add `assessmentOverrides` to `shot.json` while the runner
+is idle, then rerun `assess`. Each entry names a finding (`parallax`, `zoom`, `blur`, or
+`rollingShutter`), who accepted it, and why. The runner keeps the original verdict and publishes
+the decision alongside the findings. A detected cut cannot be overridden.
+
+```json
+{
+  "version": 1,
+  "source": "take.mov",
+  "assessmentOverrides": [
+    { "finding": "parallax", "who": "Camera operator", "why": "Use for a source preview only" }
+  ]
+}
+```
+
+Use the [shooting checklist](docs/shooting-checklist.md) when planning a replacement take.
 
 ## Script Blender through the contract
 
