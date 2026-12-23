@@ -3,32 +3,38 @@ import json
 import math
 import subprocess
 import sys
+from contextlib import closing
 
 import cv2 as cv
 import numpy as np
 
 SHEET = "contact-sheet.jpg"
 ANALYSIS_WIDTH = 640
+# Allow only containers that can be decoded from the pinned descriptor. Even if a container
+# requests external data, the decoder can neither open a pathname nor connect to a network.
+INPUT = ["-protocol_whitelist", "fd", "-format_whitelist", "mov,matroska", "-i", "fd:"]
 
 
 def frame_times(source):
-    probe = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_frames",
-            "-show_entries",
-            "frame=best_effort_timestamp_time",
-            "-of",
-            "json",
-            source,
-        ],
-        check=True,
-        capture_output=True,
-    )
+    with open(source, "rb") as media:
+        probe = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                *INPUT,
+                "-select_streams",
+                "V:0",
+                "-show_frames",
+                "-show_entries",
+                "frame=best_effort_timestamp_time",
+                "-of",
+                "json",
+            ],
+            stdin=media,
+            check=True,
+            capture_output=True,
+        )
     times = [
         float(frame["best_effort_timestamp_time"]) for frame in json.loads(probe.stdout)["frames"]
     ]
@@ -39,6 +45,45 @@ def frame_times(source):
     ):
         raise ValueError("Missing or unordered source timestamps")
     return times
+
+
+def video_frames(source):
+    limit = rf"min({ANALYSIS_WIDTH}\,iw):min({ANALYSIS_WIDTH}\,ih)"
+    with (
+        open(source, "rb") as media,
+        subprocess.Popen(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                *INPUT,
+                "-map",
+                "0:V:0",
+                "-fps_mode",
+                "passthrough",
+                "-vf",
+                f"scale={limit}:force_original_aspect_ratio=decrease",
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "ppm",
+                "-threads",
+                "1",
+                "pipe:1",
+            ],
+            stdin=media,
+            stdout=subprocess.PIPE,
+        ) as decoder,
+    ):
+        while signature := decoder.stdout.readline():
+            width, height = map(int, decoder.stdout.readline().split())
+            if signature != b"P6\n" or decoder.stdout.readline() != b"255\n":
+                raise ValueError("Unexpected decoded image format")
+            pixels = decoder.stdout.read(width * height * 3)
+            rgb = np.frombuffer(pixels, np.uint8).reshape(height, width, 3)
+            yield cv.cvtColor(rgb, cv.COLOR_RGB2BGR)
+        if decoder.wait():
+            raise ValueError("Video decode failed")
 
 
 def fitted_motion(before, after, shape):
@@ -112,8 +157,8 @@ def fitted_motion(before, after, shape):
     if not np.isfinite(mapped).all():
         return None
     motion = np.median(np.linalg.norm(mapped - grid[0], axis=1))
-    horizontal = (mapped[[2, 5, 8]] - mapped[[0, 3, 6]])[:, 0] / (0.6 * width)
-    vertical = (mapped[[6, 7, 8]] - mapped[[0, 1, 2]])[:, 1] / (0.6 * height)
+    horizontal = np.linalg.norm(mapped[[2, 5, 8]] - mapped[[0, 3, 6]], axis=1) / (0.6 * width)
+    vertical = np.linalg.norm(mapped[[6, 7, 8]] - mapped[[0, 1, 2]], axis=1) / (0.6 * height)
     scale = np.r_[horizontal, vertical] - 1
     # Perspective alone can change scale; require similar scale changes across both axes.
     zoom = (min(scale) > 0.025 or max(scale) < -0.025) and np.ptp(scale) < 0.045
@@ -167,77 +212,67 @@ def finding(status, ranges, evidence, action):
     )
 
 
-def measure(source, times):
+def measure(frames, times):
     tiles, cuts, scores, motion = [], [], [], []
     unknown_cuts = []
     sample_indexes = set(np.round(np.linspace(0, len(times) - 1, min(len(times), 12))).astype(int))
-    capture = cv.VideoCapture(source, cv.CAP_FFMPEG)
-    capture.set(cv.CAP_PROP_ORIENTATION_AUTO, 1)
     sift = cv.SIFT_create(nfeatures=900)
     previous_gray = previous_thumb = previous_features = None
     anchor = 0
-    try:
-        for index, seconds in enumerate(times):
-            ok, frame = capture.read()
-            if not ok:
-                raise ValueError(f"Could not decode source frame {index}")
-            h, w = frame.shape[:2]
-            scale = min(1, ANALYSIS_WIDTH / max(w, h))
-            frame = cv.resize(
-                frame,
-                (max(1, round(w * scale)), max(1, round(h * scale))),
-                interpolation=cv.INTER_AREA,
+    for index, (seconds, frame) in enumerate(zip(times, frames, strict=True)):
+        if index in sample_indexes:
+            tiles.append((index, seconds, frame))
+        gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+        scores.append((float(cv.Laplacian(gray, cv.CV_32F).var()), float(gray.std())))
+        thumb = cv.resize(gray, (96, 64), interpolation=cv.INTER_AREA)
+        boundary = False
+        # Fine texture can change abruptly even when downsampling leaves the same thumbnail.
+        if index > 0 and (
+            cv.absdiff(thumb, previous_thumb).mean() > 11
+            or cv.absdiff(gray, previous_gray).mean() > 22
+        ):
+            continuity = fitted_motion(
+                sift.detectAndCompute(previous_gray, None),
+                sift.detectAndCompute(gray, None),
+                gray.shape,
             )
-            if index in sample_indexes:
-                tiles.append((index, seconds, frame))
-            gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
-            scores.append((float(cv.Laplacian(gray, cv.CV_32F).var()), float(gray.std())))
-            thumb = cv.resize(gray, (96, 64), interpolation=cv.INTER_AREA)
-            boundary = False
-            if index > 0 and cv.absdiff(thumb, previous_thumb).mean() > 11:
-                continuity = fitted_motion(
-                    sift.detectAndCompute(previous_gray, None),
-                    sift.detectAndCompute(gray, None),
-                    gray.shape,
+            if continuity is None:
+                boundary = True
+                (cuts if min(scores[-1][0], scores[-2][0]) > 18 else unknown_cuts).append(
+                    (index - 1, index)
                 )
-                if continuity is None:
-                    boundary = True
-                    if min(scores[-1][0], scores[-2][0]) > 18:
-                        cuts.append((index - 1, index))
-                    else:
-                        unknown_cuts.append((index - 1, index))
-            if index == 0 or boundary:
-                anchor = index
-                previous_features = sift.detectAndCompute(gray, None)
-            elif seconds - times[anchor] >= 0.68 or index == len(times) - 1:
-                features = sift.detectAndCompute(gray, None)
-                fit = fitted_motion(previous_features, features, gray.shape)
-                if fit is not None:
-                    motion.append(((anchor, index), fit))
-                anchor, previous_features = index, features
-            previous_gray, previous_thumb = gray, thumb
-        if capture.read()[0]:
-            raise ValueError("Decoder and timestamp frame counts disagree")
-    finally:
-        capture.release()
+        if index == 0 or boundary:
+            if anchor < index:
+                motion.append(((anchor, index - 1), None))
+            anchor = index
+            previous_features = sift.detectAndCompute(gray, None)
+        elif seconds - times[anchor] >= 0.68 or index == len(times) - 1:
+            features = sift.detectAndCompute(gray, None)
+            motion.append(((anchor, index), fitted_motion(previous_features, features, gray.shape)))
+            anchor, previous_features = index, features
+        previous_gray, previous_thumb = gray, thumb
     return tiles, cuts, unknown_cuts, scores, motion
 
 
 def assess(source):
     cv.setNumThreads(1)
     times = frame_times(source)
-    tiles, cuts, unknown_cuts, scores, motion = measure(source, times)
+    with closing(video_frames(source)) as frames:
+        tiles, cuts, unknown_cuts, scores, attempted = measure(frames, times)
     whole = [(0, len(times) - 1)]
     sharpness, contrast = np.array(scores).T
     typical = np.percentile(sharpness, 80)
     blurred = contiguous(
         np.flatnonzero((contrast > 9) & (sharpness < max(8, typical * 0.3))).tolist()
     )
+    missing = [span for span, fit in attempted if fit is None]
+    motion = [(span, fit) for span, fit in attempted if fit is not None]
     layered = [span for span, fit in motion if fit[0]]
     zoom = [span for span, fit in motion if fit[1]]
     wobble = [span for span, fit in motion if fit[2]]
     spans = [span for span, _ in motion]
-    enough = len(motion) >= 2
+    enough = len(motion) >= 2 and not missing
+    coverage = f"{len(motion)} of {len(attempted)} intervals fit a scene warp."
     blurred_count = sum(b - a + 1 for a, b in blurred)
     if cuts:
         cut_finding = finding(
@@ -249,7 +284,7 @@ def assess(source):
     elif unknown_cuts or not enough:
         cut_finding = finding(
             "unknown",
-            unknown_cuts or whole,
+            sorted(set(unknown_cuts + missing)) or whole,
             "Too little matching detail to verify continuity.",
             "Check the source for edits. Use a single continuous trim.",
         )
@@ -272,20 +307,20 @@ def assess(source):
         ),
         zoom=finding(
             "risk" if zoom else "clear" if enough else "unknown",
-            zoom or spans or whole,
+            zoom or missing or spans or whole,
             f"{len(zoom)} of {len(motion)} fitted intervals showed uniform image scaling. "
-            "Lens zoom or camera motion can cause this.",
+            f"Lens zoom or camera motion can cause this. {coverage}",
             "Lock focal length and disable digital zoom. Check for a push-in or stabilization.",
         ),
         rollingShutter=finding(
             "risk" if len(wobble) >= 2 else "unknown" if wobble or not enough else "clear",
-            wobble or spans or whole,
+            wobble or missing or spans or whole,
             f"{len(wobble)} of {len(motion)} fitted intervals showed broad horizontal shifts "
-            "that changed by row. This cue does not measure sensor readout.",
+            f"that changed by row. This cue does not measure sensor readout. {coverage}",
             "Repeat the move more slowly if edges wobble. Review vertical lines at full size.",
         ),
     )
-    if len(layered) >= 2 and not wobble:
+    if enough and len(layered) >= 2 and not wobble:
         parallax = finding(
             "pass",
             layered,
@@ -304,8 +339,8 @@ def assess(source):
     else:
         parallax = finding(
             "unknown",
-            layered or spans or whole,
-            "Too little repeatable local motion beyond the global warp, or possible wobble.",
+            missing or layered or spans or whole,
+            f"Too little repeatable motion beyond the global warp, or possible wobble. {coverage}",
             "Check for fixed detail at two depths. If it does not shift, reshoot.",
         )
     findings["parallax"] = parallax
@@ -321,6 +356,7 @@ def assess(source):
     return dict(
         verdict=verdict,
         findings=findings,
+        unmeasuredMotion=[dict(start=a, end=b) for a, b in missing],
         contactSheet=dict(file=SHEET, frames=[dict(index=i, seconds=t) for i, t, _ in tiles]),
     ), contact_sheet(tiles)
 

@@ -14,9 +14,10 @@ export const assessmentOverrides = z.array(
   }),
 );
 
+const frameRange = z.object({ start: z.int().nonnegative(), end: z.int().nonnegative() });
 const finding = z.object({
   status: z.enum(["risk", "clear", "unknown", "pass", "weak"]),
-  ranges: z.array(z.object({ start: z.int().nonnegative(), end: z.int().nonnegative() })).min(1),
+  ranges: z.array(frameRange).min(1),
   evidence: z.string(),
   action: z.string(),
 });
@@ -30,6 +31,7 @@ const analysis = z.object({
       rollingShutter: finding,
       parallax: finding,
     }),
+    unmeasuredMotion: z.array(frameRange),
     contactSheet: z.object({
       file: z.literal(contactSheet),
       frames: z.array(z.object({ index: z.int().nonnegative(), seconds: z.number() })).min(1),
@@ -54,7 +56,7 @@ export async function assessCapture(source: string) {
     300_000,
   ).catch((cause: unknown) => {
     throw new Error(
-      "Capture assessment failed. Check that FFprobe is installed and the take is a readable video.",
+      "Capture assessment failed. Use a readable, self-contained MP4, MOV or Matroska video and check that FFmpeg and FFprobe support fd: input.",
       { cause },
     );
   });

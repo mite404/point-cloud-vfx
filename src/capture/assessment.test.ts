@@ -46,6 +46,7 @@ async function assess(dir: string, command = "run") {
 test.each([
   ["arc", "candidate", "pass", "clear", "Check framing"],
   ["pan", "reshoot", "weak", "clear", "Move the camera"],
+  ["roll", "reshoot", "weak", "clear", "Move the camera"],
   ["zoom", "reshoot", "weak", "risk", "Move the camera"],
   ["static", "reshoot", "weak", "clear", "Move the camera"],
   ["blank", "review", "unknown", "unknown", "Check for fixed detail"],
@@ -87,6 +88,41 @@ test("a hard cut between sampled thumbnails requires a new trim and cannot be ov
     );
     await expect(runShotCommand(["run", dir, "assess"])).rejects.toThrow(/assessmentOverrides/);
   });
+}, 60_000);
+
+test("finds a hard cut even when coarse luminance matches", async () => {
+  await withTake("matched-cut", async (dir) => {
+    const { report } = await assess(dir);
+    expect(report.verdict).toBe("new-trim-required");
+    expect(report.findings.cuts.ranges).toEqual([{ start: 22, end: 23 }]);
+  });
+}, 60_000);
+
+test("a trackable arc cannot qualify an unmeasured tail", async () => {
+  await withTake("arc-tail", async (dir) => {
+    const { report } = await assess(dir);
+    expect(report.verdict).toBe("review");
+    expect(report.findings.zoom).toMatchObject({
+      status: "unknown",
+      ranges: expect.arrayContaining([expect.objectContaining({ end: 72 })]),
+    });
+    expect(report.unmeasuredMotion).toContainEqual({ start: 69, end: 72 });
+    expect(report.findings.rollingShutter.status).toBe("unknown");
+    expect(report.findings.parallax.status).toBe("unknown");
+  });
+}, 60_000);
+
+test("requires a self-contained video container and publishes nothing for a playlist", async () => {
+  await mkdir(scratch, { recursive: true });
+  const dir = await mkdtemp(join(scratch, "capture-container-"));
+  try {
+    await Bun.write(join(dir, "take.mp4"), "ffconcat version 1.0\n# Empty playlist\n");
+    await Bun.write(join(dir, "shot.json"), JSON.stringify({ version: 1, source: "take.mp4" }));
+    await expect(runShotCommand(["run", dir, "assess"])).rejects.toThrow(/self-contained/);
+    expect((await assessmentStage(dir, "status")).state).toBe("pending");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 }, 60_000);
 
 test.each([

@@ -105,8 +105,8 @@ CPU orb report, version 1, recorded at `2026-12-23T07:14:14.005Z` for 73 frames:
 
 The shot runner requires Linux with `/proc` and util-linux `flock`. The pipeline stages write
 small JSON fixtures without running Blender, contacting a provider or spending money. The optional
-`assess` target reads video locally using FFprobe and OpenCV. Run preflight separately to check
-the tools for future pipeline stages.
+`assess` target reads video locally using FFmpeg, FFprobe and OpenCV. Run preflight separately to
+check the tools for future pipeline stages.
 
 Put a source clip and this `shot.json` in a shot directory, for example `shots/take-a/`:
 
@@ -148,7 +148,8 @@ without a remote service.
 ## Assess a take before reconstruction
 
 Prepare a shot directory as above with the exact continuous clip or exported trim to assess.
-Install FFprobe and run `uv sync --locked`, then run:
+Use a self-contained MP4, MOV or Matroska video. Playlists and external tracks are unsupported.
+Install FFmpeg and FFprobe with `fd:` input support and run `uv sync --locked`, then run:
 
 ```sh
 bun run shot run shots/take-a assess
@@ -156,6 +157,7 @@ bun run shot run shots/take-a assess
 
 Open `stages.assess.output` for the report and `contact-sheet.jpg` beside it. The sheet labels
 zero-based frame indexes and source presentation times in seconds. Finding ranges are inclusive.
+`unmeasuredMotion` lists intervals where the tool could not fit scene motion.
 The report distinguishes a candidate for review, weak parallax that warrants a reshoot, an
 inconclusive result, and a cut that requires a new trim. It estimates image cues only. It does
 not solve a camera, calibrate a lens or estimate distance.

@@ -16,6 +16,14 @@ def texture(seed):
     return canvas
 
 
+def matched_luminance(seed):
+    rng = np.random.default_rng(seed)
+    tile = np.array([48] * 12 + [128] + [208] * 12, dtype=np.uint8)
+    cells = rng.permuted(np.broadcast_to(tile, (64, 96, 25)), axis=2)
+    gray = cells.reshape(64, 96, 5, 5).transpose(0, 2, 1, 3).reshape(HEIGHT, WIDTH)
+    return cv.cvtColor(gray, cv.COLOR_GRAY2BGR)
+
+
 def render(path, mode):
     back, front, other = (texture(seed) for seed in (11, 47, 99))
     mask = np.zeros((HEIGHT, WIDTH), dtype=np.uint8)
@@ -23,12 +31,15 @@ def render(path, mode):
     writer = cv.VideoWriter(path, cv.VideoWriter_fourcc(*"FFV1"), 24, (WIDTH, HEIGHT))
     assert writer.isOpened()
     x, y = np.meshgrid(np.arange(WIDTH, dtype=np.float32), np.arange(HEIGHT, dtype=np.float32))
-    for index in range(49):
-        t = index / 48
-        angle = 0.13 * t if mode in {"arc", "pan"} else 0.0
-        rotation = cv.Rodrigues(np.array([0, angle, 0]))[0]
+    if mode == "matched-cut":
+        back, other = (matched_luminance(seed) for seed in (63, 97))
+    for index in range(73 if mode == "arc-tail" else 49):
+        t = min(index, 48) / 48
+        angle = 0.13 * t if mode in {"arc", "arc-tail", "pan"} else 0.0
+        roll = t * np.deg2rad(45) if mode == "roll" else 0.0
+        rotation = cv.Rodrigues(np.array([0, angle, roll]))[0]
         center = np.array([2.4 * np.sin(angle), 0, 2.4 * (1 - np.cos(angle))])
-        translation = -rotation @ center if mode == "arc" else np.zeros(3)
+        translation = -rotation @ center if mode in {"arc", "arc-tail"} else np.zeros(3)
         lens = K.copy()
         if mode == "zoom":
             lens[:2, :2] *= 1 + 0.33 * t
@@ -43,6 +54,10 @@ def render(path, mode):
         frame[occupied] = near[occupied]
         if mode == "cut" and index >= 23:
             frame = other
+        if mode == "matched-cut":
+            frame = back if index < 23 else other
+        if mode == "arc-tail" and index >= 35:
+            frame = cv.addWeighted(cv.GaussianBlur(frame, (101, 101), 30), 0.25, frame, 0, 55)
         if mode == "blur" and 17 <= index <= 27:
             frame = cv.GaussianBlur(frame, (29, 29), 8)
         if mode == "wobble":
