@@ -46,6 +46,10 @@ This repository contains the [seven-stage PRD](docs/point-cloud-prd.md),
 dependencies. Python stays on 3.13 because Blender 5.3 embeds it and `bpy` accepts no other
 version. Run every check with `bun run check`. The Blender tests need no GPU.
 
+`scripts/fetch-clips.sh` downloads two test takes of one dancer into `shots/source/`. Take A is a
+6.5 second wide shot with a slow push-in. Take B is an 8 second locked-off shot. Take B has no
+camera parallax, so it cannot test a camera solve.
+
 ## Script Blender through the contract
 
 [`runBakuScript`](src/baku/contract.ts) runs a Psychoscript program against a short list of

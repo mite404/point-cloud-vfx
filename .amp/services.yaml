@@ -1,0 +1,8 @@
+services:
+  factory-dashboard:
+    command: bun .amp/factory/dashboard.js --repo .
+    port: 4310
+    health: /api/status
+    portal:
+      title: Factory dashboard
+      description: Read-only factory status served on the API origin.

@@ -21,3 +21,5 @@ fi
 uv sync --locked
 scripts/install-baku.sh
 bun install --frozen-lockfile
+# Only the thread that runs the factory needs its plugin, so a failure here must not block an orb.
+scripts/install-factory.sh || echo "warning: software factory not installed" >&2

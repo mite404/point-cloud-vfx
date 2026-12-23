@@ -7,6 +7,9 @@
   Blender does.
 - Tickets are ETH-170 to ETH-191 in the Linear project point-cloud-vfx. The
   [PRD](docs/point-cloud-prd.md) sets their order.
+- The software factory implements tickets. Its settings are in `factory/config/`, its queue in
+  `.factory-tickets.json` and its ticket files in `docs/feats/`. It runs one worker, then a cold
+  review.
 - Ship by committing to `main` and pushing. No pull request is needed.
 - Never download model weights, upload footage or start paid compute without the owner's approval.
 

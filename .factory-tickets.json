@@ -1,0 +1,18 @@
+[
+  {
+    "id": "F001-readiness-preflight",
+    "brief": "Implement docs/feats/setup/F001-readiness-preflight.md. Work test first: commit no behaviour whose test you did not see fail. A real CPU ComfyUI runs at http://127.0.0.1:8188 in this orb. Never download model weights.",
+    "after": [],
+    "size": "medium",
+    "risky": true,
+    "outcome": "Readiness report separates preview, reconstruction, generation and finishing",
+    "steps": [
+      "Report blocked stages separately",
+      "Probe local tools safely",
+      "Check model permission first",
+      "Compare ComfyUI node schemas",
+      "Prove one image roundtrip",
+      "Document the command"
+    ]
+  }
+]

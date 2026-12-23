@@ -1,0 +1,21 @@
+version: 1
+capacity: 1
+mode: bug-finding
+prd: docs/point-cloud-prd.md
+tickets: .factory-tickets.json
+scope:
+  - src/
+  - scripts/
+  - docs/
+  - README.md
+  - package.json
+  - bun.lock
+  - pyproject.toml
+  - uv.lock
+  - .fallowrc.json
+verify: bun run check
+permissions:
+  execute: true
+  publish: false
+  externalTickets: false
+bookkeepingSHA256: 0eae7cf69282e827b1227166f2e32cee3560f2f3e65b3f1f2faf6fb83d3b4c5b

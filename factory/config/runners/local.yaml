@@ -1,0 +1,2 @@
+setup: bun install --frozen-lockfile && uv sync --locked
+setupTimeoutMs: 120000
