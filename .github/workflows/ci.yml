@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -28,10 +29,10 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - run: bun install --frozen-lockfile
       - run: uv sync --locked
-      - name: Install headless Blender through Baku
+      - name: Install FFmpeg and headless Blender through Baku
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-6 libxext6 libsm6 libice6 libgl1 zstd
+          sudo apt-get install -y libx11-6 libxext6 libsm6 libice6 libgl1 zstd ffmpeg
           scripts/install-baku.sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: bun run format:check
