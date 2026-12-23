@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "@anomaly/tear": "^0.4.0",
+    "zod": "^4.6.7"
+  }
+}

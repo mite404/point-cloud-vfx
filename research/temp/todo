@@ -1,0 +1,6 @@
+Read the Principles section in full.
+Blocking first steps. Verify Claude order and actual graph.
+Independent workstreams. Check director statements and Linear destination separately.
+Shared mutable state. One Linear parent, sequential creation and readback.
+Smallest safe decomposition. One writer, seven stage groups. No implementation PRs requested.
+Review evidence, publish PRD, file tickets, reconcile stage coverage.
