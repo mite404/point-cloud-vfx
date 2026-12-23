@@ -68,5 +68,59 @@
       "Invert the lens map",
       "Prove 73 frames"
     ]
+  },
+  {
+    "id": "F005-depth-camera-solve",
+    "brief": "Implement docs/feats/reconstruct/F005-depth-camera-solve.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F004-conform-plate"
+    ],
+    "size": "medium",
+    "risky": true,
+    "outcome": "Every plate frame has checked depth, a camera pose and a recorded pixel transform",
+    "steps": [
+      "Gate the solve",
+      "Pass every setting",
+      "Account for every frame",
+      "Reject bad geometry",
+      "Record pixel transforms",
+      "Keep failed evidence"
+    ]
+  },
+  {
+    "id": "F006-editable-masks",
+    "brief": "Implement docs/feats/reconstruct/F006-editable-masks.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F005-depth-camera-solve"
+    ],
+    "size": "medium",
+    "risky": false,
+    "outcome": "Subject and sky masks can be corrected by hand without repeating the solve",
+    "steps": [
+      "Import complete mattes",
+      "Generate missing masks",
+      "Replace corrected frames",
+      "Reject mismatched masks",
+      "Draw edge overlays",
+      "Keep the solve untouched"
+    ]
+  },
+  {
+    "id": "F007-coloured-point-cloud",
+    "brief": "Implement docs/feats/reconstruct/F007-coloured-point-cloud.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F006-editable-masks"
+    ],
+    "size": "large",
+    "risky": true,
+    "outcome": "One clean coloured set and per-frame subject points project back within half a pixel",
+    "steps": [
+      "Unproject known points",
+      "Drop unusable pixels",
+      "Separate the subject",
+      "Merge the set",
+      "Colour from the plate",
+      "Measure both densities"
+    ]
   }
 ]
