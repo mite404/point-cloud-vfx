@@ -50,6 +50,57 @@ version. Run every check with `bun run check`. The Blender tests need no GPU.
 6.5 second wide shot with a slow push-in. Take B is an 8 second locked-off shot. Take B has no
 camera parallax, so it cannot test a camera solve.
 
+## Check readiness before touching footage
+
+Run `bun run preflight` from the repository root. Add `--json` for the same versioned report as
+JSON. A report can contain blocked stages and still exit successfully; automation should check the
+status of the stage it needs. Preview only needs FFmpeg, FFprobe and Blender through Baku.
+
+The command checks `COMFYUI_URL` (default `http://127.0.0.1:8188`) and refuses non-loopback origins
+and redirects. Set `VISTA4D_ROOT` to your local Vista4D checkout and `VISTA4D_PYTHON` to the
+interpreter in its prepared CUDA environment. Preflight imports the reconstruction modules in
+offline mode without initializing models. Generation checks the Meridian graph's loader inputs,
+including model filenames and the encoder type, against ComfyUI's schemas. It also checks free
+VRAM on the primary ComfyUI CUDA device: 88 GiB for 73 frames or 113 GiB with
+`--frames=243`. These [PRD reference peaks](docs/point-cloud-prd.md#setup-comes-first) are screening
+thresholds. They do not guarantee that a ComfyUI job fits.
+
+Set `MERIDIAN_ASSETS_DIR` to the same local directory used as `MeridianFrozenPrompt.assets_dir`
+in your ComfyUI graph. Preflight checks `fixed_embed_73.pt` or `fixed_embed_243.pt`, according to
+the selected frame count. For reconstruction, set `PI3X_CHECKPOINT` and `SAM3_CHECKPOINT` to the
+local checkpoint files you intend to use. Preflight checks that these files are readable,
+nonempty regular files on its filesystem. It does not open or validate their contents.
+
+Record each approved use in the Git-ignored `.amp/in/preflight-approvals.json`. Use model keys
+`minimax-h3`, `vista4d`, `pi3x` and `sam3`. Give each approved entry a nonempty `licenseBasis` and
+`intendedUse`. For `sam3`, also set `checkpointAccess` to `true` after confirming access. Leave
+unapproved entries out. For H3, confirm that the licence covers the operator, the intended use and
+the outputs. Do not put tokens in this file. A ready result only covers the checks listed in the
+report and does not authorize inference, downloads, uploads of footage or spending.
+
+General preflight makes no ComfyUI writes if any prerequisite is blocked. Use
+`bun run preflight --stage=generation` or `bun run preflight --stage=finishing` to allow a probe
+based on that stage's prerequisites alone. The report still lists all stages. Generation and
+finishing require a successful roundtrip through `LoadImage` and `SaveImage`, which checks the
+dimensions and RGBA pixels of a generated 2 × 2 PNG by prompt ID. The probe leaves its
+`preflight-*.png` input and output on the server. To check transport alone on a trusted local CPU
+ComfyUI, run the live test. Default CI skips it.
+
+```sh
+COMFYUI_URL=http://127.0.0.1:8188 bun test src/comfy/client.test.ts -t 'real ComfyUI'
+```
+
+CPU orb report, version 1, recorded at `2026-12-23T07:14:14.005Z` for 73 frames:
+
+- Preview: **ready**. FFmpeg, FFprobe and Blender via Baku passed.
+- Reconstruction: **blocked**. Vista4D, Pi3X and SAM3 approvals were absent, and the Vista4D
+  environment and both checkpoint paths were not configured.
+- Generation: **blocked**. H3 approval, `MeridianFrozenPrompt` and six model files were absent, and
+  ComfyUI reported no CUDA device for the 88 GiB check. The frozen-prompt path was not configured.
+- Finishing: **blocked**. ComfyUI advertised the required nodes and no local upscale model.
+- Roundtrip: **skipped** by the command. The separate live test on ComfyUI 0.50.0 retrieved
+  prompt `78f16351-2a80-4d45-b55f-667867e3bacf` and matched all four RGBA pixels.
+
 ## Script Blender through the contract
 
 [`runBakuScript`](src/baku/contract.ts) runs a Psychoscript program against a short list of
