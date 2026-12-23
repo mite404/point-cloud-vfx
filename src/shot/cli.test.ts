@@ -1,0 +1,605 @@
+import { expect, test } from "bun:test";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { join } from "node:path";
+import { runShotCommand } from "./cli.ts";
+
+const repo = join(import.meta.dir, "../..");
+const scratch = join(repo, ".amp/in");
+const take = "Original take, including audio";
+
+function start(dir: string, args: string[], env?: Record<string, string>, direct = false) {
+  const entry = direct ? ["src/shot/cli.ts"] : ["run", "shot"];
+  const child = Bun.spawn([process.execPath, ...entry, args[0]!, dir, ...args.slice(1)], {
+    cwd: repo,
+    env: { ...process.env, SHOT_FIXTURE_DELAY: "", SHOT_FIXTURE_RESULT: "", ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return {
+    child,
+    result: Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]),
+  };
+}
+
+async function shot(dir: string, ...args: string[]) {
+  const [code, stdout, stderr] = await start(dir, args).result;
+  if (code !== 0) throw new Error(stderr);
+  return JSON.parse(stdout);
+}
+
+async function refused(dir: string, args: string[], message: RegExp) {
+  const [code, , stderr] = await start(dir, args).result;
+  expect(code).not.toBe(0);
+  expect(stderr.split("\n").find((line) => line.startsWith("shot: "))).toMatch(message);
+}
+
+async function withShot(run: (dir: string) => Promise<void>) {
+  await mkdir(scratch, { recursive: true });
+  const dir = await mkdtemp(join(scratch, "shot-test-"));
+  try {
+    await writeFile(join(dir, "take.mov"), take);
+    await Bun.write(join(dir, "shot.json"), JSON.stringify({ version: 1, source: "take.mov" }));
+    await run(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function approve(dir: string, ceilingCents: number) {
+  const { stages } = await shot(dir, "plan", "generation");
+  const path = join(dir, "shot.json");
+  const manifest = await Bun.file(path).json();
+  manifest.approval = { inputHash: stages.generation.inputHash, ceilingCents };
+  await Bun.write(path, JSON.stringify(manifest));
+}
+
+async function waitForStage(dir: string, stage: string) {
+  for (let check = 0; check < 25; check++) {
+    const { run } = await shot(dir, "status");
+    if (run?.state === "running" && run.stage === stage) return;
+    await Bun.sleep(20);
+  }
+  throw new Error(`Never observed ${stage} running`);
+}
+
+async function waitFor<T>(read: () => Promise<T | undefined>, description: string) {
+  for (let check = 0; check < 100; check++) {
+    const value = await read();
+    if (value !== undefined) return value;
+    await Bun.sleep(10);
+  }
+  throw new Error(`Never observed ${description}`);
+}
+
+test("planning selects a named target without writing shot state", () =>
+  withShot(async (dir) => {
+    const plan = await runShotCommand(["plan", dir, "guide"]);
+    expect(plan).toMatchObject({ target: "guide", stages: { guide: { state: "pending" } } });
+    expect((await readdir(dir)).sort()).toEqual(["shot.json", "take.mov"]);
+  }));
+
+test("bare plan and run agree after a partial run, including approved generation", () =>
+  withShot(async (dir) => {
+    await shot(dir, "run", "guide");
+    await approve(dir, 800);
+    const plan = await shot(dir, "plan");
+    const result = await shot(dir, "run");
+    expect(plan.target).toBe(result.target);
+    expect(plan.target).toBe("finish");
+    expect(result.stages.finish.state).toBe("verified");
+    expect((await shot(dir, "status")).attempts).toMatchObject([{ state: "succeeded" }]);
+  }));
+
+test("resume completes a cancelled target when its prior output verifies again", () =>
+  withShot(async (dir) => {
+    const camera = join(dir, "camera.blend");
+    await writeFile(camera, "Camera A");
+    const before = await shot(dir, "run", "guide");
+    await writeFile(camera, "Camera B");
+    const run = start(dir, ["run", "guide"], { SHOT_FIXTURE_DELAY: "guide" });
+    try {
+      await waitForStage(dir, "guide");
+      await shot(dir, "cancel");
+      expect((await run.result)[0]).not.toBe(0);
+    } finally {
+      await run.result;
+    }
+    expect((await shot(dir, "status")).run.state).toBe("cancelled");
+    await writeFile(camera, "Camera A");
+    expect((await shot(dir, "resume")).stages.guide.output).toBe(before.stages.guide.output);
+    const { run: resumed } = await shot(dir, "status");
+    expect(resumed).toMatchObject({ target: "guide", state: "complete" });
+    expect(resumed.reason).toBeUndefined();
+  }));
+
+test("a fresh run from cache replaces the recorded target without dispatching generation", () =>
+  withShot(async (dir) => {
+    const first = await shot(dir, "run", "guide");
+    await refused(dir, ["run", "generation"], /approval required/i);
+    await approve(dir, 800);
+    expect((await shot(dir, "run", "guide")).stages.guide.output).toBe(first.stages.guide.output);
+    const after = await shot(dir, "resume");
+    const status = await shot(dir, "status");
+    expect(status.attempts).toEqual([]);
+    expect(after.target).toBe("guide");
+    expect(status.run).toMatchObject({ target: "guide", state: "complete" });
+  }));
+
+test("status retains published paths and attempts when the source is moved offline", () =>
+  withShot(async (dir) => {
+    await approve(dir, 800);
+    const before = await shot(dir, "run", "generation");
+    await rename(join(dir, "take.mov"), join(dir, "offline.mov"));
+    const status = await shot(dir, "status");
+    expect(status.inputError).toMatch(/source not found/i);
+    expect(status.run).toMatchObject({ target: "generation", state: "complete" });
+    expect(status.attempts).toMatchObject([{ state: "succeeded" }]);
+    expect(status.stages.generation).toMatchObject({
+      state: "stale",
+      output: before.stages.generation.output,
+    });
+    await refused(dir, ["resume"], /source not found/i);
+  }));
+
+test("SIGKILL leaves the prior guide intact; resume reuses the solve and publishes a new guide", () =>
+  withShot(async (dir) => {
+    const before = await shot(dir, "run", "guide");
+    const oldGuide = join(dir, before.stages.guide.output);
+    const oldBytes = await readFile(oldGuide, "utf8");
+    await writeFile(join(dir, "camera.blend"), "Artist's moved camera");
+
+    const run = start(dir, ["run", "guide"], { SHOT_FIXTURE_DELAY: "guide" }, true);
+    try {
+      await waitForStage(dir, "guide");
+    } finally {
+      run.child.kill("SIGKILL");
+      const [exit] = await run.result;
+      expect(exit).toBe(137);
+    }
+
+    expect((await shot(dir, "status")).run.state).toBe("interrupted");
+    expect(await readFile(oldGuide, "utf8")).toBe(oldBytes);
+    const after = await shot(dir, "resume");
+    expect(after.stages.solve.output).toBe(before.stages.solve.output);
+    expect(after.stages.guide.output).not.toBe(before.stages.guide.output);
+    expect(after.stages.guide.state).toBe("verified");
+    expect(await readFile(join(dir, "camera.blend"), "utf8")).toBe("Artist's moved camera");
+    expect(await readFile(join(dir, "take.mov"), "utf8")).toBe(take);
+    expect(after.sourceHash).toBe(new Bun.CryptoHasher("sha256").update(take).digest("hex"));
+  }));
+
+test("cancel stops publication and resume repairs a damaged artifact without touching the source", () =>
+  withShot(async (dir) => {
+    const before = await shot(dir, "run", "guide");
+    await writeFile(join(dir, before.stages.guide.output), "corrupted guide");
+    const run = start(dir, ["run", "guide"], { SHOT_FIXTURE_DELAY: "guide" });
+    try {
+      await waitForStage(dir, "guide");
+      await shot(dir, "cancel");
+      const [code] = await run.result;
+      expect(code).not.toBe(0);
+    } finally {
+      if (run.child.exitCode === null) run.child.kill();
+      await run.result;
+    }
+    expect((await shot(dir, "status")).run.state).toBe("cancelled");
+    const after = await shot(dir, "resume");
+    expect(after.stages.solve.output).toBe(before.stages.solve.output);
+    expect(after.stages.guide.output).not.toBe(before.stages.guide.output);
+    await writeFile(join(dir, "take.mov"), "replacement take");
+    await refused(dir, ["run", "guide"], /source.*changed/i);
+    expect(await readFile(join(dir, "take.mov"), "utf8")).toBe("replacement take");
+  }));
+
+test("a grade edit keeps inference; a camera edit invalidates the guide and its descendants", () =>
+  withShot(async (dir) => {
+    await approve(dir, 800);
+    const before = await shot(dir, "run");
+    await writeFile(join(dir, "grade.json"), '{"exposure":1}');
+    expect((await shot(dir, "plan")).stages).toMatchObject({
+      generation: { state: "verified" },
+      finish: { state: "stale" },
+    });
+    const graded = await shot(dir, "run");
+    expect(graded.stages.generation.output).toBe(before.stages.generation.output);
+    expect(graded.stages.finish.output).not.toBe(before.stages.finish.output);
+    await writeFile(join(dir, graded.stages.guide.output), "lost guide bytes");
+    const repaired = await shot(dir, "run");
+    expect(repaired.stages.guide.output).not.toBe(graded.stages.guide.output);
+    expect(repaired.stages.generation.output).toBe(graded.stages.generation.output);
+    await writeFile(join(dir, "camera.blend"), "Different angle");
+    expect((await shot(dir, "plan")).stages).toMatchObject({
+      solve: { state: "verified" },
+      guide: { state: "stale" },
+      generation: { state: "stale" },
+      finish: { state: "stale" },
+    });
+    await refused(dir, ["run"], /stale approval/i);
+    expect(await readFile(join(dir, "grade.json"), "utf8")).toBe('{"exposure":1}');
+    expect((await shot(dir, "status")).attempts).toHaveLength(1);
+  }));
+
+test.each(["escape", "symlink", "script", "stage", "output symlink"])(
+  "refuses %s without changing files",
+  (kind) =>
+    withShot(async (dir) => {
+      const path = join(dir, "shot.json");
+      const manifest = await Bun.file(path).json();
+      let stage = "guide";
+      switch (kind) {
+        case "escape":
+          manifest.source = "../outside.mov";
+          break;
+        case "symlink":
+          await symlink(repo, join(dir, "outside"));
+          manifest.source = "outside/package.json";
+          break;
+        case "script":
+          manifest.script = "touch unexpected";
+          break;
+        case "stage":
+          stage = "not-a-stage";
+          break;
+        case "output symlink":
+          await symlink(repo, join(dir, ".shot"));
+          break;
+      }
+      const bytes = JSON.stringify(manifest);
+      await writeFile(path, bytes);
+      const files = await readdir(dir);
+      await refused(dir, ["run", stage], /unsafe shot path|symlink|script|stage/i);
+      expect(await readdir(dir)).toEqual(files);
+      expect(await readFile(path, "utf8")).toBe(bytes);
+      expect(await readFile(join(dir, "take.mov"), "utf8")).toBe(take);
+    }),
+);
+
+test("a swapped output directory cannot redirect cleanup outside the shot", () =>
+  withShot(async (dir) => {
+    const outside = await mkdtemp(join(scratch, "outside-shot-"));
+    await shot(dir, "run", "solve");
+    const run = start(dir, ["run", "guide"], { SHOT_FIXTURE_DELAY: "guide" });
+    try {
+      const managed = join(dir, ".shot");
+      let temp: string | undefined;
+      for (let check = 0; check < 100 && !temp; check++) {
+        temp = (await readdir(managed)).find((name) => name.startsWith("tmp-"));
+        if (!temp) await Bun.sleep(10);
+      }
+      if (!temp) throw new Error("Never observed the staged artifact");
+      const sentinel = join(outside, temp, "result.json");
+      await mkdir(join(outside, temp));
+      await writeFile(sentinel, "outside the shot");
+      await rename(managed, join(dir, ".kept"));
+      await symlink(outside, managed);
+      const [code] = await run.result;
+      expect(code).not.toBe(0);
+      expect(await readFile(sentinel, "utf8")).toBe("outside the shot");
+    } finally {
+      await run.result;
+      await rm(outside, { recursive: true, force: true });
+    }
+  }));
+
+test("two $8 jobs cannot dispatch against $10, and a definite failure still charges the retry budget", () =>
+  withShot(async (dir) => {
+    await refused(dir, ["run", "generation"], /approval required/i);
+    await approve(dir, 1000);
+    const env = { SHOT_FIXTURE_DELAY: "generation", SHOT_FIXTURE_RESULT: "failed" };
+    const first = start(dir, ["run", "generation"], env);
+    const second = start(dir, ["run", "generation"], env);
+    const results = await Promise.all([first.result, second.result]);
+    expect(results.map(([, , stderr]) => stderr).join(" ")).toMatch(/another run/i);
+    expect(results.map(([, , stderr]) => stderr).join(" ")).toMatch(/provider failed/i);
+    await refused(dir, ["resume"], /ceiling exceeded/i);
+    const status = await shot(dir, "status");
+    expect(status.attempts).toMatchObject([{ costCents: 800, state: "failed" }]);
+    expect(
+      (await readdir(join(dir, ".shot"))).filter((name) => name.startsWith("dispatch-")),
+    ).toHaveLength(1);
+  }));
+
+test("an unknown paid result pauses even with enough budget for a retry", () =>
+  withShot(async (dir) => {
+    await approve(dir, 2400);
+    const [code, , stderr] = await start(dir, ["run", "generation"], {
+      SHOT_FIXTURE_RESULT: "unknown",
+    }).result;
+    expect(code).not.toBe(0);
+    expect(stderr).toMatch(/unknown provider status/i);
+    await refused(dir, ["resume"], /unknown provider status/i);
+    const status = await shot(dir, "status");
+    expect(status.attempts).toMatchObject([{ costCents: 800, state: "unknown" }]);
+    expect(
+      (await readdir(join(dir, ".shot"))).filter((name) => name.startsWith("dispatch-")),
+    ).toHaveLength(1);
+  }));
+
+test("a guide losing verification during generation blocks before any spend reservation", () =>
+  withShot(async (dir) => {
+    const before = await shot(dir, "run", "guide");
+    await approve(dir, 800);
+    const run = start(dir, ["run", "generation"], { SHOT_FIXTURE_DELAY: "generation" });
+    try {
+      await waitForStage(dir, "generation");
+      await writeFile(join(dir, before.stages.guide.output), "damaged during generation");
+      const [code, , stderr] = await run.result;
+      expect(code).not.toBe(0);
+      expect(stderr).toMatch(/dependency|dependencies/i);
+      const status = await shot(dir, "status");
+      expect(status.run.state).toBe("blocked");
+      expect(status.attempts).toEqual([]);
+      expect((await readdir(join(dir, ".shot"))).some((name) => name.startsWith("dispatch-"))).toBe(
+        false,
+      );
+      expect((await shot(dir, "resume")).stages.generation.state).toBe("verified");
+    } finally {
+      await run.result;
+    }
+  }));
+
+test("a different verified guide under the same stage inputs needs new spend approval", () =>
+  withShot(async (dir) => {
+    const before = await shot(dir, "run", "guide");
+    await approve(dir, 800);
+    const alternative = "Different content from a verified guide run";
+    await writeFile(join(dir, before.stages.guide.output), alternative);
+    const path = join(dir, "shot.json");
+    const manifest = await Bun.file(path).json();
+    manifest.verified.guide.outputHash = new Bun.CryptoHasher("sha256")
+      .update(alternative)
+      .digest("hex");
+    await Bun.write(path, JSON.stringify(manifest));
+    expect((await shot(dir, "plan")).stages.guide.state).toBe("verified");
+    await refused(dir, ["run", "generation"], /stale approval/i);
+    expect((await shot(dir, "status")).attempts).toEqual([]);
+  }));
+
+test.each([false, true])(
+  "a replacement at the staging name survives (original damaged: %s)",
+  (damage) =>
+    withShot(async (dir) => {
+      await shot(dir, "run", "solve");
+      const work = join(dir, ".shot");
+      const run = start(dir, ["run", "guide"], { SHOT_FIXTURE_DELAY: "guide" });
+      try {
+        const name = await waitFor(async () => {
+          const names = (await readdir(work)).filter((name) => name.startsWith("tmp-"));
+          for (const name of names) {
+            if (await Bun.file(join(work, name, "result.json")).exists()) return name;
+          }
+        }, "staged artifact");
+        const staged = join(work, name);
+        const original = join(work, "kept-original");
+        await rename(staged, original);
+        await mkdir(staged);
+        await writeFile(join(staged, "result.json"), await readFile(join(original, "result.json")));
+        const unrelated = join(staged, "artist-note.txt");
+        await writeFile(unrelated, "keep this file");
+        if (damage) await writeFile(join(original, "result.json"), "damaged candidate");
+        const [code] = await run.result;
+        expect(await Bun.file(unrelated).text()).toBe("keep this file");
+        expect(code).not.toBe(0);
+        expect((await shot(dir, "status")).stages.guide.state).toBe("pending");
+      } finally {
+        await run.result;
+      }
+    }),
+);
+
+test.each(["camera.blend", "take.mov"])(
+  "editing %s during a free stage prevents completion",
+  (file) =>
+    withShot(async (dir) => {
+      const before = await shot(dir, "run", "solve");
+      const run = start(dir, ["run", "guide"], { SHOT_FIXTURE_DELAY: "guide" });
+      try {
+        await waitForStage(dir, "guide");
+        await writeFile(join(dir, file), "artist's edit during the run");
+        const [code] = await run.result;
+        const manifest = await Bun.file(join(dir, "shot.json")).json();
+        expect(manifest.run.state).toMatch(/^(blocked|failed)$/);
+        expect(manifest.run.reason).toMatch(/changed/i);
+        expect(manifest.verified.guide).toBeUndefined();
+        expect(code).not.toBe(0);
+        expect(await Bun.file(join(dir, file)).text()).toBe("artist's edit during the run");
+        if (file === "camera.blend") {
+          const after = await shot(dir, "resume");
+          expect(after.stages.solve.output).toBe(before.stages.solve.output);
+          expect(after.stages.guide.state).toBe("verified");
+        } else {
+          const status = await shot(dir, "status");
+          expect(status.inputError).toMatch(/source changed/i);
+          expect(status.run).toMatchObject({
+            state: "failed",
+            reason: expect.stringMatching(/source changed/i),
+          });
+          expect(status.stages).toMatchObject({
+            solve: { state: "stale", output: before.stages.solve.output },
+            guide: { state: "pending" },
+          });
+          await refused(dir, ["resume"], /source changed/i);
+        }
+      } finally {
+        await run.result;
+      }
+    }),
+);
+
+test("resuming an already verified solve does not complete interrupted generation", () =>
+  withShot(async (dir) => {
+    const before = await shot(dir, "run", "guide");
+    await approve(dir, 800);
+    const run = start(dir, ["run", "generation"], { SHOT_FIXTURE_DELAY: "generation" }, true);
+    try {
+      await waitForStage(dir, "generation");
+    } finally {
+      run.child.kill("SIGKILL");
+      expect((await run.result)[0]).toBe(137);
+    }
+    const solve = await shot(dir, "resume", "solve");
+    expect(solve.stages.solve.output).toBe(before.stages.solve.output);
+    expect((await shot(dir, "status")).run).toMatchObject({
+      target: "generation",
+      state: "interrupted",
+    });
+    expect(solve.target).toBe("solve");
+    expect((await shot(dir, "resume")).stages.generation.state).toBe("verified");
+  }));
+
+test("status refreshes a running record if the process finishes before the lock probe", () =>
+  withShot(async (dir) => {
+    const ready = join(dir, "probe-ready");
+    const release = join(dir, "probe-release");
+    const flock = join(dir, "flock");
+    await writeFile(
+      flock,
+      `#!/bin/sh
+touch "$SHOT_TEST_READY"
+while [ ! -f "$SHOT_TEST_RELEASE" ]; do sleep 0.01; done
+exec "$SHOT_TEST_FLOCK" "$@"
+`,
+    );
+    await chmod(flock, 0o700);
+    const run = start(dir, ["run", "guide"], { SHOT_FIXTURE_DELAY: "guide" });
+    await waitForStage(dir, "guide");
+    const status = start(dir, ["status"], {
+      PATH: `${dir}:${process.env.PATH}`,
+      SHOT_TEST_READY: ready,
+      SHOT_TEST_RELEASE: release,
+      SHOT_TEST_FLOCK: Bun.which("flock")!,
+    });
+    try {
+      await waitFor(async () => (await Bun.file(ready).exists()) || undefined, "status lock probe");
+      expect((await run.result)[0]).toBe(0);
+    } finally {
+      await writeFile(release, "");
+    }
+    const [code, stdout] = await status.result;
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({
+      run: { state: "complete" },
+      stages: { guide: { state: "verified" } },
+    });
+  }));
+
+async function waitForFinalGuide(dir: string) {
+  return waitFor(async () => {
+    const { stages, run } = await shot(dir, "status");
+    if (run?.state === "running" && stages.guide.state === "verified") return stages.guide.output;
+  }, "final verification");
+}
+
+test.each(["run", "resume"])(
+  "cancel during final verification of %s retains verified output",
+  (command) =>
+    withShot(async (dir) => {
+      const delay = { SHOT_FIXTURE_DELAY: "verification" };
+      if (command === "resume") {
+        const prior = start(dir, ["run", "guide"], delay, true);
+        try {
+          await waitForFinalGuide(dir);
+        } finally {
+          prior.child.kill("SIGKILL");
+          expect((await prior.result)[0]).toBe(137);
+        }
+      }
+      const run = start(dir, [command, "guide"], delay);
+      try {
+        const output = await waitForFinalGuide(dir);
+        expect((await shot(dir, "cancel")).cancellationRequested).toBeString();
+        const [code, , error] = await run.result;
+        expect(code).not.toBe(0);
+        expect(error).toMatch(/cancelled/i);
+        const status = await shot(dir, "status");
+        expect(status.run.state).toBe("cancelled");
+        expect(status.stages.guide).toMatchObject({ output, state: "verified" });
+        expect((await shot(dir, "resume")).stages.guide.output).toBe(output);
+        await refused(dir, ["cancel"], /no active run/i);
+      } finally {
+        await run.result;
+      }
+    }),
+);
+
+test("overlapping observers agree after interruption and do not prevent resume", () =>
+  withShot(async (dir) => {
+    const run = start(dir, ["run", "guide"], { SHOT_FIXTURE_DELAY: "guide" }, true);
+    try {
+      await waitForStage(dir, "guide");
+    } finally {
+      run.child.kill("SIGKILL");
+      expect((await run.result)[0]).toBe(137);
+    }
+    const flock = join(dir, "flock");
+    const ready = join(dir, "probe-ready");
+    const release = join(dir, "probe-release");
+    await writeFile(
+      flock,
+      `#!/bin/sh
+if [ -n "$SHOT_TEST_WRITER" ]; then
+  "$SHOT_TEST_FLOCK" "$@"
+  rc=$?
+  touch "$SHOT_TEST_WRITER"
+  exit "$rc"
+fi
+"$SHOT_TEST_FLOCK" "$@" || exit "$?"
+touch "$SHOT_TEST_READY"
+while [ ! -f "$SHOT_TEST_RELEASE" ]; do sleep 0.01; done
+`,
+    );
+    await chmod(flock, 0o700);
+    const first = start(dir, ["status"], {
+      PATH: `${dir}:${process.env.PATH}`,
+      SHOT_TEST_READY: ready,
+      SHOT_TEST_RELEASE: release,
+      SHOT_TEST_FLOCK: Bun.which("flock")!,
+    });
+    let resumed: ReturnType<typeof start> | undefined;
+    try {
+      await waitFor(
+        async () => (await Bun.file(ready).exists()) || undefined,
+        "held observer lock",
+      );
+      const [second, [cancelCode, , cancelError]] = await Promise.all([
+        shot(dir, "status"),
+        start(dir, ["cancel"]).result,
+      ]);
+      expect(second.run.state).toBe("interrupted");
+      expect(cancelCode).not.toBe(0);
+      expect(cancelError).toMatch(/no active run/i);
+      const writer = join(dir, "writer-probed");
+      resumed = start(dir, ["resume"], {
+        PATH: `${dir}:${process.env.PATH}`,
+        SHOT_TEST_WRITER: writer,
+        SHOT_TEST_FLOCK: Bun.which("flock")!,
+      });
+      await waitFor(
+        async () => (await Bun.file(writer).exists()) || undefined,
+        "resume lock probe",
+      );
+    } finally {
+      await writeFile(release, "");
+      const [code, stdout] = await first.result;
+      expect(code).toBe(0);
+      expect(JSON.parse(stdout).run.state).toBe("interrupted");
+    }
+    const [code, stdout, stderr] = await resumed!.result;
+    if (code !== 0) throw new Error(stderr);
+    expect(JSON.parse(stdout).stages.guide.state).toBe("verified");
+    expect((await shot(dir, "status")).run.state).toBe("complete");
+  }));

@@ -1,5 +1,5 @@
 {
   "$schema": "./node_modules/fallow/schema.json",
   "entry": ["scripts/snapshot-baku.ts"],
-  "ignoreBinaries": ["ba", "uv"]
+  "ignoreBinaries": ["ba", "flock", "uv"]
 }
