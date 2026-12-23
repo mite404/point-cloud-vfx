@@ -102,6 +102,7 @@ test("finds a hard cut even when coarse luminance matches", async () => {
 
 test.each([
   ["framing-cut", "new-trim-required", "risk"],
+  ["modest-cut", "new-trim-required", "risk"],
   ["rapid-pan", "review", "unknown"],
 ])(
   "assesses an abrupt same-scene jump in %s",
@@ -113,6 +114,21 @@ test.each([
         ranges: expect.arrayContaining([{ start: 22, end: 23 }]),
       });
       expect(report.verdict).toBe(verdict);
+    });
+  },
+  60_000,
+);
+
+test.each([
+  ["steady-sweep", "clear"],
+  ["slat-pan", "unknown"],
+])(
+  "does not call the continuous %s a cut",
+  async (mode, status) => {
+    await withTake(mode, async (dir) => {
+      const { report } = await assess(dir);
+      expect(report.findings.cuts.status).toBe(status);
+      expect(report.verdict).not.toBe("new-trim-required");
     });
   },
   60_000,
@@ -130,6 +146,10 @@ test("a trackable arc cannot qualify an unmeasured tail", async () => {
   await withTake("arc-tail", async (dir) => {
     const { report } = await assess(dir);
     expect(report.verdict).toBe("review");
+    expect(report.findings.blur).toMatchObject({
+      status: "unknown",
+      ranges: [{ start: 35, end: 72 }],
+    });
     expect(report.findings.zoom).toMatchObject({
       status: "unknown",
       ranges: expect.arrayContaining([expect.objectContaining({ end: 72 })]),

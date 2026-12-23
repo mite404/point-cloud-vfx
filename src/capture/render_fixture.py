@@ -37,8 +37,19 @@ def render(path, mode):
     x, y = np.meshgrid(np.arange(WIDTH, dtype=np.float32), np.arange(HEIGHT, dtype=np.float32))
     if mode == "matched-cut":
         back, other = (matched_luminance(seed) for seed in (63, 97))
+    if mode in {"modest-cut", "steady-sweep"}:
+        wall = np.hstack([back, front, other])
     length = {"arc-tail": 73, "slow-zoom": 171, "zoom-cut": 102}.get(mode, 49)
     for index in range(length):
+        if mode in {"modest-cut", "steady-sweep"}:
+            offset = 16 * (index if mode == "steady-sweep" else int(index >= 23))
+            writer.write(wall[:, offset : offset + WIDTH])
+            continue
+        if mode == "slat-pan":
+            slats = np.where(((np.arange(WIDTH) + 7 * index) // 9) % 2, 210, 40)
+            gray = np.broadcast_to(slats.astype(np.uint8), (HEIGHT, WIDTH))
+            writer.write(cv.cvtColor(gray, cv.COLOR_GRAY2BGR))
+            continue
         t = min(index, 48) / 48
         angle = 0.13 * t if mode in {"arc", "arc-tail", "pan", "moving-subject-pan"} else 0.0
         if mode == "framing-cut":

@@ -221,19 +221,27 @@ def discontinuity(sift, before, previous, current, after, sharp):
     previous_features = sift.detectAndCompute(previous, None)
     current_features = sift.detectAndCompute(current, None)
     jump = fitted_motion(previous_features, current_features, current.shape)
-    if jump is None:
-        return "cut" if sharp else "unknown"
-    if jump.displacement < max(current.shape) * 0.045:
+    if jump is not None and jump.displacement < max(current.shape) * 0.0125:
         return None
 
-    # A match across an edit can still be valid. A large jump between two still pairs is
-    # strong cut evidence; without those still pairs, an abrupt camera move is plausible.
-    if before is not None and after is not None:
-        left = fitted_motion(sift.detectAndCompute(before, None), previous_features, current.shape)
-        right = fitted_motion(current_features, sift.detectAndCompute(after, None), current.shape)
-        if left and right and max(left.displacement, right.displacement) <= 1:
-            return "cut"
-    return "unknown"
+    # Repetitive edges can defeat all three fits. Only a collapse between trackable still
+    # pairs, or an isolated framing jump between those pairs, supports a cut.
+    left = (
+        fitted_motion(sift.detectAndCompute(before, None), previous_features, current.shape)
+        if before is not None
+        else None
+    )
+    right = (
+        fitted_motion(current_features, sift.detectAndCompute(after, None), current.shape)
+        if after is not None
+        else None
+    )
+    neighbors = [fit.displacement for fit in (left, right) if fit is not None]
+    if sharp and len(neighbors) == 2 and max(neighbors) <= 1:
+        return "cut"
+    if jump is None or not neighbors or jump.displacement > 3 * max(neighbors):
+        return "unknown"
+    return None
 
 
 def contact_sheet(tiles):
@@ -333,6 +341,7 @@ def assess(source):
     whole = [(0, len(times) - 1)]
     sharpness, contrast = np.array(scores).T
     typical = np.percentile(sharpness, 80)
+    unmeasurable_blur = contiguous(np.flatnonzero(contrast <= 9).tolist())
     blurred = contiguous(
         np.flatnonzero((contrast > 9) & (sharpness < max(8, typical * 0.3))).tolist()
     )
@@ -370,9 +379,10 @@ def assess(source):
     findings = dict(
         cuts=cut_finding,
         blur=finding(
-            "risk" if blurred else "clear" if typical > 18 else "unknown",
-            blurred or whole,
-            f"{blurred_count} soft frames; 80th percentile Laplacian variance {typical:.1f}.",
+            "risk" if blurred else "unknown" if unmeasurable_blur or typical <= 18 else "clear",
+            blurred or unmeasurable_blur or whole,
+            f"{blurred_count} soft frames; 80th percentile Laplacian variance {typical:.1f}. "
+            f"{len(unmeasurable_blur)} ranges lacked enough contrast to judge sharpness.",
             "Use a faster shutter and add light, or trim the soft frames."
             if blurred
             else "Check edge sharpness and focus at full size.",
