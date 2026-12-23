@@ -1,0 +1,614 @@
+import { constants } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, realpath, rename, type FileHandle } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { z } from "zod";
+
+const stages = {
+  prepare: { deps: [], files: ["source"], costCents: 0 },
+  solve: { deps: ["prepare"], files: [], costCents: 0 },
+  guide: { deps: ["solve"], files: ["camera.blend"], costCents: 0 },
+  generation: { deps: ["guide"], files: [], costCents: 800 },
+  finish: { deps: ["generation"], files: ["grade.json"], costCents: 0 },
+} as const;
+type Stage = keyof typeof stages;
+const names = Object.keys(stages) as Stage[];
+const stageName = z.enum(names);
+const argsSchema = z.tuple([
+  z.enum(["plan", "run", "status", "cancel", "resume"]),
+  z.string().min(1),
+  z.string().optional(),
+]);
+const hash = z.hash("sha256", { enc: "hex" });
+const run = z.strictObject({
+  id: z.uuid(),
+  target: stageName,
+  stage: stageName,
+  state: z.enum(["running", "complete", "cancelled", "failed", "blocked"]),
+  startedAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+  reason: z.string().optional(),
+});
+const manifestSchema = z.strictObject({
+  version: z.literal(1),
+  source: z.string().min(1),
+  sourceHash: hash.optional(),
+  approval: z.strictObject({ inputHash: hash, ceilingCents: z.int().nonnegative() }).optional(),
+  verified: z
+    .partialRecord(
+      stageName,
+      z.strictObject({
+        inputHash: hash,
+        outputHash: hash,
+        id: z.uuid(),
+        verifiedAt: z.iso.datetime(),
+      }),
+    )
+    .default({}),
+  attempts: z
+    .array(
+      z.strictObject({
+        id: z.uuid(),
+        inputHash: hash,
+        costCents: z.int().positive(),
+        state: z.enum(["unknown", "failed", "succeeded"]),
+      }),
+    )
+    .default([]),
+  run: run.optional(),
+});
+type Manifest = z.infer<typeof manifestSchema>;
+type Run = z.infer<typeof run>;
+type State = "pending" | "stale" | "verified";
+type Entry = { inputHash: string; state: State; output?: string; outputHash?: string };
+
+const manifestPath = "shot.json";
+const managed = ".shot";
+const artifact = "result.json";
+const defaultTarget: Stage = "finish";
+const fixtureVersion = 2;
+const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW;
+const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const now = () => new Date().toISOString();
+const digest = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+const fixtureBytes = (stage: Stage, inputHash: string) =>
+  `${JSON.stringify({ stage, inputHash })}\n`;
+const message = (error: unknown) =>
+  error instanceof z.ZodError
+    ? error.issues
+        .map((issue) => `${issue.path.join(".") || "manifest"}: ${issue.message}`)
+        .join("; ")
+    : error instanceof Error
+      ? error.message
+      : String(error);
+const fdPath = (file: FileHandle) => `/proc/self/fd/${file.fd}`;
+const outputDir = (stage: Stage, id: string) => `${stage}-${id}`;
+const outputPath = (stage: Stage, id: string) => `${managed}/${outputDir(stage, id)}/${artifact}`;
+const cancelFile = (id: string) => `cancel-${id}`;
+
+class SourceUnavailable extends Error {}
+
+class ShotStop extends Error {
+  constructor(
+    readonly state: "cancelled" | "blocked",
+    reason: string,
+  ) {
+    super(reason);
+  }
+}
+
+function missingPath(error: NodeJS.ErrnoException, path: string) {
+  if (error.code === "ENOENT") return undefined;
+  if (["ELOOP", "ENOTDIR"].includes(error.code ?? "")) {
+    throw new Error(`Symlink or unexpected file type refused: ${path}`);
+  }
+  throw error;
+}
+
+async function checked(dir: string, path: string, directory = false) {
+  const parts = path.split("/");
+  if (parts.some((part) => !part || part === "." || part === ".." || /[\\\0:]/.test(part))) {
+    throw new Error(`Unsafe shot path: ${path}`);
+  }
+  return descend(dir, 0);
+
+  async function descend(parent: string, index: number): Promise<FileHandle | undefined> {
+    const last = index === parts.length - 1;
+    const flags = last ? (directory ? directoryFlags : readFlags) : directoryFlags;
+    const file = await open(join(parent, parts[index]!), flags).catch(
+      (error: NodeJS.ErrnoException) => missingPath(error, path),
+    );
+    if (!file) return undefined;
+    if (!last) {
+      await using ancestor = file;
+      return await descend(fdPath(ancestor), index + 1);
+    }
+    return directory ? file : regularFile(file, path);
+  }
+}
+
+async function regularFile(file: FileHandle, path: string) {
+  if ((await file.stat()).isFile()) return file;
+  await file.close();
+  throw new Error(`Unexpected file type: ${path}`);
+}
+
+async function fileHash(file: FileHandle) {
+  const hasher = new Bun.CryptoHasher("sha256");
+  for await (const bytes of file.createReadStream({ autoClose: false })) hasher.update(bytes);
+  return hasher.digest("hex");
+}
+
+async function readManifest(dir: string) {
+  await using file = await checked(dir, manifestPath);
+  if (!file) throw new Error(`Missing ${manifestPath}`);
+  return manifestSchema.parse(JSON.parse(await file.readFile("utf8")));
+}
+
+async function writeNew(path: string, text: string) {
+  await using file = await open(path, "wx", 0o600);
+  await file.writeFile(text);
+  await file.sync();
+}
+
+async function save(root: FileHandle, manifest: Manifest) {
+  const dir = fdPath(root);
+  const temp = join(dir, `.shot-manifest-${crypto.randomUUID()}`);
+  await writeNew(temp, `${JSON.stringify(manifest, null, 2)}\n`);
+  await rename(temp, join(dir, manifestPath));
+  await root.sync();
+}
+
+async function verifiedFile(dir: string, stage: Stage, manifest: Manifest) {
+  const verified = manifest.verified[stage];
+  if (!verified) return false;
+  await using file = await checked(dir, outputPath(stage, verified.id));
+  return !!file && (await fileHash(file)) === verified.outputHash;
+}
+
+async function inspectSource(dir: string, manifest: Manifest) {
+  if (/^(?:\.shot(?:\/|[-]|$)|shot\.json(?:\/|$))/.test(manifest.source)) {
+    throw new Error("Source cannot be a managed shot path.");
+  }
+  await using source = await checked(dir, manifest.source);
+  if (!source) throw new SourceUnavailable(`Source not found: ${manifest.source}`);
+  const sourceHash = await fileHash(source);
+  if ((manifest.sourceHash ?? sourceHash) !== sourceHash) {
+    throw new SourceUnavailable("Source changed. Start a new shot for a replacement take.");
+  }
+  return sourceHash;
+}
+
+function dependencyHash(stage: Stage, entry: Entry) {
+  // Plans can predict the exact bytes of a fixture that has not run yet.
+  return entry.state === "verified"
+    ? entry.outputHash
+    : digest(fixtureBytes(stage, entry.inputHash));
+}
+
+async function inspect(dir: string, manifest: Manifest) {
+  await using _outputs = await checked(dir, managed, true);
+  const sourceHash = await inspectSource(dir, manifest);
+  const plan = {} as Record<Stage, Entry>;
+  for (const name of names) {
+    const { deps, files } = stages[name];
+    const inputs = await Promise.all(
+      files.map(async (file) => {
+        if (file === "source") return sourceHash;
+        await using input = await checked(dir, file);
+        return input ? await fileHash(input) : null;
+      }),
+    );
+    const inputHash = digest(
+      JSON.stringify([
+        fixtureVersion,
+        name,
+        deps.map((dep) => dependencyHash(dep, plan[dep])),
+        inputs,
+      ]),
+    );
+    const verified = manifest.verified[name];
+    if (!verified) {
+      plan[name] = { inputHash, state: "pending" };
+      continue;
+    }
+    const valid = await verifiedFile(dir, name, manifest);
+    const ready = [
+      valid,
+      verified.inputHash === inputHash,
+      deps.every((dep) => plan[dep].state === "verified"),
+    ];
+    plan[name] = {
+      inputHash,
+      state: ready.every(Boolean) ? "verified" : "stale",
+      output: outputPath(name, verified.id),
+      outputHash: verified.outputHash,
+    };
+  }
+  return { sourceHash, stages: plan };
+}
+
+function ordered(target: Stage): Stage[] {
+  return [...new Set([...stages[target].deps.flatMap(ordered), target])];
+}
+
+function spendBlock(manifest: Manifest, inputHash: string, costCents: number) {
+  if (manifest.attempts.some(({ state }) => state === "unknown")) {
+    return "Unknown provider status. Reconcile the recorded attempt before dispatching again.";
+  }
+  const { approval } = manifest;
+  if (!approval) return "Spend approval required.";
+  if (approval.inputHash !== inputHash) return "Stale approval. Approve the current input hash.";
+  const used = manifest.attempts
+    .filter((attempt) => attempt.inputHash === inputHash)
+    .reduce((sum, attempt) => sum + attempt.costCents, 0);
+  if (used + costCents > approval.ceilingCents) return "Spend ceiling exceeded, including retries.";
+}
+
+async function tryLock(fd: number, mode: "exclusive" | "shared", wait = false) {
+  // The parent retains the same open file description after flock exits, even across SIGKILL.
+  const timing = wait ? [] : ["--nonblock"];
+  const result = await Bun.spawn(
+    ["flock", `--${mode}`, ...timing, "--conflict-exit-code", "75", "3"],
+    {
+      stdio: ["ignore", "ignore", "inherit", fd],
+    },
+  ).exited;
+  if (result !== 0 && result !== 75) throw new Error("Cannot lock the shot directory with flock.");
+  return result === 0;
+}
+
+async function checkCancellation(work: string, id: string) {
+  await using signal = await checked(work, cancelFile(id));
+  if (signal)
+    throw new ShotStop("cancelled", "Run cancelled. Use resume to continue from verified outputs.");
+}
+
+async function checkStageInputs(
+  root: FileHandle,
+  manifest: Manifest,
+  stage: Stage,
+  inputHash: string,
+) {
+  const { stages: latest } = await inspect(fdPath(root), manifest);
+  if (!stages[stage].deps.every((dep) => latest[dep].state === "verified")) {
+    throw new ShotStop(
+      "blocked",
+      "Stage dependencies lost verification. Use resume to rebuild them.",
+    );
+  }
+  if (latest[stage].inputHash !== inputHash) {
+    throw new ShotStop(
+      "blocked",
+      "Stage inputs changed during the run. Use resume with the current inputs.",
+    );
+  }
+}
+
+async function dispatch(
+  root: FileHandle,
+  work: string,
+  manifest: Manifest,
+  active: Run,
+  inputHash: string,
+  costCents: number,
+) {
+  const reason = spendBlock(manifest, inputHash, costCents);
+  if (reason) throw new ShotStop("blocked", reason);
+  await checkCancellation(work, active.id);
+  const attempt: Manifest["attempts"][number] = {
+    id: active.id,
+    inputHash,
+    costCents,
+    state: "unknown",
+  };
+  manifest.attempts.push(attempt);
+  await save(root, manifest);
+  await writeNew(join(work, `dispatch-${active.id}`), JSON.stringify(attempt));
+  return attempt;
+}
+
+function fixtureResult(attempt: Manifest["attempts"][number]) {
+  switch (process.env.SHOT_FIXTURE_RESULT) {
+    case "unknown":
+      throw new ShotStop(
+        "blocked",
+        "Unknown provider status. Reconcile the recorded attempt before dispatching again.",
+      );
+    case "failed":
+      attempt.state = "failed";
+      throw new Error("Fixture provider failed. Resume to retry within the approval ceiling.");
+  }
+}
+
+async function validateArtifact(candidate: string, bytes: string) {
+  await using file = await checked(candidate, artifact);
+  const hash = digest(bytes);
+  if (!file || (await fileHash(file)) !== hash) throw new Error("Output validation failed.");
+  return hash;
+}
+
+async function checkDirectoryEntry(path: string, opened: FileHandle) {
+  const pinned = await opened.stat({ bigint: true });
+  const entry = await lstat(path, { bigint: true });
+  if (!entry.isDirectory() || entry.dev !== pinned.dev || entry.ino !== pinned.ino) {
+    throw new Error("Stage directory changed during publication. Use resume to retry.");
+  }
+}
+
+async function publishStage(
+  root: FileHandle,
+  outputs: FileHandle,
+  manifest: Manifest,
+  active: Run,
+  inputHash: string,
+) {
+  const { stage, id } = active;
+  const work = fdPath(outputs);
+  const bytes = fixtureBytes(stage, inputHash);
+  const temp = await mkdtemp(join(work, "tmp-"));
+  // ponytail: failed staging entries stay untracked; safe reclamation needs an ownership protocol.
+  await using staging = await open(temp, directoryFlags);
+  const candidate = fdPath(staging);
+  await writeNew(join(candidate, artifact), bytes);
+  if (process.env.SHOT_FIXTURE_DELAY === stage) await Bun.sleep(1000);
+  await checkCancellation(work, id);
+  await validateArtifact(candidate, bytes);
+  if ((await realpath(work)) !== join(await realpath(fdPath(root)), managed)) {
+    throw new Error("Shot output directory moved during the run.");
+  }
+  await checkDirectoryEntry(temp, staging);
+  await checkStageInputs(root, manifest, stage, inputHash);
+  const { costCents } = stages[stage];
+  const attempt = costCents
+    ? await dispatch(root, work, manifest, active, inputHash, costCents)
+    : undefined;
+  if (attempt) fixtureResult(attempt);
+
+  const destination = join(work, outputDir(stage, id));
+  await staging.sync();
+  await rename(temp, destination);
+  await checkDirectoryEntry(destination, staging);
+  const outputHash = await validateArtifact(candidate, bytes);
+  await outputs.sync();
+  manifest.verified[stage] = { id, inputHash, outputHash, verifiedAt: now() };
+  if (attempt) attempt.state = "succeeded";
+  await save(root, manifest);
+}
+
+async function runStages(
+  root: FileHandle,
+  outputs: FileHandle,
+  manifest: Manifest,
+  active: Run,
+  queue: Stage[],
+  plan: Record<Stage, Entry>,
+) {
+  for (const stage of queue) {
+    const { inputHash } = plan[stage];
+    // Earlier stages may have repaired their artifacts without changing this input hash.
+    if (
+      manifest.verified[stage]?.inputHash === inputHash &&
+      (await verifiedFile(fdPath(root), stage, manifest))
+    )
+      continue;
+    active.stage = stage;
+    active.updatedAt = now();
+    await save(root, manifest);
+    await checkCancellation(fdPath(outputs), active.id);
+    await publishStage(root, outputs, manifest, active, inputHash);
+  }
+  await checkCancellation(fdPath(outputs), active.id);
+}
+
+async function verifyTarget(root: FileHandle, manifest: Manifest, target: Stage) {
+  if (process.env.SHOT_FIXTURE_DELAY === "verification") await Bun.sleep(1000);
+  const plan = await inspect(fdPath(root), manifest);
+  if (plan.stages[target].state !== "verified") {
+    throw new ShotStop("blocked", "Target lost verification before completion. Use resume.");
+  }
+  return plan;
+}
+
+async function complete(root: FileHandle, manifest: Manifest, active: Run, outputs?: FileHandle) {
+  const plan = await verifyTarget(root, manifest, active.target).finally(async () => {
+    if (!outputs) return;
+    // Taking the lock closes cancellation admission until the terminal record is saved.
+    await tryLock(outputs.fd, "exclusive", true);
+    await checkCancellation(fdPath(outputs), active.id);
+  });
+  active.state = "complete";
+  delete active.reason;
+  active.updatedAt = now();
+  await save(root, manifest);
+  return plan;
+}
+
+async function failRun(
+  root: FileHandle,
+  manifest: Manifest,
+  active: Run,
+  error: unknown,
+): Promise<never> {
+  active.state = error instanceof ShotStop ? error.state : "failed";
+  active.reason = message(error);
+  active.updatedAt = now();
+  await save(root, manifest);
+  throw error;
+}
+
+function newRun(target: Stage, stage: Stage): Run {
+  const timestamp = now();
+  return {
+    id: crypto.randomUUID(),
+    target,
+    stage,
+    state: "running",
+    startedAt: timestamp,
+    updatedAt: timestamp,
+  };
+}
+
+async function completeCached(
+  root: FileHandle,
+  manifest: Manifest,
+  target: Stage,
+  resume: boolean,
+) {
+  if (!resume) manifest.run = newRun(target, target);
+  const last = manifest.run;
+  if (last?.target !== target || last.state === "complete") return;
+  await using outputs =
+    last.state === "running" ? await checked(fdPath(root), managed, true) : undefined;
+  return await complete(root, manifest, last, outputs).catch((error: unknown) =>
+    failRun(root, manifest, last, error),
+  );
+}
+
+async function execute(root: FileHandle, manifest: Manifest, target: Stage, resume: boolean) {
+  const dir = fdPath(root);
+  const plan = await inspect(dir, manifest);
+  const queue = ordered(target).filter((stage) => plan.stages[stage].state !== "verified");
+  const first = queue[0];
+  if (!first) {
+    const completed = await completeCached(root, manifest, target, resume);
+    return { ...(completed ?? plan), target };
+  }
+
+  await mkdir(join(dir, managed), { recursive: true, mode: 0o700 });
+  await using outputs = await checked(dir, managed, true);
+  if (!outputs) throw new Error("Shot output directory disappeared.");
+  const active = newRun(target, first);
+  manifest.run = active;
+  manifest.sourceHash = plan.sourceHash;
+
+  try {
+    await runStages(root, outputs, manifest, active, queue, plan.stages);
+    return { ...(await complete(root, manifest, active, outputs)), target };
+  } catch (error) {
+    return await failRun(root, manifest, active, error);
+  }
+}
+
+function readArgs(args: string[]) {
+  const parsed = argsSchema.safeParse(args);
+  const usage = "Usage: bun run shot <plan|run|status|cancel|resume> <shot-dir> [stage]";
+  if (!parsed.success) throw new Error(usage);
+  const [command, directory, arg] = parsed.data;
+  if (arg === undefined) return { command, directory };
+  if (["status", "cancel"].includes(command)) throw new Error(usage);
+  const stage = stageName.safeParse(arg);
+  if (!stage.success) throw new Error(`Unknown stage: ${arg}`);
+  return { command, directory, stage: stage.data };
+}
+
+async function lockWriter(fd: number) {
+  if (await tryLock(fd, "exclusive")) return;
+  if (!(await tryLock(fd, "shared"))) throw new Error("Another run owns this shot.");
+  // A shared probe can succeed alongside observers, but never alongside an active writer.
+  await tryLock(fd, "exclusive", true);
+}
+
+async function runCommand(root: FileHandle, resume: boolean, stage?: Stage) {
+  await lockWriter(root.fd);
+  const manifest = await readManifest(fdPath(root));
+  if (!resume && manifest.run?.state === "running") {
+    throw new Error("Run interrupted. Use resume to continue from verified outputs.");
+  }
+  const target = resume ? manifest.run?.target : undefined;
+  return execute(root, manifest, stage ?? target ?? defaultTarget, resume);
+}
+
+async function cancel(root: FileHandle, last?: Run) {
+  if (last?.state !== "running" || (await tryLock(root.fd, "shared")))
+    throw new Error("No active run to cancel.");
+  await using outputs = await checked(fdPath(root), managed, true);
+  if (!outputs) throw new Error("Shot output directory disappeared.");
+  await tryLock(outputs.fd, "exclusive", true);
+  const current = (await readManifest(fdPath(root))).run;
+  if (current?.id !== last.id || current.state !== "running") {
+    throw new Error("Cancellation cutoff passed. No active run to cancel.");
+  }
+  const file = cancelFile(last.id);
+  await using signal = await checked(fdPath(outputs), file);
+  if (!signal) {
+    await writeNew(join(fdPath(outputs), file), "cancel\n").catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST") throw error;
+      },
+    );
+  }
+  return { cancellationRequested: last.id };
+}
+
+async function reportSnapshot(root: FileHandle, manifest: Manifest) {
+  if (manifest.run?.state !== "running") return { manifest, run: manifest.run };
+  await using lock = await open(`${fdPath(root)}/.`, directoryFlags);
+  if (!(await tryLock(lock.fd, "shared"))) return { manifest, run: manifest.run };
+  const latest = await readManifest(fdPath(lock));
+  const last = latest.run;
+  return {
+    manifest: latest,
+    run:
+      last?.state === "running"
+        ? { ...last, state: "interrupted", reason: "Process exited. Use resume." }
+        : last,
+  };
+}
+
+async function inspectForReport(dir: string, manifest: Manifest, status: boolean) {
+  try {
+    return await inspect(dir, manifest);
+  } catch (error) {
+    if (!status || !(error instanceof SourceUnavailable)) throw error;
+    const stages = Object.fromEntries(
+      names.map((name) => {
+        const published = manifest.verified[name];
+        return [
+          name,
+          published
+            ? {
+                state: "stale",
+                output: outputPath(name, published.id),
+                outputHash: published.outputHash,
+              }
+            : { state: "pending" },
+        ];
+      }),
+    );
+    return { sourceHash: manifest.sourceHash, inputError: error.message, stages };
+  }
+}
+
+async function report(root: FileHandle, manifest: Manifest, status: boolean, target?: Stage) {
+  const { manifest: current, run } = await reportSnapshot(root, manifest);
+  const plan = await inspectForReport(fdPath(root), current, status);
+  const selected = status ? run?.target : target;
+  return { ...plan, target: selected ?? defaultTarget, run, attempts: current.attempts };
+}
+
+/** Runs one shot command and returns its JSON report. @throws On invalid input or an unsuccessful run. */
+export async function runShotCommand(args: string[]) {
+  const { command, directory, stage } = readArgs(args);
+  const requested = resolve(directory);
+  await using root = await open(requested, directoryFlags);
+  const dir = fdPath(root);
+  if ((await realpath(dir)) !== requested)
+    throw new Error("Symlink refused in shot directory path.");
+  if (["run", "resume"].includes(command))
+    return await runCommand(root, command === "resume", stage);
+  const manifest = await readManifest(dir);
+  if (command === "cancel") {
+    await inspect(dir, manifest);
+    return await cancel(root, manifest.run);
+  }
+  return await report(root, manifest, command === "status", stage);
+}
+
+if (import.meta.main) {
+  try {
+    console.log(JSON.stringify(await runShotCommand(process.argv.slice(2)), null, 2));
+  } catch (error) {
+    console.error(`shot: ${message(error)}`);
+    process.exitCode = 1;
+  }
+}

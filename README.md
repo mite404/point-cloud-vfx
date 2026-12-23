@@ -101,6 +101,49 @@ CPU orb report, version 1, recorded at `2026-12-23T07:14:14.005Z` for 73 frames:
 - Roundtrip: **skipped** by the command. The separate live test on ComfyUI 0.50.0 retrieved
   prompt `78f16351-2a80-4d45-b55f-667867e3bacf` and matched all four RGBA pixels.
 
+## Plan and resume a local fixture shot
+
+The shot runner requires Linux with `/proc` and util-linux `flock`. It writes small JSON fixtures,
+without running Blender, processing video, contacting a provider or spending money. Run preflight
+separately to check the tools for future pipeline stages.
+
+Put a source clip and this `shot.json` in a shot directory, for example `shots/take-a/`:
+
+```json
+{"version": 1, "source": "take.mov"}
+```
+
+Use a path relative to the shot directory and do not use symlinks. The runner pins the source hash
+on the first run. It never writes to the source or to the optional artist-owned `camera.blend`
+and `grade.json` files. An edited camera invalidates the guide and its descendants, while an edited
+grade only invalidates finishing.
+
+```sh
+bun run shot plan shots/take-a guide
+bun run shot run shots/take-a guide
+bun run shot status shots/take-a
+bun run shot cancel shots/take-a
+bun run shot resume shots/take-a
+```
+
+Stages run in dependency order: `prepare`, `solve`, `guide`, `generation`, `finish`. `plan` and
+`run` target `finish` unless you name a stage. `resume` defaults to the last run's target. Use
+`cancel` from another terminal to request a stop at the next safe boundary. The runner accepts
+cancellation through final verification and refuses it once it starts saving completion. `status`
+shows the run state and last published paths. If the source changes or goes missing, it reports
+`inputError` and marks published outputs stale. `run` and `resume` still refuse to execute.
+The runner ignores
+uncommitted staging files left by unsuccessful runs and does not delete them automatically. Keep
+`.shot/` and the runner-managed fields in `shot.json` intact so resume can verify results and
+account for attempts.
+
+To try fixture generation, copy `stages.generation.inputHash` from `plan` into an `approval` object
+in `shot.json` while the runner is idle. Set `ceilingCents` on that object to at least `800`. Each
+fake dispatch reserves 800 cents for that exact input hash, even if it fails. A changed input needs
+new approval. An unknown attempt blocks further dispatches. This fixture runner has no provider
+reconciliation command. `SHOT_FIXTURE_RESULT=failed` or `unknown` lets you exercise those paths
+without a remote service.
+
 ## Script Blender through the contract
 
 [`runBakuScript`](src/baku/contract.ts) runs a Psychoscript program against a short list of
