@@ -110,11 +110,14 @@ def frame_map(probed, options):
     return mapping, start, end
 
 
+def aspect_ratio(label):
+    return (Fraction(label.replace(":", "/")) if label != "N/A" else 0) or Fraction(1)
+
+
 def geometry(stream, crop):
     width, height = stream["width"], stream["height"]
     pixel_aspect = stream.get("sample_aspect_ratio", "1:1")
-    sar = Fraction(pixel_aspect.replace(":", "/")) if pixel_aspect != "N/A" else Fraction(1)
-    square_width = max(1, round(width * (sar or 1)))
+    square_width = max(1, round(width * aspect_ratio(pixel_aspect)))
     matrix = next((side for side in stream.get("side_data_list", []) if "rotation" in side), {})
     rotation = matrix.get("rotation", 0)
     if matrix:
@@ -232,7 +235,7 @@ def decode_filter(stream):
     )
 
 
-def audio_options(media, audio, start, end):
+def audio_options(media, audio, start, end, index=1):
     if not audio:
         return [], []
     rate = int(audio["sample_rate"])
@@ -249,7 +252,7 @@ def audio_options(media, audio, start, end):
     )
     return [*INPUT, "-fd", str(media.fileno()), "-i", "fd:"], [
         "-map",
-        "1:a:0",
+        f"{index}:a:0",
         "-af",
         filters,
         "-c:a",
@@ -293,14 +296,14 @@ def decoded_pictures(source, size, filters, count=None, log=None):
 
 
 def check_pixel_aspect(log, indexes, pixel_aspect):
-    expected = Fraction(pixel_aspect.replace(":", "/")) if pixel_aspect != "N/A" else Fraction(1)
+    expected = aspect_ratio(pixel_aspect)
     log.seek(0)
     aspects = [
         Fraction(int(match[1]), int(match[2])) or Fraction(1)
         for line in log
         if (match := re.search(rb"\[Parsed_showinfo_\S+ @ [^\]]+\].*\bsar:(\d+)/(\d+)", line))
     ]
-    if any(index >= len(aspects) or aspects[index] != (expected or 1) for index in indexes):
+    if any(index >= len(aspects) or aspects[index] != expected for index in indexes):
         raise ValueError("Decoded source pixel aspect does not match the fixed shot geometry.")
 
 
@@ -329,6 +332,8 @@ def packet_pixel_aspects(lines):
         if packet := re.search(rb"\] Packet:.*\bpts (-?\d+),", line):
             yield pts, aspect
             pts = int(packet[1])
+        elif b"Sequence Parameter Set" in line:
+            aspect = Fraction(1)
         elif field := re.search(
             rb"\b(aspect_ratio_idc|sar_width|sar_height)\s+[01]+ = (\d+)", line
         ):
@@ -342,8 +347,9 @@ def packet_pixel_aspects(lines):
     yield pts, aspect
 
 
-def check_embedded_pixel_aspect(source, mapping):
+def check_embedded_pixel_aspect(source, mapping, pixel_aspect):
     # MOV and Matroska can mask changes in H.264 sequence headers with one track-level SAR.
+    # That label may correct a uniform file, but it cannot be right for every part of a mixed one.
     selected = {entry["sourcePts"] for entry in mapping}
     args = [
         "-loglevel",
@@ -365,12 +371,13 @@ def check_embedded_pixel_aspect(source, mapping):
     ]
     with open(source, "rb") as media, ffmpeg(args, stdin=media, stdout=subprocess.DEVNULL) as trace:
         aspects = {
-            aspect
-            for pts, aspect in packet_pixel_aspects(trace.stderr)
-            if pts in selected and aspect
+            pts: aspect for pts, aspect in packet_pixel_aspects(trace.stderr) if pts is not None
         }
-    if len(aspects) > 1:
-        raise ValueError("Embedded H.264 pixel aspect changes inside the selected pictures.")
+    expected = aspect_ratio(pixel_aspect)
+    if len(set(aspects.values())) > 1 and any(aspects.get(pts) != expected for pts in selected):
+        raise ValueError(
+            "Source mixes H.264 pixel aspects, and the selected pictures do not match its label."
+        )
 
 
 def mapped_pictures(source, mapping, stream, picture, lens):
@@ -553,7 +560,7 @@ def conform_plan(source, options):
 def conform(source, destination, options):
     report, stream, picture = conform_plan(source, options)
     if stream.get("codec_name") == "h264":
-        check_embedded_pixel_aspect(source, report["frames"])
+        check_embedded_pixel_aspect(source, report["frames"], picture[5])
     lens = (
         lens_map(options["lens"], picture[3], destination / "lens.npz")
         if "lens" in options
@@ -618,6 +625,27 @@ def validate_audio(plate, report):
         raise ValueError("Plate audio range does not match the requested trim.")
 
 
+def audio_digest(media, inputs, outputs):
+    args = ["-copyts", *inputs, *outputs, "-f", "hash", "pipe:1"]
+    with ffmpeg(args, stdout=subprocess.PIPE, pass_fds=(media.fileno(),)) as decoder:
+        return decoder.stdout.read()
+
+
+def validate_sound(source, plate, report):
+    if report["audio"] is None:
+        return
+    start, end = Fraction(report["sourceStart"]), Fraction(report["sourceEnd"])
+    with open(source, "rb") as master, open(plate, "rb") as staged:
+        expected = audio_digest(master, *audio_options(master, report["audio"], start, end, 0))
+        actual = audio_digest(
+            staged,
+            [*INPUT, "-fd", str(staged.fileno()), "-i", "fd:"],
+            ["-map", "0:a:0", "-c:a", "pcm_s24le"],
+        )
+    if actual != expected:
+        raise ValueError("Plate audio does not match the source trim.")
+
+
 def validate(source, plate, mapping, options):
     report, stream, picture = conform_plan(source, options)
     with open(mapping, encoding="utf-8") as file:
@@ -635,6 +663,7 @@ def validate(source, plate, mapping, options):
     )
     validate_video(decoded, report)
     validate_audio(decoded, report)
+    validate_sound(source, plate, report)
     validate_pictures(source, plate, report, stream, picture)
 
 

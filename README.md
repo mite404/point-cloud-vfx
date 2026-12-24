@@ -214,6 +214,10 @@ arrays indexed by `[y, x]`, with `(x, y)` values. The maps must round-trip withi
 both sides are in bounds. Conform applies optional `crop: { x, y, width, height }` after the lens
 correction. Add the crop origin back to a plate coordinate before using the inverse map.
 
+A joined H.264 file can mix pixel shapes under one label. Conform refuses a trim whose shape does
+not match that label. Before publishing, it also compares the plate's pictures and sound with the
+source.
+
 Set `track` inside `conform` to a shot-relative file path to preserve a supplied track. Conform
 copies the track byte for byte as `track`. It does not solve, retime or convert camera data.
 If you exercise fixture generation on a real plate, run `prepare` before taking the approval hash

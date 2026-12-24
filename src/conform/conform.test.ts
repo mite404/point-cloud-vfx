@@ -512,37 +512,41 @@ test("normalizes the corners of a translated MOV quarter-turn", async () => {
   });
 }, 30_000);
 
-test("refuses a joined MOV with an embedded pixel aspect change masked by the container", async () => {
-  await withTake("geometry", async (dir) => {
-    for (const sar of [1, 2]) {
-      await ffmpeg([
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=s=160x96:r=24:d=0.25",
-        "-vf",
-        `setsar=${sar}`,
-        "-c:v",
-        "libx264",
-        "-x264-params",
-        "repeat-headers=1",
-        join(dir, `${sar}.mov`),
-      ]);
-    }
-    const list = join(dir, "join.txt");
-    await Bun.write(list, "file '1.mov'\nfile '2.mov'\n");
-    await ffmpeg(["-f", "concat", "-i", list, "-c", "copy", join(dir, "joined.mov")]);
-    await Bun.write(
-      join(dir, "shot.json"),
-      JSON.stringify({
-        version: 1,
-        source: "joined.mov",
-        conform: { startSeconds: 0, frameCount: 12 },
-      }),
-    );
-    await expect(prepare(dir)).rejects.toThrow(/pixel aspect/i);
-  });
-}, 30_000);
+test.each([
+  ["a square", 1],
+  ["an unlabelled", 0],
+])(
+  "refuses 2:1 pictures joined after %s clip in one MOV",
+  async (_, first) => {
+    await withTake("geometry", async (dir) => {
+      for (const sar of [first, 2]) {
+        await ffmpeg([
+          "-f",
+          "lavfi",
+          "-i",
+          "testsrc2=s=160x96:r=24:d=0.25",
+          "-vf",
+          `setsar=${sar}`,
+          "-c:v",
+          "libx264",
+          "-x264-params",
+          "repeat-headers=1",
+          join(dir, `${sar}.mov`),
+        ]);
+      }
+      const list = join(dir, "join.txt");
+      await Bun.write(list, `file '${first}.mov'\nfile '2.mov'\n`);
+      await ffmpeg(["-y", "-f", "concat", "-i", list, "-c", "copy", join(dir, "take.mov")]);
+      await writeShot(dir, { startSeconds: 0, frameCount: 12 });
+      await expect(prepare(dir)).rejects.toThrow(/pixel aspect/i);
+      await writeShot(dir, { startSeconds: "7/24", frameCount: 4 });
+      await expect(prepare(dir)).rejects.toThrow(/pixel aspect/i);
+      await writeShot(dir, { startSeconds: 0, frameCount: 6 });
+      expect((await Bun.file(await prepare(dir)).json()).picture).toMatchObject({ width: 160 });
+    });
+  },
+  30_000,
+);
 
 test.each([
   ["count", "-frames:v 1", /frame count/i],
@@ -554,6 +558,7 @@ test.each([
     /picture.*frame/i,
   ],
   ["audio", "-af atrim=end_sample=1000 -c:a pcm_s24le", /audio range/i],
+  ["sound", "-af volume=0 -c:a pcm_s24le", /audio does not match/i],
   [
     "colour",
     "-bsf:v h264_metadata=colour_primaries=6 -color_primaries smpte170m -movflags +write_colr",
@@ -564,7 +569,7 @@ test.each([
   "does not publish a staged plate with wrong %s",
   async (kind, filter, error) => {
     await withTake("24", async (dir) => {
-      await writeShot(dir, { startSeconds: 0, frameCount: 4 });
+      await writeShot(dir, { startSeconds: 0, frameCount: 6 });
       const uv = Bun.which("uv")!;
       const wrapper = join(dir, "uv");
       await Bun.write(
