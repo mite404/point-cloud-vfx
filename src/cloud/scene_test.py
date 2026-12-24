@@ -1,12 +1,16 @@
 import json
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 import OpenEXR
+
+from src.cloud import cloud as worker
 
 W, H = 40, 28
 DX, DY = 2, 1
@@ -118,7 +122,7 @@ def read_cloud(prefix):
     return xyz, rgb, source
 
 
-def verify(root, out, scenes, spacing):
+def verify(root, out, scenes, spacing, density):
     decoded = subprocess.check_output(
         [
             "ffmpeg",
@@ -140,6 +144,29 @@ def verify(root, out, scenes, spacing):
     for i in range(len(VIEWS)):
         cloud = read_cloud(out / f"subject/{i:05}")
         assert len(cloud[0]) > 0 and (cloud[2][:, 0] == i).all()
+        depth, geometry, _, sky, subject, _ = scenes[i]
+        quantized = depth.astype(np.float16).astype(float)
+        expected = set()
+        for y, x in zip(*np.nonzero(subject & ~sky), strict=True):
+            z = quantized[y, x]
+            if not np.isfinite(z) or z <= 0:
+                continue
+            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                if 0 <= ny < H and 0 <= nx < W:
+                    other = quantized[ny, nx]
+                    if np.isfinite(other) and other > 0 and abs(z - other) > min(z, other) / 20:
+                        break
+            else:
+                expected.add((x, y))
+        actual = [tuple(pixel) for pixel in cloud[2][:, 1:]]
+        assert len(set(actual)) == len(actual) and set(actual) <= expected
+        if density == "full":
+            assert set(actual) == expected, "full mode lost usable subject pixels"
+        else:
+            cells = {(x, y): tuple(np.floor(geometry[y, x] / spacing)) for x, y in expected}
+            counts = Counter(cells.values())
+            assert max(counts.values()) > 1, "fixture must put usable pixels in the same voxel"
+            assert Counter(cells[pixel] for pixel in actual) == dict.fromkeys(counts, 1)
         clouds.append(cloud)
     for layer, (xyz, rgb, source) in enumerate(clouds):
         assert np.isfinite(xyz).all()
@@ -181,7 +208,69 @@ def verify(root, out, scenes, spacing):
     report = json.loads((out / "result.json").read_text())
     assert report["setCount"] == len(clouds[0][0])
     assert report["subjectCounts"] == [len(c[0]) for c in clouds[1:]]
-    return report
+
+
+def settings(density):
+    return dict(density=density, pointSpacing=0.173, subjectMarginPixels=4)
+
+
+def run_worker(root, out, density):
+    return subprocess.check_output(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "src.cloud.cloud",
+            str(root / "plate.mov"),
+            str(root / "solve"),
+            str(root / "masks"),
+            str(out),
+            json.dumps(settings(density)),
+        ],
+        text=True,
+    )
+
+
+def check_geometry(root, scenes):
+    for density in ("full", "preview"):
+        out = root / density
+        out.mkdir()
+        result = run_worker(root, out, density)
+        assert not result.strip(), result
+        verify(root, out, scenes, settings(density)["pointSpacing"], density)
+
+
+def check_report(root):
+    for linked in (True, False):
+        out = root / str(linked)
+        out.mkdir()
+        report = out / "result.json"
+        target = root / "preserved.json" if linked else report
+        target.write_text("preserve me")
+        if linked:
+            report.symlink_to(target)
+        result = run_worker(root, out, "full")
+        assert target.read_text() == "preserve me", "cloud overwrote an existing report target"
+        assert "exists" in result and "result.json" in result, result
+
+
+def check_subject(root):
+    out, outside = root / "cloud", root / "outside"
+    out.mkdir()
+    outside.mkdir()
+    original_decode = worker.decoded_pictures
+
+    def move_directory(*args):
+        for i, frame in enumerate(original_decode(*args)):
+            if i == 1:
+                (out / "subject").rename(out / "original-subject")
+                (out / "subject").symlink_to(outside, target_is_directory=True)
+            yield frame
+
+    with patch.object(worker, "decoded_pictures", move_directory):
+        worker.build(root / "plate.mov", root / "solve", root / "masks", out, settings("full"))
+    assert not list(outside.iterdir()), "cloud followed the replacement subject link"
+    assert (out / "original-subject/00001-source.npy").is_file()
 
 
 if __name__ == "__main__":
@@ -191,25 +280,10 @@ if __name__ == "__main__":
         root = Path(tmp)
         scenes = [scene(i) for i in range(len(VIEWS))]
         write_inputs(root, scenes)
-        reports = []
-        for density, spacing in (("full", 0.0137), ("preview", 0.17)):
-            out = root / density
-            out.mkdir()
-            result = subprocess.check_output(
-                [
-                    sys.executable,
-                    "-B",
-                    "-m",
-                    "src.cloud.cloud",
-                    str(root / "plate.mov"),
-                    str(root / "solve"),
-                    str(root / "masks"),
-                    str(out),
-                    json.dumps(dict(density=density, pointSpacing=spacing, subjectMarginPixels=4)),
-                ],
-                text=True,
-            )
-            assert not result.strip(), result
-            reports.append(verify(root, out, scenes, spacing))
-        assert reports[0]["setCount"] > reports[1]["setCount"]
-        assert sum(reports[0]["subjectCounts"]) > sum(reports[1]["subjectCounts"])
+        match sys.argv[1]:
+            case "geometry":
+                check_geometry(root, scenes)
+            case "report":
+                check_report(root)
+            case "subject":
+                check_subject(root)

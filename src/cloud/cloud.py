@@ -119,6 +119,7 @@ def collect(db, plate, solve, masks, out, settings, record):
     (out / "subject").mkdir()
     subjects = []
     with ExitStack() as inputs:
+        subject_out = inputs.enter_context(pinned(out / "subject", directory=True))
         depths = inputs.enter_context(pinned(solve / "depths", directory=True))
         sky_masks = inputs.enter_context(pinned(masks / "sky", directory=True))
         subject_masks = inputs.enter_context(pinned(masks / "subject", directory=True))
@@ -147,7 +148,7 @@ def collect(db, plate, solve, masks, out, settings, record):
             subject_rows = points(valid & subject, depth, pose, lens, picture, pixels, index)
             if settings["density"] == "preview":
                 _, subject_rows = first_per_voxel(subject_rows, spacing)
-            write_cloud(out / "subject" / name, len(subject_rows), [subject_rows])
+            write_cloud(subject_out / name, len(subject_rows), [subject_rows])
             subjects.append(len(subject_rows))
             excluded = cv2.dilate(subject.astype(np.uint8), kernel) != 0
             set_rows = points(valid & ~excluded, depth, pose, lens, picture, pixels, index)
@@ -181,7 +182,8 @@ def build(plate, solve, masks, out, settings):
         setCount=set_count,
         subjectCounts=subjects,
     )
-    (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    with (out / "result.json").open("x", encoding="utf-8") as report:
+        report.write(json.dumps(result, indent=2) + "\n")
 
 
 if __name__ == "__main__":

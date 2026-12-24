@@ -1,15 +1,25 @@
 import { expect, test } from "bun:test";
-import { join } from "node:path";
 
-test("saved clouds match a moving camera and box in two views", () => {
-  const result = Bun.spawnSync([
-    "uv",
-    "run",
-    "--locked",
-    "--offline",
-    "python",
-    join(import.meta.dir, "scene_test.py"),
-  ]);
-  expect(result.stderr.toString()).toBe("");
-  expect(result.exitCode).toBe(0);
-}, 30_000);
+test.each([
+  ["geometry", "saved clouds match a moving camera and retain the right subject pixels"],
+  ["report", "the cloud worker leaves an existing report target untouched"],
+  ["subject", "a renamed subject directory cannot redirect later point files"],
+])(
+  "cloud %s: %s",
+  (check) => {
+    const result = Bun.spawnSync([
+      "uv",
+      "run",
+      "--locked",
+      "--offline",
+      "python",
+      "-B",
+      "-m",
+      "src.cloud.scene_test",
+      check,
+    ]);
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+  },
+  30_000,
+);
