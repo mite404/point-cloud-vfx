@@ -292,6 +292,7 @@ test(
 import cv2, numpy as np, sys
 from pathlib import Path
 p = Path(sys.argv[1])
+plate = cv2.VideoCapture(sys.argv[2])
 for i, x in enumerate([12, None, 39]):
     subject = cv2.imread(str(p / 'subject' / f'{i:05}.png'), -1)
     sky = cv2.imread(str(p / 'sky' / f'{i:05}.png'), -1)
@@ -304,8 +305,16 @@ for i, x in enumerate([12, None, 39]):
         assert subject[8, x] == 0 and subject[8, x+1] == 255
         assert tuple(overlay[8, x+1]) == (0, 255, 255)
     assert tuple(overlay[9, 1]) == (255, 255, 0)
+    ok, picture = plate.read()
+    assert ok
+    assert tuple(picture[15, [17, 44]].min(axis=1) > 235) == (
+        (True, False), (False, False), (False, True)
+    )[i]
+    assert np.array_equal(overlay[15, [17, 44]], picture[15, [17, 44]]), (i, 'figure')
+    assert np.array_equal(overlay[21, [17, 44]], picture[21, [17, 44]]), (i, 'rail')
 `,
         out,
+        join(dir, dirname(solve.stages.prepare.output), "plate.mov"),
       ]);
       expect(pixels.stderr.toString()).toBe("");
       expect(pixels.exitCode).toBe(0);
@@ -325,6 +334,11 @@ for i, x in enumerate([12, None, 39]):
         const newBytes = await Bun.file(join(next, file)).bytes();
         expect(Buffer.from(oldBytes).equals(newBytes)).toBe(index !== "00002");
       }
+      const manifestPath = join(dir, "shot.json");
+      const manifest = await Bun.file(manifestPath).json();
+      manifest.conform.frameCount = 2 ** 32;
+      await Bun.write(manifestPath, JSON.stringify(manifest));
+      expect((await shot(dir, {}, "status")).stages.masks).toMatchObject({ state: "stale" });
     }),
   30_000,
 );
@@ -361,7 +375,8 @@ def build_sam3_video_predictor(checkpoint_path, gpus_to_use):
     return None
 def run_sam3_video(frames, predictor, keywords):
     assert frames.shape == (3, 48, 72, 3)
-    assert not np.array_equal(frames[0], frames[1])
+    left_and_right = (frames[:, 15, [17, 44]].min(axis=2) > 235).tolist()
+    assert left_and_right == [[True, False], [False, False], [False, True]], left_and_right
     masks = np.zeros(frames.shape[:3], dtype=bool)
     if keywords == ['dancer', 'coat']:
         masks[0, 8:16, 13:22] = True

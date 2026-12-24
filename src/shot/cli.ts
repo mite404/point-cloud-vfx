@@ -14,7 +14,7 @@ import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
 import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
-import { maskOptions, matteKinds, matteNames, processMasks } from "../masks/masks.ts";
+import { isMatteName, maskOptions, matteKinds, matteNames, processMasks } from "../masks/masks.ts";
 import {
   hashCheckpoint,
   runSam3,
@@ -289,14 +289,14 @@ async function inspectConformInputs(
   };
 }
 
-async function matteLayer(dir: string, folder: string, allowed: Set<string>, snapshot?: string) {
+async function matteLayer(dir: string, folder: string, count: number, snapshot?: string) {
   await using opened = await checked(dir, folder, true);
   const inputs: [string, string][] = [];
   if (!opened) return inputs;
   if (snapshot) await mkdir(join(snapshot, folder), { recursive: true, mode: 0o700 });
   for (const name of (await readdir(fdPath(opened))).sort()) {
     const path = `${folder}/${name}`;
-    if (!allowed.has(name)) throw new Error(`Unknown mask filename or frame: ${path}`);
+    if (!isMatteName(name, count)) throw new Error(`Unknown mask filename or frame: ${path}`);
     await using file = await checked(fdPath(opened), name).catch((error: unknown) => {
       throw new Error(`${path}: ${message(error)}`, { cause: error });
     });
@@ -313,12 +313,11 @@ async function matteLayer(dir: string, folder: string, allowed: Set<string>, sna
 }
 
 async function matteInputs(dir: string, count: number, snapshot?: string) {
-  const allowed = new Set(matteNames(count));
   const layers = [];
   for (const kind of matteKinds) {
     layers.push({
       kind,
-      inputs: await matteLayer(dir, `${matteFolder}/${kind}`, allowed, snapshot),
+      inputs: await matteLayer(dir, `${matteFolder}/${kind}`, count, snapshot),
     });
   }
   return layers;
@@ -404,16 +403,14 @@ async function inspect(dir: string, manifest: Manifest) {
       plan[name] = { ...input, state: "pending" };
       continue;
     }
-    const valid = await verifiedFile(dir, name, manifest);
-    const ready = [
-      valid,
-      !input.inputError,
-      verified.inputHash === input.inputHash,
-      stages[name].deps.every((dep) => plan[dep].state === "verified"),
-    ];
+    const ready =
+      !input.inputError &&
+      verified.inputHash === input.inputHash &&
+      stages[name].deps.every((dep) => plan[dep].state === "verified") &&
+      (await verifiedFile(dir, name, manifest));
     plan[name] = {
       ...input,
-      state: ready.every(Boolean) ? "verified" : "stale",
+      state: ready ? "verified" : "stale",
       output: outputPath(name, verified.id),
       outputHash: verified.outputHash,
     };
