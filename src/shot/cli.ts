@@ -38,6 +38,7 @@ import {
   solvePreflight,
   solveRecord,
 } from "../solve/solve.ts";
+import { shotConfig } from "./config.ts";
 
 const stages = {
   assess: { deps: [], files: ["source"], costCents: 0 },
@@ -69,8 +70,7 @@ const run = z.strictObject({
   reason: z.string().optional(),
 });
 const manifestSchema = z.strictObject({
-  version: z.literal(1),
-  source: z.string().min(1),
+  ...shotConfig.shape,
   sourceHash: hash.optional(),
   assessmentOverrides: assessmentOverrides.optional(),
   conform: conformOptions.optional(),
@@ -427,6 +427,7 @@ async function fixtureInputHash(
       deps.map((dep) => dependencyHash(dep, plan[dep])),
       inputs,
       ...(name === "assess" ? [manifest.assessmentOverrides ?? []] : []),
+      ...(name === "generation" && manifest.meridian ? [manifest.meridian] : []),
     ]),
   );
   return { inputHash };

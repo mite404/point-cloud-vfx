@@ -18,17 +18,17 @@ This repository contains the [seven-stage PRD](docs/point-cloud-prd.md),
 
 [Eight full-resolution stills](references/stills/) from the making-of video:
 
-| Point cloud | Finished shot |
-| --- | --- |
-| ![Gate rendered as points][gate] | ![Finished gate with two performers][gate-final] |
-| ![Mirrored walkway as points][points] | ![Walkway after Meridian and MiniMax H3][final] |
+| Point cloud                           | Finished shot                                    |
+| ------------------------------------- | ------------------------------------------------ |
+| ![Gate rendered as points][gate]      | ![Finished gate with two performers][gate-final] |
+| ![Mirrored walkway as points][points] | ![Walkway after Meridian and MiniMax H3][final]  |
 
-| 3D reconstruction | Blender scene |
-| --- | --- |
+| 3D reconstruction                            | Blender scene                              |
+| -------------------------------------------- | ------------------------------------------ |
 | ![Vista4D walkway and camera frame][walkway] | ![Shared mirror in Geometry Nodes][mirror] |
 
-| Frame dimensions and length | Padding and resizing |
-| --- | --- |
+| Frame dimensions and length                    | Padding and resizing                     |
+| ---------------------------------------------- | ---------------------------------------- |
 | ![ComfyUI frame dimensions and length][length] | ![ComfyUI padding and resizing][padding] |
 
 [walkway]: references/stills/c171581c-Screenshot-2026-12-19-at-8.56.41-PM.png
@@ -111,7 +111,7 @@ and OpenCV. With an explicit trim, `solve` runs the local depth and camera job d
 Put a source clip and this `shot.json` in a shot directory, for example `shots/take-a/`:
 
 ```json
-{"version": 1, "source": "take.mov"}
+{ "version": 1, "source": "take.mov" }
 ```
 
 Use a path relative to the shot directory and do not use symlinks. The runner pins the source hash
@@ -347,7 +347,7 @@ including frames with no subject. Each uncompressed NumPy v1.0 array is row-majo
 | ------------ | ------ | ------------------------------------------------- |
 | `xyz.npy`    | `<f4`  | World X, Y, Z                                     |
 | `rgb.npy`    | `\|u1` | Full-range red, green, blue with Rec.709 transfer |
-| `source.npy` | `<u4`  | Plate frame index, solve pixel X, solve pixel Y  |
+| `source.npy` | `<u4`  | Plate frame index, solve pixel X, solve pixel Y   |
 
 ### Take A measurement with made-up geometry
 
@@ -431,9 +431,71 @@ Baku and Blender. After an upgrade, run `bun run snapshot:baku` and review the d
 
 [Baku]: https://github.com/anomalyco/baku
 
-## Check the ComfyUI graph
+## Dry-run a Meridian shot
 
-Run the static probe from the repository root.
+Add `meridian` to the existing `shot.json` while the runner is idle. Use the shot's intended width
+and height. Meridian selects the nearest target canvas by log aspect ratio and reports the matched
+condition canvas for the two prepared clips. The dry run does not resize or retime them.
+
+```json
+{
+  "version": 1,
+  "source": "take.mov",
+  "meridian": {
+    "width": 1920,
+    "height": 1080,
+    "frames": 73,
+    "seed": 1234,
+    "plate": "take-a/cond_source.mp4",
+    "guide": "take-a/cond_render.mp4",
+    "inputDir": "/absolute/path/to/ComfyUI/input",
+    "assetsDir": "/absolute/path/to/Meridian/assets",
+    "outputPrefix": "take-a/native"
+  }
+}
+```
+
+Point `inputDir` and `assetsDir` at directories accessible to both the CLI and ComfyUI.
+`plate` and `guide` are distinct files relative to ComfyUI's input directory. Use 73, 90, 107,
+124, 141, 158, 175 or 243 frames and supply the matching `fixed_embed_<frames>.pt` in `assetsDir`.
+The command checks file presence and readability. It does not inspect the video or embedding
+contents. Use a relative `outputPrefix` under the ComfyUI output directory.
+
+```sh
+bun run meridian shots/take-a/shot.json shots/take-a/meridian-dry-run
+```
+
+On glibc Linux and macOS, the command publishes a new directory only after writing both the exact
+API `graph.json` and a `recipe.json`. It refuses to replace an existing destination. The recipe lists
+inputs, sizes, frame count and outputs. Open `graph.json` directly in the ComfyUI editor. The PNG
+and MP4 branches both use the decoded images, so the PNGs do not pass through movie compression.
+The dry run never submits a job, edits `shot.json` or loads weights. The fixture runner includes
+the `meridian` settings in the generation input hash. Changing them invalidates generation and
+downstream results and requires a new spend approval. It leaves the guide and earlier stages intact.
+
+If you have an estimate from an approved route, add `generationEstimate` inside `meridian` with
+`route`, `amountMinor`, and a three-letter `currency` code. For example,
+`"generationEstimate": { "route": "my-approved-route", "amountMinor": 1250, "currency": "AUD" }`
+records an estimate of AUD 12.50 for generation. The recipe marks missing estimates as `unpriced`.
+Use zero only for a route known to be free. The estimate does not authorize spending.
+
+Without `COMFYUI_URL`, validation uses the [node schema snapshot][meridian-schema]. It verifies
+wiring against the official graph without claiming the server has the models. With a loopback
+`COMFYUI_URL` set, the command also refuses missing installed nodes, values outside the server's
+numeric limits, and missing or malformed menus or unavailable choices, including model and video
+filenames. Run preflight separately for permissions and VRAM. On the stock orb,
+`MeridianFrozenPrompt` is absent. The editor opens the API graph but cannot restore
+that node's two outgoing links until the node is installed. Reopen the original API JSON after
+installation rather than saving over it from the incomplete canvas.
+
+[meridian-schema]: src/comfy/meridian-object-info.json
+
+The snapshot records the input and output signatures from ComfyUI 0.50.0 `/object_info`, without
+local file inventories or display metadata. The `MeridianFrozenPrompt` entry comes from
+`comfyui/meridian_embed.py` in the pinned [Meridian] source. Set `COMFYUI_URL` when running
+`bun test src/comfy/meridian.test.ts` to compare the installed entries with the snapshot.
+
+The earlier static probe remains available as an upscale experiment:
 
 ```sh
 uv run python experiments/meridian/graph_probe.py

@@ -10,6 +10,7 @@
   "scripts": {
     "prepare": "lefthook install",
     "preflight": "bun scripts/preflight.ts",
+    "meridian": "bun src/comfy/meridian.ts",
     "shot": "bun src/shot/cli.ts",
     "snapshot:baku": "bun scripts/snapshot-baku.ts",
     "typecheck": "tsc --noEmit",

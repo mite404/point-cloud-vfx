@@ -49,7 +49,9 @@ const generationNodes: Record<string, { input: { required: Record<string, unknow
                   ? outputTypes[graph[value[0] as keyof typeof graph].class_type]?.[
                       value[1] as number
                     ]
-                  : "STRING",
+                  : typeof value === "number"
+                    ? "FLOAT"
+                    : "STRING",
               ],
             ]),
           ),
