@@ -57,10 +57,15 @@ return {size:[r.resolution_x, r.resolution_y, r.resolution_percentage],
 EVALUATE = """
 const group = D.node_groups.get('Cloud Points');
 if (!group) throw new Error('Saved scene has no Cloud Points modifier group');
+const { Matrix, Vector } = await import('mathutils');
 const set = D.objects.get('Set'), subject = D.objects.get('Subject');
-function setting(obj, name, value) {
+function setting(obj, name, value, frame) {
   const socket = group.interface.items_tree.values().find(item => item.name === name);
-  obj.modifiers.get('Cloud Points').properties.inputs[socket.identifier].value = value;
+  if (!socket) throw new Error('Missing Cloud Points setting: ' + name);
+  const property = obj.modifiers.get('Cloud Points').properties.inputs[socket.identifier];
+  property.value = value;
+  if (frame && !obj.keyframe_insert(property.path_from_id('value'), {frame}))
+    throw new Error('Could not keyframe ' + name);
   obj.update_tag();
 }
 for (const obj of [set, subject]) {
@@ -69,6 +74,74 @@ for (const obj of [set, subject]) {
   if (params.filter !== undefined) setting(obj, 'Edge Filter', params.filter);
 }
 if (params.frame) setting(subject, 'Frame', params.frame);
+const clouds = [set, subject];
+if (params.duplicate) {
+  setting(subject, 'Mirror Enabled', true);
+  const duplicate = subject.copy();
+  duplicate.data = subject.data.copy();
+  C.scene.collection.objects.link(duplicate);
+  duplicate.location = [1, 0, 0.5];
+  clouds.push(duplicate);
+}
+if (params.mirror) {
+  const plane = D.objects.get('Mirror Plane');
+  if (!plane) throw new Error('Saved scene has no Mirror Plane');
+  if (params.mirror === 'geometry') {
+    plane.location = [-4, 2.5, 3];
+    plane.rotation_euler = [0, params.upright ? Math.PI/2 : Math.acos(2/3), Math.atan2(2, 1)];
+    subject.location = params.secondBounce ? [13/9, 26/9, 35/9] : [1, 2, 3];
+    subject.rotation_euler = [0, 0, Math.PI/2];
+    subject.scale = [2, 3, 0.5];
+    for (const [frame, enabled] of [[1, false], [2, true], [4, true], [5, false]])
+      setting(subject, 'Mirror Enabled', enabled && !params.setOnly, frame);
+    const endDistance = params.secondBounce || params.upright ? 2 : 0.8;
+    for (const [frame, distance] of [[2, 0.25], [4, endDistance]])
+      setting(subject, 'Mirror Reveal Distance', distance, frame);
+    if (params.setOnly) setting(set, 'Mirror Enabled', true);
+    if (params.withoutMirror) {
+      const mirror = group.nodes.values().find(n => n.node_tree?.name === 'Point Mirror');
+      const incoming = group.links.values().find(l => l.to_node.name === mirror.name &&
+                                                      l.to_socket.name === 'Geometry');
+      const outgoing = group.links.values().find(l => l.from_node.name === mirror.name);
+      group.links.new(incoming.from_socket, outgoing.to_socket);
+    }
+    if (params.localSpace) {
+      const mirror = D.node_groups.get('Point Mirror');
+      const world = mirror.nodes.values().find(n => n.label === 'Cloud to World');
+      mirror.links.remove(mirror.links.values().find(l => l.to_node.name === world.name &&
+                                                         l.to_socket.name === 'Transform'));
+    }
+  } else {
+    const camera = C.scene.camera;
+    camera.animation_data_clear();
+    camera.data.animation_data_clear();
+    camera.location = [0, 0, 0];
+    camera.rotation_mode = 'XYZ';
+    camera.rotation_euler = [Math.PI/2, 0, 0];
+    camera.data.lens = 36;
+    camera.data.shift_x = camera.data.shift_y = 0;
+    C.scene.render.pixel_aspect_x = C.scene.render.pixel_aspect_y = 1;
+    const mesh = set.data;
+    mesh.vertices.add(1);
+    for (const [i, co] of [[0, [-1.5, 4, 0]], [1, [-0.8, 8, 0]]]) {
+      mesh.vertices[i].co = co;
+      mesh.color_attributes.get('color').data[i].color_srgb = i === 0 ? [0,0,1,1] : [0,1,0,1];
+    }
+    mesh.update();
+    const performer = D.objects.get('Subject 00000').data;
+    // At frame 2 the reflection sits just above and behind the reflected rail.
+    performer.vertices[0].co = [-1.76, 4.026, 0.18];
+    performer.color_attributes.get('color').data[0].color_srgb = [1,0,0,1];
+    performer.update();
+    plane.rotation_euler = [0, Math.PI/2, Math.PI/4];
+    for (const [frame, x] of [[1, 2.7], [2, 3.5], [3, 4.5]]) {
+      plane.location = [x, 0, 0];
+      plane.keyframe_insert('location', {frame});
+    }
+    setting(subject, 'Mirror Enabled', true);
+    setting(set, 'Mirror Enabled', params.mirror === 'both');
+  }
+}
 if (params.render) return true;
 
 // Baku does not expose evaluated point clouds directly; convert only for inspection.
@@ -86,13 +159,15 @@ if (params.trails) {
 const frames = params.frames.map(f => {
   C.scene.frame_set(f);
   const deps = C.evaluated_depsgraph_get();
-  return [set, subject].map(obj => {
+  return clouds.map(obj => {
     const mesh = obj.evaluated_get(deps).data;
     const length = Math.min(mesh.vertices.length, 8);
     return [mesh.vertices.length, ...Array.from({length}, (_, i) => [
       [...mesh.vertices[i].co],
       [...mesh.color_attributes.get('color').data[i].color],
-      mesh.attributes.get('source_frame').data[i].value
+      mesh.attributes.get('source_frame').data[i].value,
+      ...(params.mirror || params.duplicate ? [mesh.attributes.get('is_subject').data[i].value,
+        [...Matrix(obj.matrix_world).matmul(Vector(mesh.vertices[i].co))]] : [])
     ])];
   });
 });
@@ -451,10 +526,97 @@ def check_aspect_refusal(root):
     assert not any((root / ".shot").rglob("camera.blend"))
 
 
+def check_scene_upgrade(root, session, built):
+    scene = (root / built["output"]).with_name("camera.blend")
+    ba(session, "session.open", path=str(scene))
+    old_scene = scene.with_name("pre-mirror.blend")
+    ba(
+        session,
+        "script.run",
+        code="""
+const group = D.node_groups.get('Cloud Points');
+const mirror = group.nodes.values().find(n => n.node_tree?.name === 'Point Mirror');
+const input = group.links.values().find(l => l.to_node.name === mirror.name &&
+                                           l.to_socket.name === 'Geometry');
+const output = group.links.values().find(l => l.from_node.name === mirror.name);
+group.links.new(input.from_socket, output.to_socket);
+group.nodes.remove(mirror);
+for (const socket of group.interface.items_tree.values())
+  if (socket.name.startsWith('Mirror ')) group.interface.remove(socket);
+D.objects.remove(D.objects.get('Mirror Plane'), {do_unlink:true});
+""",
+        post=dict(save=str(old_scene)),
+    )
+    old_scene.replace(scene)
+    ba(session, "session.shutdown")
+    bundle = {path: path.read_bytes() for path in scene.parent.rglob("*") if path.is_file()}
+    path = root / "shot.json"
+    manifest = json.loads(path.read_text())
+    verified = manifest["verified"]
+    cloud = verified["cloud"].copy()
+    upstream = [verified[stage]["outputHash"] for stage in ("prepare", "solve", "masks", "cloud")]
+
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+
+    # Model a verified version-6 bundle with the same upstream outputs and scene settings.
+    frame_count = manifest["conform"]["frameCount"]
+    cache = ["cloud-full/set.ply", *[f"cloud-full/frame-{i + 1}.ply" for i in range(frame_count)]]
+    verified["scene"].update(
+        inputHash=digest(["scene", 6, upstream, {}]),
+        outputHash=digest(
+            [
+                hashlib.sha256(bundle[scene.parent / name]).hexdigest()
+                for name in ["result.json", "camera.blend", "plate.mov", *cache]
+            ]
+        ),
+    )
+    path.write_text(json.dumps(manifest))
+    after = shot(root, "resume", "scene")["stages"]["scene"]
+    assert after["output"] != built["output"], "resume reused the pre-mirror bundle"
+    assert after["state"] == "verified"
+    assert all(path.read_bytes() == data for path, data in bundle.items())
+    assert json.loads(path.read_text())["verified"]["cloud"] == cloud
+    new_scene = (root / after["output"]).with_name("camera.blend")
+    ba(session, "session.open", path=str(new_scene))
+    assert ba(
+        session,
+        "script.run",
+        code="""
+const controls = D.node_groups.get('Cloud Points').interface.items_tree.values().map(s => s.name);
+return !!D.objects.get('Mirror Plane') &&
+       controls.includes('Mirror Enabled') && controls.includes('Mirror Reveal Distance');
+""",
+    )["result"]
+    return new_scene
+
+
+def check_duplicate(scene, session, density):
+    ba(session, "session.open", path=str(scene))
+    data = ba(
+        session,
+        "script.run",
+        code=EVALUATE,
+        params=dict(frames=[37], density=density, filter=True, duplicate=True),
+    )["result"]
+    ba(session, "session.shutdown")
+    [(static, subject, duplicate)] = data["frames"]
+    assert [static[0], subject[0], duplicate[0]] == [1, 2, 2], (density, duplicate)
+    for row in duplicate[1:]:
+        assert row[2:4] == [36, True], (density, row)
+        assert row[1] == subject[1][1], (density, row)
+    np.testing.assert_allclose(
+        sorted(row[-1] for row in duplicate[1:]), [[-1, 2, 0.5], [1, 2, 0.5]], atol=2e-6
+    )
+
+
 def check_nodes(root, session):
     _, _, cloud_name = inputs(root, 160, 90, 73, False, False, markers=True)
-    original = root / shot(root, "run", "scene")["stages"]["scene"]["output"]
-    scene = original.with_name("camera.blend")
+    built = shot(root, "run", "scene")["stages"]["scene"]
+    scene = check_scene_upgrade(root, session, built)
+    ba(session, "session.shutdown")
+    for density in ("Preview", "Full"):
+        check_duplicate(scene, session, density)
     ba(session, "session.open", path=str(scene))
 
     def evaluate(**settings):
@@ -475,7 +637,7 @@ def check_nodes(root, session):
     result = evaluate()
     check_markers(result)
     check_markers(evaluate(density="Full"))
-    assert (result["groups"], result["materials"], result["objects"]) == (1, 1, 76)
+    assert (result["groups"], result["materials"], result["objects"]) == (1, 1, 77)
     assert all(subject[0] == 2 for _, subject in evaluate(filter=False)["frames"])
     assert all(subject == result["frames"][1][1] for _, subject in evaluate(frame=73)["frames"])
     try:
@@ -549,12 +711,99 @@ def check_nodes(root, session):
     assert 0 < red_marker(render("smaller")).sum() < red.sum()
 
 
+def check_mirror(root, session, render=False):
+    inputs(root, 160, 90, 3 if render else 5, False, False, markers=True)
+    output = root / shot(root, "run", "scene")["stages"]["scene"]["output"]
+    scene = output.with_name("camera.blend")
+
+    def evaluate(**settings):
+        ba(session, "session.open", path=str(scene))
+        result = ba(session, "script.run", code=EVALUATE, params=settings)["result"]
+        if not render:
+            ba(session, "session.shutdown")
+        return result
+
+    if render:
+        for mode in ("performer", "both"):
+            evaluate(mirror=mode, density="Preview", radius=0.14, frame=1, filter=True, render=True)
+            for frame in (1, 2, 3):
+                image_path = root / f"{mode}-{frame}.png"
+                ba(
+                    session,
+                    "render.frame",
+                    path=str(image_path),
+                    frame=frame,
+                    samples=16,
+                    attach="none",
+                )
+                image = cv2.imread(str(image_path))
+                assert image is not None
+                blue, green, red = image.astype(np.int16).transpose(2, 0, 1)
+                performers = (red - np.maximum(green, blue) > 80).astype(np.uint8)
+                assert cv2.connectedComponents(performers)[0] == 3, (mode, frame)
+                if frame == 2:
+                    overlap = image[42, 64]
+                    front_color = [255, 0, 0] if mode == "both" else [0, 0, 255]
+                    np.testing.assert_allclose(overlap, front_color, atol=35, err_msg=mode)
+                    assert performers[39, 64], f"{mode}: reflected performer hidden beside the rail"
+                front = 0 if mode == "both" and frame == 2 else 1
+                assert image[45, 64, front] > 150 and image[45, 64, 1 - front] < 40, (
+                    mode,
+                    frame,
+                    image[45, 64],
+                )
+            ba(session, "session.shutdown")
+        return
+
+    expected = [-41 / 9, 26 / 9, 35 / 9]
+
+    def assert_reflected(rows, position):
+        matches = [row for row in rows if np.allclose(row[-1], position, atol=2e-6)]
+        assert matches, f"Missing reflected world position {position}; got {[r[-1] for r in rows]}"
+        return matches[0]
+
+    settings = dict(mirror="geometry", frames=[1, 2, 3, 4, 5], frame=2)
+    for density in ("Preview", "Full"):
+        settings["density"] = density
+        frames = evaluate(**settings)["frames"]
+        baseline = evaluate(**settings, withoutMirror=True)["frames"]
+        assert frames[0] == frames[4] == baseline[0] == baseline[4]
+        assert all(static == baseline[0][0] for static, _ in frames)
+        assert [subject[0] for _, subject in frames] == [2, 3, 3, 4, 2]
+        original, seam = baseline[0][1][1:]
+        assert original[2:4] == seam[2:4] == [1, True]
+        assert baseline[0][0][1][3] is False
+        seam_copies = [row for row in frames[1][1][1:] if row[1:4] == seam[1:4]]
+        assert len(seam_copies) == 2
+        for row in seam_copies:
+            np.testing.assert_allclose(row[-1], seam[-1], atol=2e-6)
+        reflected = assert_reflected(frames[3][1][1:], expected)
+        assert reflected[1:4] == original[1:4]
+
+    set_only = evaluate(**settings, setOnly=True)["frames"][3]
+    assert [cloud[0] for cloud in set_only] == [2, 2]
+    assert set_only[0][1][1:4] == set_only[0][2][1:4] == baseline[0][0][1][1:4]
+    upright = evaluate(**settings, upright=True)["frames"][3][1]
+    assert_reflected(upright[1:], [-4.2, 3.6, 3])
+    bounced = evaluate(**settings, secondBounce=True)["frames"][3][1]
+    assert_reflected(bounced[1:], [-5, 2, 3])
+    wrong = evaluate(**settings, localSpace=True)["frames"][3][1]
+    try:
+        assert_reflected(wrong[1:], expected)
+    except AssertionError as error:
+        assert "Missing reflected world position" in str(error)
+    else:
+        raise AssertionError("Using local positions passed the world-space assertion")
+
+
 if __name__ == "__main__":
     scratch = Path(".amp/in").resolve()
     scratch.mkdir(parents=True, exist_ok=True)
     session = f"scene-test-{os.getpid()}"
     with TemporaryDirectory(dir=scratch, prefix="blender-scene-test-") as tmp:
         try:
+            check_mirror(Path(tmp) / "mirror", session)
+            check_mirror(Path(tmp) / "mirror-render", session, render=True)
             check_nodes(Path(tmp) / "markers", session)
             check_aspect_refusal(Path(tmp) / "changing-aspect")
             for index, (width, height) in enumerate(SIZES):

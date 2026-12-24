@@ -6,6 +6,10 @@ for (const obj of D.objects.values()) D.objects.remove(obj, {do_unlink:true});
 const sources = D.collections.get('Subject Frames') ?? D.collections.new('Subject Frames');
 for (const mesh of D.meshes.values()) if (mesh.users === 0) D.meshes.remove(mesh);
 for (const data of D.cameras.values()) if (data.users === 0) D.cameras.remove(data);
+for (const name of ['Cloud Points', 'Point Mirror']) {
+  const old = D.node_groups.get(name);
+  if (old) D.node_groups.remove(old);
+}
 const {plate, fps, scale, frames, aspect, preview} = params;
 const r = scene.render;
 r.resolution_x = plate.width;
@@ -91,6 +95,115 @@ function cloud(name, prefix, count, collection) {
   return obj;
 }
 
+function graph(group) {
+  function input(name, type, description) {
+    const socket = group.interface.new_socket(name, {in_out:'INPUT', socket_type:'NodeSocket' + type});
+    socket.description = description;
+    return socket;
+  }
+  function node(type, x, y) {
+    const n = group.nodes.new(type);
+    n.location = [x, y];
+    return n;
+  }
+  function wire(from, output, to, input) {
+    group.links.new(from.outputs[output], to.inputs[input]);
+  }
+  function math(operation, x, y) {
+    const n = node('ShaderNodeMath', x, y);
+    n.operation = operation;
+    return n;
+  }
+  function gate(operation, x, y) {
+    const n = node('FunctionNodeBooleanMath', x, y);
+    n.operation = operation;
+    return n;
+  }
+  return {input, node, wire, math, gate};
+}
+
+function pointMirror(plane) {
+  const group = D.node_groups.new('Point Mirror', 'GeometryNodeTree');
+  const {input, node, wire, math, gate} = graph(group);
+  function vector(operation, x, y) {
+    const n = node('ShaderNodeVectorMath', x, y);
+    n.operation = operation;
+    return n;
+  }
+  input('Geometry', 'Geometry', 'Original points');
+  input('Enabled', 'Bool', 'Add the reflected branch');
+  input('Reveal Distance', 'Float', 'World-space distance from the plane; negative reveals all');
+  group.interface.new_socket('Geometry', {in_out:'OUTPUT', socket_type:'NodeSocketGeometry'});
+  const controls = node('NodeGroupInput', -1200, 580);
+  const cloud = node('GeometryNodeObjectInfo', -1000, -80);
+  cloud.transform_space = 'ORIGINAL';
+  wire(node('GeometryNodeSelfObject', -1200, -80), 'Self Object', cloud, 'Object');
+  const world = node('FunctionNodeTransformPoint', -780, -80);
+  world.label = 'Cloud to World';
+  wire(cloud, 'Transform', world, 'Transform');
+  wire(node('GeometryNodeInputPosition', -1000, 140), 'Position', world, 'Vector');
+  const inverse = node('FunctionNodeInvertMatrix', -780, -320);
+  wire(cloud, 'Transform', inverse, 'Matrix');
+
+  const mirror = node('GeometryNodeObjectInfo', -1200, -500);
+  mirror.transform_space = 'ORIGINAL';
+  mirror.inputs['Object'].default_value = plane;
+  // The guide lies in local XY. Crossing its transformed axes gives the world normal.
+  const cross = vector('CROSS_PRODUCT', -780, -570);
+  for (const [i, axis] of [[0, [1, 0, 0]], [1, [0, 1, 0]]]) {
+    const tangent = node('FunctionNodeTransformDirection', -1000, -510 - i * 170);
+    tangent.inputs['Direction'].default_value = axis;
+    wire(mirror, 'Transform', tangent, 'Transform');
+    wire(tangent, 'Direction', cross, i);
+  }
+  const normal = vector('NORMALIZE', -580, -510);
+  wire(cross, 'Vector', normal, 0);
+  const delta = vector('SUBTRACT', -580, -80);
+  wire(world, 'Vector', delta, 0);
+  wire(mirror, 'Location', delta, 1);
+  const distance = vector('DOT_PRODUCT', -360, -80);
+  wire(delta, 'Vector', distance, 0);
+  wire(normal, 'Vector', distance, 1);
+
+  const absolute = math('ABSOLUTE', -150, 160);
+  wire(distance, 'Value', absolute, 0);
+  const within = math('LESS_THAN', 30, 250);
+  wire(absolute, 0, within, 0);
+  wire(controls, 'Reveal Distance', within, 1);
+  const unlimited = math('LESS_THAN', 30, 70);
+  wire(controls, 'Reveal Distance', unlimited, 0);
+  unlimited.inputs[1].default_value = 0;
+  const visible = gate('OR', 220, 250);
+  wire(within, 0, visible, 0);
+  wire(unlimited, 0, visible, 1);
+  const copy = node('GeometryNodeSeparateGeometry', 410, 350);
+  wire(controls, 'Geometry', copy, 'Geometry');
+  wire(visible, 0, copy, 'Selection');
+
+  const twice = math('MULTIPLY', -150, -120);
+  wire(distance, 'Value', twice, 0);
+  twice.inputs[1].default_value = -2;
+  const offset = vector('SCALE', 30, -190);
+  wire(normal, 'Vector', offset, 0);
+  wire(twice, 0, offset, 'Scale');
+  const local = node('FunctionNodeTransformDirection', 220, -190);
+  wire(offset, 'Vector', local, 'Direction');
+  wire(inverse, 'Matrix', local, 'Transform');
+  const reflected = node('GeometryNodeSetPosition', 610, 350);
+  wire(copy, 'Selection', reflected, 'Geometry');
+  wire(local, 'Direction', reflected, 'Offset');
+  const both = node('GeometryNodeJoinGeometry', 810, 420);
+  wire(controls, 'Geometry', both, 'Geometry');
+  wire(reflected, 'Geometry', both, 'Geometry');
+  const enabled = node('GeometryNodeSwitch', 1010, 580);
+  enabled.input_type = 'GEOMETRY';
+  wire(controls, 'Enabled', enabled, 'Switch');
+  wire(controls, 'Geometry', enabled, 'False');
+  wire(both, 'Geometry', enabled, 'True');
+  wire(enabled, 'Output', node('NodeGroupOutput', 1210, 580), 'Geometry');
+  return group;
+}
+
 const material = D.materials.get('Cloud Emission') ?? D.materials.new('Cloud Emission');
 material.use_nodes = true;
 const shader = material.node_tree;
@@ -104,17 +217,10 @@ const surface = shader.nodes.new('ShaderNodeOutputMaterial');
 shader.links.new(color.outputs['Color'], light.inputs['Color']);
 shader.links.new(light.outputs[0], surface.inputs['Surface']);
 
-const group = D.node_groups.get('Cloud Points') ?? D.node_groups.new('Cloud Points', 'GeometryNodeTree');
-group.nodes.clear();
-group.interface.clear();
-function input(name, type, description) {
-  const socket = group.interface.new_socket(name, {in_out:'INPUT', socket_type:'NodeSocket' + type});
-  socket.description = description;
-  return socket;
-}
+const group = D.node_groups.new('Cloud Points', 'GeometryNodeTree');
+const {input, node, wire, math, gate} = graph(group);
 input('Geometry', 'Geometry', 'Static set mesh');
-const subjectInput = input('Use Subject Frames', 'Bool', 'Select from the generated subject meshes');
-subjectInput.hide_in_modifier = true;
+input('Use Subject Frames', 'Bool', 'Select from the generated subject meshes').hide_in_modifier = true;
 const frameInput = input('Frame', 'Int', '0 follows the timeline; positive values select a Blender frame');
 frameInput.min_value = 0;
 const radius = input('Radius', 'Float', 'Point radius in scene units');
@@ -122,26 +228,12 @@ radius.default_value = 0.01 * (scale.metresPerUnit ?? 1);
 radius.min_value = 0;
 input('Density', 'Menu', 'Auto previews in the viewport and uses full density in renders');
 input('Edge Filter', 'Bool', 'Hide subject points on the one-pixel matte rim');
+input('Mirror Enabled', 'Bool', 'Add a reflection of this cloud');
+const reveal = input('Mirror Reveal Distance', 'Float', 'Reveal reflections within this world-space distance; -1 reveals all');
+reveal.min_value = -1;
+reveal.default_value = -1;
 group.interface.new_socket('Geometry', {in_out:'OUTPUT', socket_type:'NodeSocketGeometry'});
 
-function node(type, x, y) {
-  const n = group.nodes.new(type);
-  n.location = [x, y];
-  return n;
-}
-function wire(from, output, to, input) {
-  group.links.new(from.outputs[output], to.inputs[input]);
-}
-function math(operation, x, y) {
-  const n = node('ShaderNodeMath', x, y);
-  n.operation = operation;
-  return n;
-}
-function gate(operation, x, y) {
-  const n = node('FunctionNodeBooleanMath', x, y);
-  n.operation = operation;
-  return n;
-}
 function attribute(name, type, x, y) {
   const n = node('GeometryNodeInputNamedAttribute', x, y);
   n.data_type = type;
@@ -220,7 +312,23 @@ wire(controls, 'Radius', points, 'Radius');
 const paint = node('GeometryNodeSetMaterial', 660, 450);
 paint.inputs['Material'].default_value = material;
 wire(points, 'Points', paint, 'Geometry');
-wire(paint, 'Geometry', node('NodeGroupOutput', 880, 450), 'Geometry');
+const label = node('GeometryNodeStoreNamedAttribute', 880, 450);
+label.data_type = 'BOOLEAN';
+label.domain = 'POINT';
+label.inputs['Name'].default_value = 'is_subject';
+wire(paint, 'Geometry', label, 'Geometry');
+wire(controls, 'Use Subject Frames', label, 'Value');
+
+const plane = D.objects.new('Mirror Plane', null);
+scene.collection.objects.link(plane);
+plane.empty_display_type = 'CIRCLE';
+plane.rotation_euler = [0, Math.PI / 2, 0];
+const mirror = node('GeometryNodeGroup', 1100, 450);
+mirror.node_tree = pointMirror(plane);
+wire(label, 'Geometry', mirror, 'Geometry');
+wire(controls, 'Mirror Enabled', mirror, 'Enabled');
+wire(controls, 'Mirror Reveal Distance', mirror, 'Reveal Distance');
+wire(mirror, 'Geometry', node('NodeGroupOutput', 1320, 450), 'Geometry');
 
 const set = cloud('Set', 'set', preview.setCount, scene.collection);
 for (const [i, count] of preview.subjectCounts.entries()) {
@@ -229,14 +337,14 @@ for (const [i, count] of preview.subjectCounts.entries()) {
 }
 const display = D.objects.new('Subject', D.meshes.new('Subject'));
 scene.collection.objects.link(display);
+// Blender copies the interface default into each modifier when its group is assigned.
+const subjectRole = group.interface.items_tree.get('Use Subject Frames');
 for (const obj of [set, display]) {
+  subjectRole.default_value = obj === display;
   const mod = obj.modifiers.new('Cloud Points', 'NODES');
   mod.node_group = group;
 }
-C.view_layer.update();
-const selection = group.interface.items_tree.values().find(s => s.name === 'Use Subject Frames');
-display.modifiers.get('Cloud Points').properties.inputs[selection.identifier].value = true;
-display.update_tag();
+subjectRole.default_value = false;
 scene.frame_set(1);
 return true;
 `;

@@ -403,6 +403,17 @@ Select `Set` or `Subject` and open the **Cloud Points** modifier:
   verified cloud as built. Rerun `cloud` at full density if it was built in preview mode.
 - **Edge Filter** on `Subject` hides the one-pixel rim of the subject matte. It leaves the source
   mesh and static set unchanged.
+- **Mirror Enabled** adds reflected points and leaves the originals in place. It starts off on
+  both objects. Turn it on for `Set`, `Subject`, or both to choose what reflects.
+- **Mirror Reveal Distance** limits the reflection to points within that distance of the plane,
+  in scene units. Use `0` to hide the reflection, or leave it at `-1` to show all reflected points.
+
+Move or rotate **Mirror Plane** in the viewport or Outliner. Its local XY plane extends beyond
+the circle guide. Keep it upright to preserve the performer's foot height. To animate it, key
+the guide's location and rotation with Blender's regular transform keyframes. Hover over
+**Mirror Enabled** or **Mirror Reveal Distance** in the modifier and press `I` to key the switch
+or reveal. Key the reveal from `0` to a positive distance to grow the reflection outward from
+the plane. The reflected points keep their source color, `source_frame`, and `is_subject` label.
 
 The `.blend` stores at most 1,000,000 source vertices across the set and all subject frames, with
 at least one sample per nonempty mesh. Full mode reads the set and the selected subject frame
