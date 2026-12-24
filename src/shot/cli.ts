@@ -5,9 +5,10 @@ import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
 import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
 import {
+  hashCheckpoint,
   runSolve,
-  solveEnvironmentKey,
   solveFiles,
+  solveIdentity,
   solveOptions,
   solvePlate,
   solvePreflight,
@@ -89,7 +90,6 @@ const defaultTarget: Stage = "finish";
 const fixtureVersion = 2;
 const assessmentVersion = 4;
 const conformVersion = 1;
-const solveVersion = 1;
 const managedPath = /^(?:\.shot(?:\/|[-]|$)|shot\.json(?:\/|$))/;
 const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -272,10 +272,9 @@ async function stageInputHash(
       inputHash: digest(
         JSON.stringify([
           "solve",
-          solveVersion,
+          solveIdentity,
           dependencyHash("prepare", plan.prepare),
           manifest.solve,
-          await solveEnvironmentKey(),
         ]),
       ),
     };
@@ -515,12 +514,7 @@ async function writeConformOutput(
   return expected;
 }
 
-async function writeSolveOutput(
-  root: FileHandle,
-  staging: FileHandle,
-  manifest: Manifest,
-  files: string[],
-) {
+async function approvedSolveRuntime(requested?: string) {
   const { runtime, report } = await solvePreflight();
   if (!runtime) {
     const reasons = report.checks.flatMap((check) =>
@@ -528,6 +522,25 @@ async function writeSolveOutput(
     );
     throw new ShotStop("blocked", reasons.join(" "));
   }
+  const checkpointSha256 = await hashCheckpoint(runtime);
+  if (requested && requested !== checkpointSha256) {
+    throw new ShotStop(
+      "blocked",
+      "Pi3X checkpoint SHA-256 does not match shot.solve.checkpointSha256.",
+    );
+  }
+  return { runtime, checkpointSha256 };
+}
+
+async function writeSolveOutput(
+  root: FileHandle,
+  staging: FileHandle,
+  manifest: Manifest,
+  files: string[],
+) {
+  const { runtime, checkpointSha256 } = await approvedSolveRuntime(
+    manifest.solve?.checkpointSha256,
+  );
   const prepared = manifest.verified.prepare;
   if (!prepared || !(await verifiedFile(fdPath(root), "prepare", manifest))) {
     throw new ShotStop(
@@ -543,9 +556,12 @@ async function writeSolveOutput(
   const destination = fdPath(staging, process.pid);
   const shape = await solvePlate(input, await map.readFile("utf8"));
   const scale = manifest.solve?.metersPerUnit;
-  await runSolve(runtime, input, destination, shape, scale);
+  await runSolve(runtime, plate, staging, shape, scale);
+  if (checkpointSha256 !== (await hashCheckpoint(runtime))) {
+    throw new Error("Pi3X checkpoint SHA-256 changed during the solve.");
+  }
   const hashes = await artifactHashes(fdPath(staging), files.slice(1), true);
-  const record = await solveRecord(runtime, destination, shape, scale);
+  const record = await solveRecord(input, destination, shape, checkpointSha256, scale);
   if (!hashes) throw new Error("Solve did not produce all expected artifacts.");
   const bytes = `${JSON.stringify(record, null, 2)}\n`;
   await writeNew(join(fdPath(staging), artifact), bytes);

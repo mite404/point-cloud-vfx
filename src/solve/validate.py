@@ -6,6 +6,7 @@ from fractions import Fraction
 from math import sqrt
 from pathlib import Path
 
+import cv2
 import numpy as np
 import OpenEXR
 
@@ -18,6 +19,10 @@ def video_shape(path, label, count, width, height):
             "ffprobe",
             "-v",
             "error",
+            "-f",
+            "mov",
+            "-protocol_whitelist",
+            "file",
             "-select_streams",
             "v",
             "-show_frames",
@@ -113,8 +118,32 @@ def usable_depth(path, index, width, height):
         raise ValueError(f"Depth frame {index}: {error}") from error
 
 
-def validate(folder, count, width, height):
-    video_shape(regular(folder / "video.mp4"), "Solve video", count, width, height)
+def check_pictures(plate, solved, count):
+    original = cv2.VideoCapture(str(plate))
+    returned = cv2.VideoCapture(str(solved))
+    try:
+        for index in range(count):
+            pictures = []
+            for capture in (original, returned):
+                ok, frame = capture.read()
+                if not ok:
+                    raise ValueError(f"Solve video frame {index}: could not compare plate pixels")
+                small = cv2.resize(frame, (96, 64), interpolation=cv2.INTER_AREA)
+                pictures.append(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.int16))
+            # Area sampling tolerates codec noise; tile means still detect local shifts.
+            difference = np.abs(pictures[0] - pictures[1])
+            tile_errors = difference.reshape(8, 8, 12, 8).mean(axis=(1, 3))
+            if difference.mean() > 4 or tile_errors.max() > 12:
+                raise ValueError(f"Solve video frame {index}: pictures differ from plate pixels")
+    finally:
+        original.release()
+        returned.release()
+
+
+def validate(folder, plate, count, width, height):
+    solved = regular(folder / "video.mp4")
+    video_shape(solved, "Solve video", count, width, height)
+    check_pictures(plate, solved, count)
     depth = folder / "depths"
     if not stat.S_ISDIR(depth.lstat().st_mode):
         raise ValueError("Expected a depths directory")
@@ -167,8 +196,9 @@ try:
     count, width, height = map(int, arguments[:3])
     if mode == "plate":
         video_shape(path, "Prepared plate", count, width, height)
+        print("true")
     else:
-        frames = validate(Path(path), count, width, height)
+        frames = validate(Path(path), arguments[4], count, width, height)
         print(
             json.dumps(
                 {

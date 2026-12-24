@@ -237,7 +237,9 @@ file described above to record approved Vista4D and Pi3X use. Point `VISTA4D_ROO
 checkout at `0aebdee6384af74868c1ce392719bbe619a405ef`, `VISTA4D_PYTHON` at its CUDA interpreter,
 and `PI3X_CHECKPOINT` at the existing `model.safetensors` file in a folder ending in `Pi3X`.
 The solve-only gate needs neither SAM3 nor ComfyUI. It probes the local environment without
-loading weights. The job runs with model downloads disabled and passes an empty keyword list.
+loading weights. Both the probe and the job need Linux user and network namespaces and util-linux
+`unshare`. They refuse to run if they cannot start in an isolated network namespace. The job
+also disables model downloads and passes an empty keyword list.
 
 ```sh
 bun run preflight --stage=solve
@@ -246,11 +248,18 @@ bun run shot run shots/take-a solve
 
 Read `stages.solve.output` for `result.json`. Its directory contains `video.mp4`, `cameras.npz`,
 zero-indexed `depths/*.exr` and `solve.log`. The runner decodes the video and checks its frame
-count, dimensions and 24 fps timing. Each frame needs a rigid camera pose, positive focal
+count, dimensions and 24 fps timing, and compares each frame with the prepared plate using a
+compression-tolerant luma check. Each frame needs a rigid camera pose, positive focal
 lengths, and a half-float Y depth map with finite values and at least 95% positive pixels. The
 record gives Pi3X's internal dimensions and both directions of the saved pixel transform. The
 saved solve uses the prepared plate's pixels without another crop or resize. Vista4D may write
 empty mask folders or empty masks as placeholders; the solve does not verify masks.
+
+The solve record saves the Vista4D revision and checkpoint SHA-256. A verified solve can travel
+with its shot to a machine without Vista4D, CUDA or the checkpoint. To request specific weights,
+set `solve.checkpointSha256` in `shot.json` to the expected SHA-256. This setting changes the solve
+input hash, and a new job refuses to use different bytes. Changing the local runtime paths alone
+does not invalidate a published solve.
 
 Depth and camera translation use relative units. If a measurement establishes metres per solve
 unit, set `solve: { "metersPerUnit": 2.5 }` in `shot.json` with that measured factor. Vista4D then

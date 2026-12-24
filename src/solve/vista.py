@@ -4,16 +4,6 @@ import sys
 from pathlib import Path
 
 
-def offline(event, args):
-    if event == "socket.__new__":
-        if args[1] in (2, 10):  # AF_INET and AF_INET6; CUDA may use local Unix sockets.
-            raise RuntimeError("Vista4D must run offline")
-    elif event.startswith("socket.") and event not in ("socket.bind", "socket.connect"):
-        raise RuntimeError("Vista4D must run offline")
-    elif event in ("socket.bind", "socket.connect") and not isinstance(args[1], (str, bytes)):
-        raise RuntimeError("Vista4D must run offline")
-
-
 def check_decoder(path, expected):
     import cv2
 
@@ -35,7 +25,6 @@ def check_decoder(path, expected):
 
 mode, root, *args = sys.argv[1:]
 os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", IMAGEIO_NO_INTERNET="1")
-sys.addaudithook(offline)
 sys.path.insert(0, root)
 if mode == "--probe":
     from shutil import which
@@ -49,6 +38,8 @@ if mode == "--probe":
     if not which("ffmpeg") or not which("ffprobe"):
         raise SystemExit("Solve needs FFmpeg and FFprobe on PATH")
 else:
+    # FFmpeg is a child of this interpreter and needs to reopen its pinned inputs and outputs.
+    args = [arg.replace("/proc/self/fd/", f"/proc/{os.getpid()}/fd/", 1) for arg in args]
     check_decoder(args[args.index("--video_path") + 1], int(args[args.index("--num_frames") + 1]))
     entry = str(Path(root) / "scripts/preprocess/recon_and_seg_single.py")
     sys.argv = [entry, *args]

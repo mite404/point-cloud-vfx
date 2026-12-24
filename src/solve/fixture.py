@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -26,9 +27,20 @@ if mode == "wait":
 if mode == "exit":
     raise SystemExit(22)
 if mode == "network":
-    import socket
-
-    socket.socket()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import socket; "
+            "socket.socket(socket.AF_INET, socket.SOCK_DGRAM).connect(('127.0.0.1', 9))",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        print(result.stderr)
+        raise SystemExit(23)
 
 n, h, w = args.num_frames, args.height, args.width
 video = dest / "video.mp4"
@@ -39,6 +51,10 @@ elif mode == "short":
     command += ["-frames:v", str(n - 1)]
 elif mode == "size":
     command += ["-vf", f"scale={w + 2}:{h}"]
+elif mode == "crop":
+    command += ["-vf", f"crop={w - 16}:{h - 8},scale={w}:{h}"]
+elif mode == "duplicate":
+    command += ["-vf", "shuffleframes=0 0 2"]
 subprocess.run([*command, "-c:v", "libx264", "-threads", "1", str(video)], check=True)
 
 (dest / "depths").mkdir()

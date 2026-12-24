@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access, open, realpath, stat } from "node:fs/promises";
+import { access, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { permissions } from "../preflight/permissions.ts";
@@ -9,17 +9,46 @@ const revision = "0aebdee6384af74868c1ce392719bbe619a405ef";
 const entry = "scripts/preprocess/recon_and_seg_single.py";
 const launcher = join(import.meta.dir, "vista.py");
 const pixelLimit = 255000;
+const offline = ["unshare", "--map-current-user", "--net", "--"];
 const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes).trim();
 const envPath = (name: string) => (process.env[name] ? resolve(process.env[name]) : undefined);
 const size = z.object({ width: z.int().positive(), height: z.int().positive() });
+const row = z.tuple([z.number(), z.number(), z.number()]);
+const matrix = z.tuple([row, row, row]);
+const identity = JSON.stringify([
+  [1, 0, 0],
+  [0, 1, 0],
+  [0, 0, 1],
+]);
+const geometryReport = z.strictObject({
+  inference: size,
+  frames: z.array(
+    z.strictObject({
+      index: z.int().nonnegative(),
+      usableDepthFraction: z.number().min(0.95).max(1),
+    }),
+  ),
+  pixelTransform: z.strictObject({
+    crop: size.extend({ x: z.literal(0), y: z.literal(0) }),
+    scale: z.tuple([z.literal(1), z.literal(1)]),
+    plateToSolve: matrix,
+    solveToPlate: matrix,
+  }),
+});
 const frameMap = z.object({
   fps: z.literal(24),
   picture: size,
   frames: z.array(z.object({ outputIndex: z.int().nonnegative() })).nonempty(),
 });
 
-/** Optional measured conversion from relative solve units to metres. */
-export const solveOptions = z.strictObject({ metersPerUnit: z.number().positive().optional() });
+/** Optional measured scale and requested model content identity for a shot. */
+export const solveOptions = z.strictObject({
+  metersPerUnit: z.number().positive().optional(),
+  checkpointSha256: z.hash("sha256", { enc: "hex" }).optional(),
+});
+
+/** Versioned, machine-independent settings of the solve implementation. */
+export const solveIdentity = [2, revision, pixelLimit] as const;
 
 type Runtime = { root: string; python: string; model: string; checkpoint: string };
 
@@ -47,8 +76,13 @@ async function vistaReady(root: string, python: string) {
     return `Vista4D checkout or ${entry} is unavailable at ${root}.`;
   }
   try {
+    await probeCommand([...offline, "true"], 4000);
+  } catch {
+    return "Cannot create an offline network namespace. Install util-linux unshare and enable user network namespaces.";
+  }
+  try {
     await readable(python, constants.X_OK);
-    await probeCommand([python, "-I", "-B", launcher, "--probe", root], 20_000);
+    await probeCommand([...offline, python, "-I", "-B", launcher, "--probe", root], 20_000);
     return true;
   } catch {
     return "Vista4D Python could not import Pi3X offline or verify CUDA, FFmpeg and FFprobe.";
@@ -98,28 +132,12 @@ export async function solvePreflight() {
   return { runtime, report: { status: runtime ? "ready" : "blocked", checks } };
 }
 
-/** Captures the configured runtime and local file identities without launching any model code. */
-export async function solveEnvironmentKey() {
-  const root = envPath("VISTA4D_ROOT");
-  const python = envPath("VISTA4D_PYTHON");
-  const checkpoint = envPath("PI3X_CHECKPOINT");
-  const paths = [
-    root && join(root, entry),
-    python,
-    checkpoint,
-    checkpoint && join(dirname(checkpoint), "config.json"),
-  ];
-  const identities = await Promise.all(
-    paths.map(async (path) => {
-      if (!path) return null;
-      const file = await stat(path, { bigint: true }).catch(() => undefined);
-      return [
-        path,
-        ...(file ? [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].map(String) : []),
-      ];
-    }),
-  );
-  return [revision, pixelLimit, identities];
+/** Streams the local checkpoint bytes without loading the model. @throws If the file is unreadable. */
+export async function hashCheckpoint(runtime: Runtime) {
+  const hash = new Bun.CryptoHasher("sha256");
+  await using file = await open(runtime.checkpoint, "r");
+  for await (const bytes of file.createReadStream({ autoClose: false })) hash.update(bytes);
+  return hash.digest("hex");
 }
 
 /** Names the raw files covered by a verified solve's digest. */
@@ -131,7 +149,7 @@ export function solveFiles(count: number) {
   ];
 }
 
-async function validate(mode: string, path: string, shape: string[]) {
+async function validate(mode: string, path: string, args: string[]) {
   const reply = decode(
     await probeCommand(
       [
@@ -145,15 +163,14 @@ async function validate(mode: string, path: string, shape: string[]) {
         join(import.meta.dir, "validate.py"),
         mode,
         path,
-        ...shape,
-        String(pixelLimit),
+        ...args,
       ],
       300_000,
     ),
   );
-  if (!reply) return {};
-  const result = z.object({ error: z.string().optional() }).passthrough().parse(JSON.parse(reply));
-  if (result.error) throw new Error(result.error);
+  const result: unknown = reply ? JSON.parse(reply) : undefined;
+  const failure = z.object({ error: z.string() }).safeParse(result);
+  if (failure.success) throw new Error(failure.data.error);
   return result;
 }
 
@@ -167,23 +184,25 @@ export async function solvePlate(plate: string, map: string) {
     throw new Error("Prepared plate frame map indices are not consecutive.");
   }
   const count = frames.length;
-  await validate("plate", plate, [count, width, height].map(String));
+  if ((await validate("plate", plate, [count, width, height].map(String))) !== true) {
+    throw new Error("Prepared plate validation did not acknowledge the plate.");
+  }
   return { width, height, count };
 }
 
 /** Runs the pinned Vista4D script with the exact plate range and no segmentation. @throws On job failure. */
 export async function runSolve(
   runtime: Runtime,
-  plate: string,
-  candidate: string,
+  plate: FileHandle,
+  staging: FileHandle,
   { width, height, count }: Awaited<ReturnType<typeof solvePlate>>,
   metersPerUnit?: number,
 ) {
   const args = [
     "--video_path",
-    plate,
+    "/proc/self/fd/3",
     "--output_folder",
-    candidate,
+    "/proc/self/fd/4",
     "--recon_method",
     "pi3",
     "--pi3_model_id",
@@ -200,14 +219,12 @@ export async function runSolve(
     String(metersPerUnit ?? 1),
     "--seg_keywords",
   ];
-  await using log = await open(join(candidate, "solve.log"), "wx", 0o600);
+  await using log = await open(`/proc/self/fd/${staging.fd}/solve.log`, "wx", 0o600);
   const child = Bun.spawn(
-    [runtime.python, "-I", "-B", "-u", launcher, "--run", runtime.root, ...args],
+    [...offline, runtime.python, "-I", "-B", "-u", launcher, "--run", runtime.root, ...args],
     {
       cwd: runtime.root,
-      stdin: "ignore",
-      stdout: log.fd,
-      stderr: log.fd,
+      stdio: ["ignore", log.fd, log.fd, plate.fd, staging.fd],
     },
   );
   const exit = await child.exited;
@@ -217,17 +234,32 @@ export async function runSolve(
 
 /** Validates the raw solve and returns the record that callers may publish. @throws On invalid output. */
 export async function solveRecord(
-  runtime: Runtime,
+  plate: string,
   candidate: string,
   { width, height, count }: Awaited<ReturnType<typeof solvePlate>>,
+  checkpointSha256: string,
   metersPerUnit?: number,
 ) {
-  const geometry = await validate("solve", candidate, [count, width, height].map(String));
+  const parsed = geometryReport.safeParse(
+    await validate("solve", candidate, [...[count, width, height, pixelLimit].map(String), plate]),
+  );
+  if (!parsed.success) throw new Error("Solve has incomplete validation evidence.");
+  const geometry = parsed.data;
+  const { crop, plateToSolve, solveToPlate } = geometry.pixelTransform;
+  if (
+    geometry.frames.length !== count ||
+    geometry.frames.some(({ index }, i) => index !== i) ||
+    crop.width !== width ||
+    crop.height !== height ||
+    JSON.stringify(plateToSolve) !== identity ||
+    JSON.stringify(solveToPlate) !== identity
+  )
+    throw new Error("Solve has inconsistent frame or pixel transform evidence.");
   return {
     ...geometry,
-    version: 1,
+    version: 2,
     vistaRevision: revision,
-    settings: { model: "Pi3X", checkpoint: runtime.checkpoint, pixelLimit, segKeywords: [] },
+    settings: { model: "Pi3X", checkpointSha256, pixelLimit, segKeywords: [] },
     frameCount: count,
     fps: 24,
     plate: { width, height },

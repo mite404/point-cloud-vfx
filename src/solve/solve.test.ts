@@ -7,6 +7,7 @@ const scratch = join(repo, ".amp/in");
 const revision = "0aebdee6384af74868c1ce392719bbe619a405ef";
 const python = join(repo, ".venv/bin/python");
 const realGit = Bun.which("git")!;
+const realUv = Bun.which("uv")!;
 const takeA = process.env.TEST_SOLVE_TAKE_A;
 
 async function fixture(
@@ -73,6 +74,8 @@ exec '${python}' "$@"
         "testsrc2=s=96x64:r=24",
         "-frames:v",
         "5",
+        "-vf",
+        "drawbox=x=18:y=12:w=20:h=24:color=white:t=fill:enable='eq(n,1)'",
         "-color_primaries",
         "bt709",
         "-color_trc",
@@ -249,13 +252,15 @@ test.each([
   ["extra", /depth.*frame 3.*unexpected/i],
   ["short", /video.*frame 2.*expected 3/i],
   ["size", /video.*frame 0.*72.*48/i],
+  ["crop", /video.*frame 0.*plate pixels/i],
+  ["duplicate", /video.*frame 1.*plate pixels/i],
   ["nan", /depth.*frame 1.*non-finite/i],
   ["unusable", /depth.*frame 1.*usable/i],
   ["focal", /camera.*frame 1.*focal/i],
   ["rotation", /camera.*frame 1.*rigid/i],
   ["pose-count", /camera.*frame 2.*cam_c2w/i],
   ["exit", /Vista4D.*22.*solve.log/i],
-  ["network", /Vista4D.*solve.log/i],
+  ["network", /Vista4D.*23.*solve.log/i],
 ] as const)(
   "solve rejects %s and keeps its log and output",
   (mode, reason) =>
@@ -267,9 +272,89 @@ test.each([
       const [staging] = await rejected(dir);
       const log = await Bun.file(join(staging!, "solve.log")).text();
       expect(log).toContain("fixture started");
-      if (mode === "network") expect(log).toContain("offline");
+      if (mode === "network") expect(log).toContain("Network is unreachable");
       expect(await Bun.file(join(staging!, "fixture.json")).exists()).toBe(true);
       expect((await shot(dir, env, "status")).stages.solve.state).toBe("pending");
+    }),
+  30_000,
+);
+
+test(
+  "guide reuses a verified solve without any runtime",
+  () =>
+    fixture(async (dir, env) => {
+      await approve(dir);
+      const before = await shot(dir, env);
+      const noRuntime = { VISTA4D_ROOT: "", VISTA4D_PYTHON: "", PI3X_CHECKPOINT: "" };
+      const after = await shot(dir, noRuntime, "run", "guide");
+      expect(after.stages.solve).toEqual(before.stages.solve);
+      expect(after.stages.guide.state).toBe("verified");
+    }),
+  30_000,
+);
+
+test(
+  "solve records checkpoint bytes and refuses a mismatched requested hash",
+  () =>
+    fixture(async (dir, env) => {
+      await approve(dir);
+      const before = await shot(dir, env);
+      const output = join(dir, before.stages.solve.output);
+      const checkpointSha256 = Bun.spawnSync(["sha256sum", env.PI3X_CHECKPOINT!])
+        .stdout.toString()
+        .split(" ")[0];
+      expect((await Bun.file(output).json()).settings.checkpointSha256).toBe(checkpointSha256);
+      await writeFile(env.PI3X_CHECKPOINT!, "replacement at the same path");
+      const manifest = Bun.file(join(dir, "shot.json"));
+      await Bun.write(
+        manifest,
+        JSON.stringify({ ...(await manifest.json()), solve: { checkpointSha256 } }),
+      );
+      expect((await shot(dir, env, "status")).stages.solve.state).toBe("stale");
+      const [code, , error] = await start(dir, env).result;
+      expect(code).not.toBe(0);
+      expect(error).toMatch(/checkpoint.*SHA-256/i);
+      expect((await Bun.file(output).json()).settings.checkpointSha256).toBe(checkpointSha256);
+    }),
+  30_000,
+);
+
+test.each(["", "{}"])(
+  "solve refuses incomplete validation evidence %j",
+  (reply) =>
+    fixture(async (dir, env) => {
+      await approve(dir);
+      const shim = join(dirname(env.VISTA4D_PYTHON!), "uv");
+      await writeFile(
+        shim,
+        `#!/bin/sh
+case "$*" in
+  *'validate.py solve '*) printf '%s' '${reply}'; exit 0;;
+esac
+exec '${realUv}' "$@"
+`,
+        { mode: 0o700 },
+      );
+      const [code, , error] = await start(dir, env).result;
+      expect(code).not.toBe(0);
+      expect(error).toMatch(/incomplete validation evidence/i);
+      expect((await shot(dir, env, "status")).stages.solve.state).toBe("pending");
+    }),
+  30_000,
+);
+
+test(
+  "solve blocks before importing Vista4D if an offline network namespace is unavailable",
+  () =>
+    fixture(async (dir, env) => {
+      await approve(dir);
+      await writeFile(join(dirname(env.VISTA4D_PYTHON!), "unshare"), "#!/bin/sh\nexit 1\n", {
+        mode: 0o700,
+      });
+      const [code, , error] = await start(dir, env).result;
+      expect(code).not.toBe(0);
+      expect(error).toMatch(/offline network namespace/i);
+      expect(await Bun.file(join(env.VISTA4D_ROOT!, "probe.log")).exists()).toBe(false);
     }),
   30_000,
 );
