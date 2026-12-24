@@ -6,7 +6,7 @@ for (const obj of D.objects.values()) D.objects.remove(obj, {do_unlink:true});
 const sources = D.collections.get('Subject Frames') ?? D.collections.new('Subject Frames');
 for (const mesh of D.meshes.values()) if (mesh.users === 0) D.meshes.remove(mesh);
 for (const data of D.cameras.values()) if (data.users === 0) D.cameras.remove(data);
-const {plate, fps, scale, frames, transform, aspect, preview} = params;
+const {plate, fps, scale, frames, aspect, preview} = params;
 const r = scene.render;
 r.resolution_x = plate.width;
 r.resolution_y = plate.height;
@@ -56,72 +56,36 @@ for (const [i, f] of frames.entries()) {
   for (const name of ['lens', 'shift_x', 'shift_y']) data.keyframe_insert(name, key);
 }
 
-function npy(path, count, dtype, Type) {
-  const start = fs.read_bytes(path, {offset:0, length:10});
-  if (start[0] !== 147 || String.fromCharCode(...start.subarray(1, 6)) !== 'NUMPY' || start[6] !== 1)
-    throw new Error('Expected NumPy v1 header: ' + path);
-  const headerSize = start[8] + 256 * start[9];
-  const header = String.fromCharCode(...fs.read_bytes(path, {offset:10, length:headerSize}));
-  if (!header.includes("'descr': '" + dtype + "'") || !header.includes("'fortran_order': False") ||
-      !header.includes("'shape': (" + count + ", 3)"))
-    throw new Error('Unexpected NumPy layout: ' + path);
-  const values = new Type(count * 3);
-  const bytes = new Uint8Array(values.buffer);
-  for (let i = 0; i < bytes.length; i += 262144) {
-    const length = Math.min(262144, bytes.length - i);
-    const part = fs.read_bytes(path, {offset:10 + headerSize + i, length});
-    if (part.length !== length) throw new Error('Truncated point data: ' + path);
-    bytes.set(part, i);
-  }
-  return values;
-}
-
-// F007 stores full-range BT.709. Blender's color property takes linear light.
-const linear709 = Float32Array.from({length: 256}, (_, code) => {
-  const value = code / 255;
-  return value < 0.081 ? value / 4.5 : ((value + 0.099) / 1.099) ** (1 / 0.45);
-});
-
-function cloud(name, prefix, count, keep, collection) {
+function cloud(name, prefix, count, collection) {
   const mesh = D.meshes.new(name);
   const obj = D.objects.new(name, mesh);
   collection.objects.link(obj);
-  const xyz = npy(prefix + '-xyz.npy', count, '<f4', Float32Array);
-  const rgb = npy(prefix + '-rgb.npy', count, '|u1', Uint8Array);
-  const source = npy(prefix + '-source.npy', count, '<u4', Uint32Array);
+  const xyz = new Float32Array(count * 3);
   const colors = new Float32Array(count * 4);
   const indices = new Int32Array(count);
-  const [a, b, c] = transform;
-  for (let p = 0; p < count; p++) {
-    const i = p * 3, j = p * 4;
-    const x = xyz[i], y = xyz[i+1], z = xyz[i+2];
-    xyz[i] = a[0]*x + a[1]*y + a[2]*z + a[3];
-    xyz[i+1] = b[0]*x + b[1]*y + b[2]*z + b[3];
-    xyz[i+2] = c[0]*x + c[1]*y + c[2]*z + c[3];
-    colors[j] = linear709[rgb[i]];
-    colors[j+1] = linear709[rgb[i+1]];
-    colors[j+2] = linear709[rgb[i+2]];
-    colors[j+3] = 1;
-    indices[p] = source[i];
+  const edge = new Uint8Array(count);
+  // The preview uses the same packed rows as the PLY, without its header.
+  const stride = 20;
+  for (let start = 0; start < count; start += 8192) {
+    const length = Math.min(8192, count - start) * stride;
+    const chunk = fs.read_bytes(prefix + '-preview.bin', {offset:start * stride, length});
+    if (chunk.length !== length) throw new Error('Truncated preview data: ' + prefix);
+    const row = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    for (let b = 0, p = start; b < length; b += stride, p++) {
+      for (let col = 0; col < 3; col++) {
+        xyz[3*p + col] = row.getFloat32(b + 4*col, true);
+        colors[4*p + col] = row.getUint8(b + 12 + col) / 255;
+      }
+      colors[4*p + 3] = 1;
+      indices[p] = row.getFloat32(b + 15, true);
+      edge[p] = row.getUint8(b + 19);
+    }
   }
   mesh.vertices.add(count);
   mesh.vertices.foreach_set('co', xyz);
-  mesh.color_attributes.new('color', 'BYTE_COLOR', 'POINT').data.foreach_set('color', colors);
+  mesh.color_attributes.new('color', 'BYTE_COLOR', 'POINT').data.foreach_set('color_srgb', colors);
   mesh.attributes.new('source_frame', 'INT', 'POINT').data.foreach_set('value', indices);
-  const sampled = new Uint8Array(count);
-  // ponytail: sample ordered rows; use spatial voxels if rows alias in preview.
-  for (let i = 0; i < keep; i++) sampled[Math.floor(i * count / keep)] = 1;
-  mesh.attributes.new('cloud_preview', 'BOOLEAN', 'POINT').data.foreach_set('value', sampled);
-  if (collection === sources) {
-    const edge = new Uint8Array(count);
-    for (let i = 0; i < count; i += 262144) {
-      const length = Math.min(count - i, 262144);
-      const chunk = fs.read_bytes(prefix + '-edge.bin', {offset:i, length});
-      if (chunk.length !== length) throw new Error('Truncated subject edge data: ' + prefix);
-      edge.set(chunk, i);
-    }
-    mesh.attributes.new('cloud_edge', 'BOOLEAN', 'POINT').data.foreach_set('value', edge);
-  }
+  mesh.attributes.new('cloud_edge', 'BOOLEAN', 'POINT').data.foreach_set('value', edge);
   mesh.update();
   return obj;
 }
@@ -177,9 +141,9 @@ function gate(operation, x, y) {
   n.operation = operation;
   return n;
 }
-function flag(name, x, y) {
+function attribute(name, type, x, y) {
   const n = node('GeometryNodeInputNamedAttribute', x, y);
-  n.data_type = 'BOOLEAN';
+  n.data_type = type;
   n.inputs['Name'].default_value = name;
   return n;
 }
@@ -223,30 +187,44 @@ for (const name of ['Auto', 'Preview', 'Full']) mode.enum_items.new(name);
 wire(controls, 'Density', mode, 'Menu');
 wire(node('GeometryNodeIsViewport', -1000, -370), 0, mode, 'Auto');
 mode.inputs['Preview'].default_value = true;
-const all = gate('NOT', -600, -240);
-wire(mode, 'Output', all, 0);
-const sampled = gate('OR', -400, -240);
-wire(all, 0, sampled, 0);
-wire(flag('cloud_preview', -600, -420), 'Attribute', sampled, 1);
-const rim = gate('NAND', -400, -600);
+const file = node('FunctionNodeFormatString', -600, -50);
+file.format_items.new('INT', 'Frame');
+file.inputs['Format'].default_value = '//cloud-full/frame-{Frame}.ply';
+wire(frame, 'Output', file, 'Frame');
+const path = node('GeometryNodeSwitch', -390, -50);
+path.input_type = 'STRING';
+path.inputs['False'].default_value = '//cloud-full/set.ply';
+wire(controls, 'Use Subject Frames', path, 'Switch');
+wire(file, 'String', path, 'True');
+const cache = node('GeometryNodeImportPLY', -190, -50);
+wire(path, 'Output', cache, 'Path');
+const cached = node('GeometryNodeStoreNamedAttribute', 20, -50);
+cached.data_type = 'FLOAT_COLOR';
+cached.domain = 'POINT';
+cached.inputs['Name'].default_value = 'color';
+wire(cache, 'Geometry', cached, 'Geometry');
+wire(attribute('Col', 'FLOAT_COLOR', -190, -270), 'Attribute', cached, 'Value');
+const density = node('GeometryNodeSwitch', 220, 450);
+density.input_type = 'GEOMETRY';
+wire(mode, 'Output', density, 'Switch');
+wire(meshes, 'Output', density, 'True');
+wire(cached, 'Geometry', density, 'False');
+const rim = gate('NAND', 220, -360);
 wire(controls, 'Edge Filter', rim, 0);
-wire(flag('cloud_edge', -600, -650), 'Attribute', rim, 1);
-const keep = gate('AND', -160, -180);
-wire(sampled, 0, keep, 0);
-wire(rim, 0, keep, 1);
-const points = node('GeometryNodeMeshToPoints', 220, 450);
-wire(meshes, 'Output', points, 'Mesh');
-wire(keep, 0, points, 'Selection');
+wire(attribute('cloud_edge', 'BOOLEAN', 20, -360), 'Attribute', rim, 1);
+const points = node('GeometryNodeMeshToPoints', 440, 450);
+wire(density, 'Output', points, 'Mesh');
+wire(rim, 0, points, 'Selection');
 wire(controls, 'Radius', points, 'Radius');
-const paint = node('GeometryNodeSetMaterial', 440, 450);
+const paint = node('GeometryNodeSetMaterial', 660, 450);
 paint.inputs['Material'].default_value = material;
 wire(points, 'Points', paint, 'Geometry');
-wire(paint, 'Geometry', node('NodeGroupOutput', 660, 450), 'Geometry');
+wire(paint, 'Geometry', node('NodeGroupOutput', 880, 450), 'Geometry');
 
-const set = cloud('Set', 'set', params.setCount, preview.setCount, scene.collection);
-for (const [i, count] of params.subjectCounts.entries()) {
+const set = cloud('Set', 'set', preview.setCount, scene.collection);
+for (const [i, count] of preview.subjectCounts.entries()) {
   const index = String(i).padStart(5, '0');
-  cloud('Subject ' + index, 'subject/' + index, count, preview.subjectCounts[i], sources);
+  cloud('Subject ' + index, 'subject/' + index, count, sources);
 }
 const display = D.objects.new('Subject', D.meshes.new('Subject'));
 scene.collection.objects.link(display);

@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
-import { copyFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { copyFile, mkdir, open, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { z } from "zod";
 import { bakuSession } from "../baku/cli.ts";
 import { probeCommand } from "../subprocess.ts";
@@ -16,6 +16,14 @@ export const sceneOptions = z.strictObject({
   ground: z.strictObject({ origin: vector, normal: vector }).optional(),
 });
 
+/** Relative paths of the static and frame-addressable render geometry in a scene bundle. */
+export function sceneCacheFiles(count: number) {
+  return [
+    "cloud-full/set.ply",
+    ...Array.from({ length: count }, (_, i) => `cloud-full/frame-${i + 1}.ply`),
+  ];
+}
+
 /** Builds a portable Blender bundle from a private snapshot of verified inputs. @throws On invalid inputs or failed save. */
 export async function runScene(
   root: string,
@@ -26,7 +34,7 @@ export async function runScene(
   const args = ["python", "-B", "-m", "src.scene.inputs", root, JSON.stringify(options ?? {})];
   const bytes = await probeCommand(
     ["uv", "run", "--locked", "--offline", "--directory", join(import.meta.dir, "../.."), ...args],
-    30_000,
+    300_000,
   );
   const input: unknown = JSON.parse(new TextDecoder().decode(bytes));
   const problem = z.object({ error: z.string() }).safeParse(input);
@@ -70,6 +78,17 @@ export async function runScene(
   }
   await copyFile(path, join(destination, "camera.blend"), constants.COPYFILE_EXCL);
   await copyFile(join(root, "plate.mov"), join(destination, "plate.mov"), constants.COPYFILE_EXCL);
+  const cachePath = join(destination, "cloud-full");
+  await mkdir(cachePath);
+  await using cache = await open(cachePath, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  for (const name of sceneCacheFiles(count)) {
+    await copyFile(
+      join(root, name),
+      `/proc/self/fd/${cache.fd}/${basename(name)}`,
+      constants.COPYFILE_EXCL,
+    );
+  }
+  await cache.sync();
   const { plate, frameCount, fps, scale, geometry, setCount, subjectCounts, preview } = description;
   const record = {
     version: 2,

@@ -25,7 +25,7 @@ import {
   matteNames,
   processMasks,
 } from "../masks/masks.ts";
-import { runScene, sceneOptions } from "../scene/scene.ts";
+import { runScene, sceneCacheFiles, sceneOptions } from "../scene/scene.ts";
 import {
   hashCheckpoint,
   runSam3,
@@ -122,7 +122,7 @@ const assessmentVersion = 4;
 const conformVersion = 1;
 const masksVersion = 1;
 const cloudVersion = 1;
-const sceneVersion = 4;
+const sceneVersion = 5;
 const matteFolder = "mattes";
 const maskShape = z.object({
   frameCount: z.int().positive(),
@@ -161,7 +161,7 @@ const conformArtifacts: Partial<
   masks: ({ frameCount }) =>
     matteOutputs.flatMap((kind) => matteNames(frameCount).map((name) => `${kind}/${name}`)),
   cloud: ({ frameCount }) => cloudFiles(frameCount),
-  scene: () => ["camera.blend", "plate.mov"],
+  scene: ({ frameCount }) => ["camera.blend", "plate.mov", ...sceneCacheFiles(frameCount)],
 };
 function artifactNames(stage: Stage, conform: Manifest["conform"]) {
   if (stage === "assess") return [artifact, contactSheet];

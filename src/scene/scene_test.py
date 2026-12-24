@@ -91,7 +91,7 @@ const frames = params.frames.map(f => {
   const deps = C.evaluated_depsgraph_get();
   return [set, subject].map(obj => {
     const mesh = obj.evaluated_get(deps).data;
-    const length = Math.min(mesh.vertices.length, 4);
+    const length = Math.min(mesh.vertices.length, 8);
     return [mesh.vertices.length, ...Array.from({length}, (_, i) => [
       [...mesh.vertices[i].co],
       [...mesh.color_attributes.get('color').data[i].color],
@@ -185,7 +185,14 @@ def inputs(root, width, height, count, anchor, oversized, lenses=None, markers=F
         for prefix in ("set", "subject/00000", "subject/00001"):
             for kind in ("xyz", "rgb", "source"):
                 path = root / "cloud" / f"{prefix}-{kind}.npy"
-                np.save(path, np.resize(np.load(path), (400_000, 3)))
+                rows = np.resize(np.load(path), (400_000, 3))
+                if kind == "xyz":
+                    rows[1:] = [0, 0, -2]  # Budget fillers are behind the camera.
+                    if prefix == "subject/00000":
+                        rows[[1, 5]] = [[0, 0, 2], [0.65, 0, 2]]
+                if kind == "rgb" and prefix == "subject/00000":
+                    rows[[1, 5]] = [[255, 0, 0], [0, 255, 0]]
+                np.save(path, rows)
         path = root / "cloud/result.json"
         path.write_text(
             json.dumps(
@@ -285,6 +292,7 @@ def check_scene(work, session, width, height, count, anchor):
     # Keep each reply below the Baku inline result limit, without reopening between visits.
     batches = [inspect(visits[start : start + 16]) for start in range(0, len(visits), 16)]
     result = batches[0]
+    assert result["raw"] <= PREVIEW_CAP, f"{result['raw']} source vertices resident in Auto"
     saved_frames = [frame for batch in batches for frame in batch["frames"]]
     assert result["size"] == [width, height, 100]
     assert result["range"] == [1, count] and result["rate"] == 24
@@ -320,7 +328,7 @@ def check_scene(work, session, width, height, count, anchor):
 
     def points(data, prefix):
         xyz, rgb, source = fixture.read_cloud(cloud / prefix)
-        assert data[0] == len(xyz)
+        assert 0 < data[0] < len(xyz) if oversized else data[0] == len(xyz)
         np.testing.assert_allclose(data[1], world(xyz[0], anchor), atol=2e-6)
         frame, x, y = source[0]
         code = pictures[frame, y + fixture.DY, x + fixture.DX]
@@ -350,25 +358,64 @@ def check_scene(work, session, width, height, count, anchor):
     subjects = [frame["source"][0] for frame in saved_frames[:count]]
     assert result["raw"] == result["set"][0] + sum(subjects)
     record = json.loads(scene.with_name("result.json").read_text())
-    assert record["setCount"] == result["set"][0] and record["subjectCounts"] == subjects
+    assert record["preview"] == dict(setCount=result["set"][0], subjectCounts=subjects)
     if oversized:
-        preview, full = (
-            ba(
+
+        def evaluated(**settings):
+            return ba(
                 session,
                 "script.run",
                 code=EVALUATE,
                 rollback=True,
                 params=dict(frames=[1, 2], **settings),
             )["result"]["frames"]
-            for settings in ({}, {"density": "Full"})
-        )
+
+        cache = scene.with_name("cloud-full")
+        hidden = cache.rename(scene.with_name("hidden-cache"))
+        try:
+            assert shot(moved, "plan", "scene")["stages"]["scene"]["state"] == "stale"
+            preview = evaluated()
+        finally:
+            hidden.rename(cache)
+        full = evaluated(density="Full")
         assert [pair[0][0] for pair in preview] == [record["preview"]["setCount"]] * 2
         assert [pair[1][0] for pair in preview] == record["preview"]["subjectCounts"]
         assert preview[0][0][0] + sum(pair[1][0] for pair in preview) == PREVIEW_CAP
         for reduced, dense in zip(preview, full, strict=True):
             for a, b in zip(reduced, dense, strict=True):
                 assert a[0] < b[0] == 400_000
-                assert a[1] == b[1], "preview shifted the landmark"
+                assert a[1][0] == b[1][0] and a[1][2] == b[1][2], (a[1], b[1])
+                np.testing.assert_allclose(a[1][1], b[1][1], atol=1e-6)
+        assert full[0][1][2][1] == [1, 0, 0, 1]
+        assert [0, 1, 0, 1] not in [pt[1] for pt in preview[0][1][1:]]
+        assert full[0][1][6][1] == [0, 1, 0, 1]
+
+        ba(session, "session.open", path=str(scene))
+
+        def marker_render(name, **settings):
+            ba(
+                session,
+                "script.run",
+                code=EVALUATE,
+                params=dict(render=True, radius=0.12) | settings,
+            )
+            path = moved / f"{name}.png"
+            ba(session, "render.frame", path=str(path), frame=1, samples=8, attach="none")
+            image = cv2.imread(str(path)).astype(np.int16)
+            blue, green, red = image.transpose(2, 0, 1)
+            fx, _, cx, cy = fixture.K
+            x, y = round(cx + fixture.DX + fx * 0.65 / 2), round(cy + fixture.DY)
+            roi = np.s_[y - 3 : y + 4, x - 3 : x + 4]
+            return red > np.maximum(blue, green) + 64, (green > np.maximum(blue, red) + 64)[roi]
+
+        auto_red, auto_green = marker_render("auto")
+        preview_red, preview_green = marker_render("preview", density="Preview")
+        assert auto_green.any() and not preview_green.any(), (
+            "Auto did not load the full-only marker at its projected pixel"
+        )
+        assert auto_red.any() and np.array_equal(auto_red, preview_red), (
+            "preview moved the landmark"
+        )
     for i, saved in zip(visits, saved_frames, strict=True):
         assert np.linalg.norm(saved["pixels"] - expected[i], axis=1).max() <= 0.5
         np.testing.assert_allclose(saved["origin"], world(views[i][1], anchor), atol=2e-6)
