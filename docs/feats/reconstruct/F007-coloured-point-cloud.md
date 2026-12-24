@@ -37,7 +37,8 @@ Facts read from [Vista4D] at `0aebdee6384af74868c1ce392719bbe619a405ef`, mainly
 
 Add a `cloud` stage after `masks`. Port the few lines of projection maths to NumPy, credit the
 source, and work through one frame at a time. Do not add PyTorch. Save the set once and the subject
-once per source frame, as NumPy files that Blender's own Python can read.
+once per source frame, as uncompressed little-endian `.npy` files. Baku has no Python, so F008 reads
+their bytes from JavaScript.
 
 ## Scope
 

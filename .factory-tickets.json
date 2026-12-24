@@ -122,5 +122,206 @@
       "Colour from the plate",
       "Measure both densities"
     ]
+  },
+  {
+    "id": "F008-blender-scene",
+    "brief": "Implement docs/feats/scene/F008-blender-scene.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F007-coloured-point-cloud"
+    ],
+    "size": "large",
+    "risky": true,
+    "outcome": "A reopenable Blender scene whose source camera lands known points within half a pixel",
+    "steps": [
+      "Convert axes once",
+      "Key the source camera",
+      "Load both clouds",
+      "Anchor the scale",
+      "Keep it portable",
+      "Measure the overlay"
+    ]
+  },
+  {
+    "id": "F009-cloud-nodes",
+    "brief": "Implement docs/feats/scene/F009-cloud-nodes.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F008-blender-scene"
+    ],
+    "size": "medium",
+    "risky": false,
+    "outcome": "The cloud scrubs in any order with no performer trails and renders after reopening",
+    "steps": [
+      "Select the source frame",
+      "Show true colour",
+      "Control point size",
+      "Filter stray edges",
+      "Offer two densities",
+      "Rebuild without duplicates"
+    ]
+  },
+  {
+    "id": "F010-animated-mirror",
+    "brief": "Implement docs/feats/scene/F010-animated-mirror.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F009-cloud-nodes"
+    ],
+    "size": "medium",
+    "risky": false,
+    "outcome": "A movable mirror plane reflects the set, performer or both and switches off exactly",
+    "steps": [
+      "Reflect known points",
+      "Work in world space",
+      "Choose the target",
+      "Animate the switch",
+      "Keep point data",
+      "Restore the original"
+    ]
+  },
+  {
+    "id": "F011-reshoot-camera",
+    "brief": "Implement docs/feats/scene/F011-reshoot-camera.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F010-animated-mirror"
+    ],
+    "size": "large",
+    "risky": false,
+    "outcome": "A copied camera moves freely, reports holes in every frame and needs a current approval",
+    "steps": [
+      "Copy the camera",
+      "Edit the move",
+      "Add example moves",
+      "Measure every frame",
+      "Show the worst holes",
+      "Bind the approval"
+    ]
+  },
+  {
+    "id": "F012-guide-passes",
+    "brief": "Implement docs/feats/render/F012-guide-passes.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F011-reshoot-camera"
+    ],
+    "size": "large",
+    "risky": false,
+    "outcome": "The approved camera renders colour, depth, coverage and subject passes that resume safely",
+    "steps": [
+      "Keep plate colours",
+      "Write every pass",
+      "Fill the holes",
+      "Check point size",
+      "Resume by frame",
+      "Save a review clip"
+    ]
+  },
+  {
+    "id": "F014-meridian-graph",
+    "brief": "Implement docs/feats/generate/F014-meridian-graph.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F002-resumable-shot"
+    ],
+    "size": "medium",
+    "risky": false,
+    "outcome": "Shot settings produce a checked Meridian graph that opens in ComfyUI without rewiring",
+    "steps": [
+      "Choose size and length",
+      "Bind both videos",
+      "Keep official settings",
+      "Save native frames",
+      "Check before queueing",
+      "Save the recipe"
+    ]
+  },
+  {
+    "id": "F015-comfy-jobs",
+    "brief": "Implement docs/feats/generate/F015-comfy-jobs.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F014-meridian-graph"
+    ],
+    "size": "large",
+    "risky": true,
+    "outcome": "An approved job is sent once, survives a disconnect and returns only its own frames",
+    "steps": [
+      "Show a dry run",
+      "Bind the approval",
+      "Submit once",
+      "Recover after a disconnect",
+      "Fetch only this job",
+      "Fail and cancel cleanly"
+    ]
+  },
+  {
+    "id": "F013-paired-clips",
+    "brief": "Implement docs/feats/render/F013-paired-clips.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F012-guide-passes",
+      "F014-meridian-graph"
+    ],
+    "size": "medium",
+    "risky": false,
+    "outcome": "Source and guide clips share every frame index, size and timestamp or the run stops",
+    "steps": [
+      "Fit the canvas",
+      "Match the frame map",
+      "Pad on request only",
+      "Verify the decoded clips",
+      "Reject bad pairs",
+      "Show a wipe"
+    ]
+  },
+  {
+    "id": "F017-upscale-graph",
+    "brief": "Implement docs/feats/finish/F017-upscale-graph.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F015-comfy-jobs"
+    ],
+    "size": "medium",
+    "risky": false,
+    "outcome": "Approved frames reach delivery size in order without queueing another generation job",
+    "steps": [
+      "Build a separate graph",
+      "Fit without stretching",
+      "Work in batches",
+      "Save lossless frames",
+      "Add a control",
+      "Isolate the cost"
+    ]
+  },
+  {
+    "id": "F016-regional-repair",
+    "brief": "Implement docs/feats/finish/F016-regional-repair.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F013-paired-clips",
+      "F015-comfy-jobs"
+    ],
+    "size": "large",
+    "risky": false,
+    "outcome": "A repair changes only its marked region and frames, and can be declined without loss",
+    "steps": [
+      "Record each defect",
+      "Find the plate pixels",
+      "Check visibility",
+      "Blend the repair",
+      "Route the rest",
+      "Keep every version"
+    ]
+  },
+  {
+    "id": "F018-edit-master",
+    "brief": "Implement docs/feats/finish/F018-edit-master.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F016-regional-repair",
+      "F017-upscale-graph"
+    ],
+    "size": "large",
+    "risky": false,
+    "outcome": "Take A runs from clip to labelled preview master with matching frames, colour and audio",
+    "steps": [
+      "Restore the framing",
+      "Apply grade and grain",
+      "Export both files",
+      "Attach the source audio",
+      "Report the result",
+      "Run the whole pipeline"
+    ]
   }
 ]
