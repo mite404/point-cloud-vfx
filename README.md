@@ -373,11 +373,13 @@ Run `bun run shot run shots/take-a scene` after the cloud verifies. Open `camera
 `stages.scene.output`. Keep the sibling `plate.mov` with it when you move the bundle. The scene uses
 that relative path for the **Source Camera** background in camera view. Blender frame 1 is prepared
 plate index 0. The camera is transform-locked and keyed at 24 fps. The render uses the plate's
-dimensions at 100%. Blender's animated pixel aspect models unequal horizontal and vertical focal
-lengths; it does not change the square-pixel movie file.
+dimensions at 100%. Blender uses one pixel aspect for the entire scene and leaves the movie file
+square-pixel. Focal length and principal point can change, but the scene refuses the first frame
+whose horizontal-to-vertical focal ratio differs from frame 1 beyond float32 rounding tolerance.
 
 The `Set` mesh holds the static cloud. Only the current frame's `Subject` mesh is visible. Both
-store point-domain `color` (sRGB bytes) and `source_frame` (zero-based prepared plate index).
+store point-domain `color` (BT.709 decoded to linear light and stored by Blender as sRGB bytes) and
+`source_frame` (zero-based prepared plate index).
 The scene caps the set and all subject meshes combined at 1,000,000 preview points. Larger clouds
 are sampled in proportion to their sizes, with at least one point per nonempty mesh. The full
 cloud files stay unchanged. The scene report lists the loaded counts under `preview` and the
@@ -403,9 +405,10 @@ toward Blender +Z.
 
 `bun test src/scene/scene.test.ts` reopens the synthetic scenes in Baku and reports the median,
 95th percentile and worst landmark error by plate size. The limit is 0.5 px. It checks every frame
-of the 73-frame calibration, revisits frame 37 after frame 73, and verifies the combined preview
-cap. An axis flip and a one-frame camera offset both exceed the error limit. Real-solve landmarks
-still need an approved GPU run.
+of the 73-frame calibration with varying intrinsics and seeks from frame 73 back to 37 and 1. It
+also checks the combined preview cap and compares Blender's linear point colours with the plate.
+An axis flip and a one-frame camera offset both exceed the error limit. Real-solve landmarks still
+need an approved GPU run.
 
 On 2026-12-24, before preview sampling, the checksum-pinned Take A plate reopened from a moved
 bundle with 214,215 set points and 6,186,312 subject points. This used **made-up geometry**, not a

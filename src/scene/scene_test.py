@@ -14,6 +14,7 @@ from src.cloud import scene_test as fixture
 
 SIZES = [(160, 90), (90, 160), (120, 90), (90, 90), (140, 60), (60, 140)]
 PREVIEW_CAP = 1_000_000
+LENSES = (fixture.K, (40.5, np.nextafter(np.float32(55.5), np.float32(np.inf)), 21.75, 12.5))
 LANDMARKS = np.array([[x, y, z] for x in (-0.8, 0.4) for y in (-0.5, 0.2) for z in (2.8, 6.5)])
 ANCHOR = dict(
     distance=dict(fromPoint=[0, 0, 0], toPoint=[0, 0, 2], metres=3),
@@ -27,7 +28,7 @@ const bg = camera.data.background_images.values()[0];
 const cloud = (o) => {
   const m = o.data;
   const color = m.color_attributes.get('color').data[0];
-  return [m.vertices.length, [...m.vertices[0].co], [...color.color_srgb],
+  return [m.vertices.length, [...m.vertices[0].co], [...color.color],
           m.attributes.get('source_frame').data[0].value];
 };
 const subjects = D.objects.values().filter(o => o.name.startsWith('Subject '));
@@ -94,11 +95,23 @@ def seed(root, stage, names):
     return out
 
 
-def inputs(root, width, height, count, anchor, oversized):
+def inputs(root, width, height, count, anchor, oversized, lenses=None):
     root.mkdir()
     views = [fixture.VIEWS[i % 2] for i in range(count)]
+    if lenses is None:
+        lenses = [LENSES[i % 2] for i in range(count)]
     with patch.multiple(fixture, PW=width, PH=height, VIEWS=views):
-        fixture.write_inputs(root, [fixture.scene(i % 2) for i in range(count)])
+        scenes = []
+        for i, lens in enumerate(lenses):
+            with patch.object(fixture, "K", lens):
+                scene = fixture.scene(i % 2)
+            scene[-1][..., 1] = 128  # A midtone exposes a BT.709/sRGB mix-up in either layer.
+            scenes.append(scene)
+        fixture.write_inputs(root, scenes)
+        path = root / "solve/cameras.npz"
+        with np.load(path) as cameras:
+            poses = cameras["cam_c2w"]
+        np.savez(path, cam_c2w=poses, intrinsics=np.asarray(lenses, dtype=np.float32))
         (root / "cloud").mkdir()
         assert not fixture.run_worker(root, root / "cloud", "full").strip()
     if oversized:
@@ -150,7 +163,7 @@ def inputs(root, width, height, count, anchor, oversized):
         "cloud",
         ["result.json", *[f"{p}-{k}.npy" for p in prefixes for k in ("xyz", "rgb", "source")]],
     )
-    return views, cloud, cloud.name
+    return views, lenses, cloud.name
 
 
 def world(points, anchor):
@@ -163,7 +176,7 @@ def world(points, anchor):
 def check_scene(work, session, width, height, count, anchor):
     root = work / f"{width}x{height}"
     oversized = (width, height) == (140, 60)
-    views, _, cloud_name = inputs(root, width, height, count, anchor, oversized)
+    views, lenses, cloud_name = inputs(root, width, height, count, anchor, oversized)
     before = shot(root, "plan", "guide")["stages"]["guide"]["inputHash"]
     built = shot(root, "run", "scene")["stages"]["scene"]
     assert built["state"] == "verified"
@@ -188,7 +201,7 @@ def check_scene(work, session, width, height, count, anchor):
     cloud = moved / ".shot" / cloud_name
     ba(session, "session.open", path=str(scene))
     indices = list(range(count))
-    visits = indices + ([36] if count == 73 else [])
+    visits = indices + ([36, 0] if count == 73 else [0])
     params = dict(landmarks=world(LANDMARKS, anchor).tolist())
 
     def inspect(indices, **overrides):
@@ -222,6 +235,23 @@ def check_scene(work, session, width, height, count, anchor):
         0,
     ], result["plate"]
     assert result["units"] == ("METRIC" if anchor else "NONE")
+    plate = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(scene.with_name("plate.mov")),
+            "-vf",
+            "scale=in_color_matrix=bt709:in_range=tv",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:",
+        ]
+    )
+    pictures = np.frombuffer(plate, np.uint8).reshape(count, height, width, 3)
 
     def points(data, prefix):
         xyz, rgb, source = fixture.read_cloud(cloud / prefix)
@@ -230,11 +260,21 @@ def check_scene(work, session, width, height, count, anchor):
         else:
             assert data[0] == len(xyz)
         np.testing.assert_allclose(data[1], world(xyz[0], anchor), atol=2e-6)
-        np.testing.assert_allclose(data[2], [*(rgb[0] / 255), 1], atol=1 / 255)
-        assert data[3] == source[0, 0]
+        frame, x, y = source[0]
+        code = pictures[frame, y + fixture.DY, x + fixture.DX]
+        np.testing.assert_array_equal(rgb[0], code)
+        assert 120 <= code[1] <= 136
+        linear = [v / 4.5 if v < 0.081 else ((v + 0.099) / 1.099) ** (20 / 9) for v in code / 255]
+        np.testing.assert_allclose(data[2], [*linear, 1], atol=0.0045, rtol=0, err_msg=prefix)
+        assert data[3] == frame
 
     points(result["set"], "set")
-    expected = [fixture.project(LANDMARKS, views[i]) + [fixture.DX, fixture.DY] for i in indices]
+    expected = []
+    for (angle, origin), (fx, fy, cx, cy) in zip(views, lenses, strict=True):
+        x, y, z = fixture.turn(LANDMARKS - origin, -angle).T
+        expected.append(
+            np.column_stack((fx * x / z + cx + fixture.DX, fy * y / z + cy + fixture.DY))
+        )
     errors = np.linalg.norm(
         np.asarray([f["pixels"] for f in saved_frames[:count]]) - expected, axis=2
     )
@@ -252,7 +292,7 @@ def check_scene(work, session, width, height, count, anchor):
     for i, saved in zip(visits, saved_frames, strict=True):
         assert np.linalg.norm(saved["pixels"] - expected[i], axis=1).max() <= 0.5
         np.testing.assert_allclose(saved["origin"], world(views[i][1], anchor), atol=2e-6)
-        assert abs(saved["aspect"] - fixture.K[0] / fixture.K[1]) < 1e-6
+        assert abs(saved["aspect"] - lenses[i][0] / lenses[i][1]) < 1e-6
         (subject,) = saved["active"]
         points(subject, f"subject/{i:05}")
 
@@ -271,12 +311,27 @@ def check_scene(work, session, width, height, count, anchor):
         )
 
 
+def check_aspect_refusal(root):
+    inputs(root, 160, 90, 3, False, False, [*LENSES, (40, 25, 21.75, 12.5)])
+    response = subprocess.run(
+        ["bun", "src/shot/cli.ts", "run", str(root), "scene"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert response.returncode != 0, "scene published with a changing focal ratio"
+    assert "Camera frame 3: focal ratio fx/fy changed" in response.stderr, response.stderr
+    assert shot(root, "plan", "scene")["stages"]["scene"]["state"] == "pending"
+    assert not any((root / ".shot").rglob("camera.blend"))
+
+
 if __name__ == "__main__":
     scratch = Path(".amp/in").resolve()
     scratch.mkdir(parents=True, exist_ok=True)
     session = f"scene-test-{os.getpid()}"
     with TemporaryDirectory(dir=scratch, prefix="blender-scene-test-") as tmp:
         try:
+            check_aspect_refusal(Path(tmp) / "changing-aspect")
             for index, (width, height) in enumerate(SIZES):
                 check_scene(Path(tmp), session, width, height, 73 if index == 0 else 2, index == 1)
         finally:

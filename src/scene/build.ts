@@ -3,13 +3,15 @@ export const build = `
 const { Matrix } = await import('mathutils');
 const scene = C.scene;
 for (const obj of D.objects.values()) D.objects.remove(obj, {do_unlink:true});
-const {plate, fps, scale, frames, transform, preview: {setCount, subjectCounts}} = params;
+const {plate, fps, scale, frames, transform, aspect, preview: {setCount, subjectCounts}} = params;
 const r = scene.render;
 r.resolution_x = plate.width;
 r.resolution_y = plate.height;
 r.resolution_percentage = 100;
 r.fps = fps;
 r.fps_base = 1;
+r.pixel_aspect_x = aspect[0];
+r.pixel_aspect_y = aspect[1];
 scene.frame_start = 1;
 scene.frame_end = frames.length;
 scene.unit_settings.system = scale.units === 'metres' ? 'METRIC' : 'NONE';
@@ -49,10 +51,6 @@ for (const [i, f] of frames.entries()) {
   data.shift_x = f.shift[0];
   data.shift_y = f.shift[1];
   for (const name of ['lens', 'shift_x', 'shift_y']) data.keyframe_insert(name, key);
-  r.pixel_aspect_x = f.aspect[0];
-  r.pixel_aspect_y = f.aspect[1];
-  r.keyframe_insert('pixel_aspect_x', key);
-  r.keyframe_insert('pixel_aspect_y', key);
 }
 
 function npy(path, count, dtype, Type) {
@@ -75,6 +73,12 @@ function npy(path, count, dtype, Type) {
   return values;
 }
 
+// F007 stores full-range BT.709. Blender's color property takes linear light.
+const linear709 = Float32Array.from({length: 256}, (_, code) => {
+  const value = code / 255;
+  return value < 0.081 ? value / 4.5 : ((value + 0.099) / 1.099) ** (1 / 0.45);
+});
+
 function cloud(name, prefix, count) {
   const mesh = D.meshes.new(name);
   const obj = D.objects.new(name, mesh);
@@ -91,15 +95,15 @@ function cloud(name, prefix, count) {
     xyz[i] = a[0]*x + a[1]*y + a[2]*z + a[3];
     xyz[i+1] = b[0]*x + b[1]*y + b[2]*z + b[3];
     xyz[i+2] = c[0]*x + c[1]*y + c[2]*z + c[3];
-    colors[j] = rgb[i] / 255;
-    colors[j+1] = rgb[i+1] / 255;
-    colors[j+2] = rgb[i+2] / 255;
+    colors[j] = linear709[rgb[i]];
+    colors[j+1] = linear709[rgb[i+1]];
+    colors[j+2] = linear709[rgb[i+2]];
     colors[j+3] = 1;
     indices[p] = source[i];
   }
   mesh.vertices.add(count);
   mesh.vertices.foreach_set('co', xyz);
-  mesh.color_attributes.new('color', 'BYTE_COLOR', 'POINT').data.foreach_set('color_srgb', colors);
+  mesh.color_attributes.new('color', 'BYTE_COLOR', 'POINT').data.foreach_set('color', colors);
   mesh.attributes.new('source_frame', 'INT', 'POINT').data.foreach_set('value', indices);
   mesh.update();
   return obj;

@@ -1,6 +1,7 @@
 import json
 import sys
 from itertools import accumulate, pairwise
+from math import isclose
 from pathlib import Path
 
 import numpy as np
@@ -105,13 +106,22 @@ def describe(root, settings):
     # Pi3X local +Y/+Z become camera-local -Y/-Z in Blender.
     camera_axes = np.diag([1, -1, -1])
     frames = []
-    for pose, k in cameras(root / "cameras.npz", count):
+    aspect = 1.0
+    for frame, (pose, k) in enumerate(cameras(root / "cameras.npz", count), start=1):
         fx, fy = pixel.diagonal()[:2] * k[:2]
         cx, cy = (pixel @ [*k[2:], 1])[:2]
         lens = 36 * fx / width
         if not np.isfinite([*pose.ravel(), fx, fy, cx, cy]).all() or fx <= 0 or fy <= 0:
             raise ValueError("Non-finite camera or non-positive focal length")
-        aspect = fx / fy
+        ratio = fx / fy
+        if frame == 1:
+            aspect = ratio
+        # Blender uses one scene aspect. Allow float32 rounding in the solve intrinsics.
+        if not isclose(ratio, aspect, rel_tol=1e-6):
+            raise ValueError(
+                f"Camera frame {frame}: focal ratio fx/fy changed from {aspect:.9g} to "
+                f"{ratio:.9g}; Blender requires a constant ratio"
+            )
         if not 1 / 200 <= aspect <= 200 or lens < 1:
             raise ValueError("Camera intrinsics fall outside Blender lens or pixel aspect limits")
         frames.append(
@@ -120,7 +130,6 @@ def describe(root, settings):
                 rotation=(basis @ pose[:3, :3] @ camera_axes).tolist(),
                 lens=lens,
                 shift=[(width / 2 - cx) / width, (cy - height / 2) * aspect / width],
-                aspect=[max(1, 1 / aspect), max(1, aspect)],
             )
         )
     set_count, *subjects = sample_preview(root, [cloud["setCount"], *cloud["subjectCounts"]])
@@ -134,6 +143,7 @@ def describe(root, settings):
         subjectCounts=cloud["subjectCounts"],
         preview=dict(setCount=set_count, subjectCounts=subjects),
         transform=affine.tolist(),
+        aspect=[max(1, 1 / aspect), max(1, aspect)],
         frames=frames,
     )
 
