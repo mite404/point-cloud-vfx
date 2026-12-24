@@ -135,7 +135,8 @@ def lens_map(lens, size, destination):
             or np.linalg.norm(recovered[inside] - grid[inside], axis=-1).max() > LENS_ERROR
         ):
             raise ValueError(f"Lens calibration does not invert within {LENS_ERROR} px.")
-    np.savez(destination, distorted_to_undistorted=forward, undistorted_to_distorted=inverse)
+    with destination.open("xb") as artifact:
+        np.savez(artifact, distorted_to_undistorted=forward, undistorted_to_distorted=inverse)
     return inverse
 
 
@@ -169,10 +170,14 @@ def decode_filter(stream):
         if stream.get(key) in {None, "unknown", "unspecified"}
     }
     tags = ["setparams=" + ":".join(f"{k}={v}" for k, v in defaults.items())] if defaults else []
+    width, height = stream["width"], stream["height"]
+    odd = (width | height) % 2
     return ",".join(
         [
             *tags,
+            *([f"pad={width + width % 2}:{height + height % 2}"] if odd else []),
             "colorspace=all=bt709:range=tv:format=yuv444p",
+            *([f"crop={width}:{height}:0:0:exact=1"] if odd else []),
             "scale=in_color_matrix=bt709:in_range=tv,format=bgr24",
         ]
     )
@@ -216,8 +221,13 @@ def write_plate(source, destination, mapping, stream, audio, start, end, picture
         np.uint8,
     )
     tile = 0
-    with open(source, "rb") as video_source, open(source, "rb") as audio_source:
+    with (
+        open(source, "rb") as video_source,
+        open(source, "rb") as audio_source,
+        (destination / "plate.mov").open("xb") as plate,
+    ):
         audio_input, audio_map = audio_options(audio_source, audio, start, end)
+        encoder_fds = (plate.fileno(), audio_source.fileno()) if audio else (plate.fileno(),)
         decoder_args = [
             "-noautorotate",
             "-threads",
@@ -280,15 +290,18 @@ def write_plate(source, destination, mapping, stream, audio, start, end, picture
             "tv",
             "-movflags",
             "+write_colr",
-            "-n",
-            str(destination / "plate.mov"),
+            "-f",
+            "mov",
+            "-fd",
+            str(plate.fileno()),
+            "fd:",
         ]
         with (
             ffmpeg(decoder_args, stdin=video_source, stdout=subprocess.PIPE) as decoder,
             ffmpeg(
                 encoder_args,
                 stdin=subprocess.PIPE,
-                pass_fds=(audio_source.fileno(),) if audio else (),
+                pass_fds=encoder_fds,
             ) as encoder,
         ):
             source_index = -1
@@ -331,8 +344,11 @@ def write_plate(source, destination, mapping, stream, audio, start, end, picture
                     )
                     tile += 1
             encoder.stdin.close()
-    if not cv.imwrite(str(destination / "contact-sheet.jpg"), sheet):
+    encoded, jpeg = cv.imencode(".jpg", sheet)
+    if not encoded:
         raise ValueError("Could not save the contact sheet.")
+    with (destination / "contact-sheet.jpg").open("xb") as artifact:
+        artifact.write(jpeg)
 
 
 def conform(source, destination, options):
@@ -372,7 +388,8 @@ def conform(source, destination, options):
         "lens": options.get("lens"),
         "track": options.get("track"),
     }
-    (destination / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+    with (destination / "result.json").open("x", encoding="utf-8") as artifact:
+        artifact.write(json.dumps(report, indent=2) + "\n")
 
 
 if __name__ == "__main__":

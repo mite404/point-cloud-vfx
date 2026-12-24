@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { runShotCommand } from "../shot/cli.ts";
 import { probeCommand } from "../subprocess.ts";
+import { conformPlate } from "./conform.ts";
 
 const scratch = join(import.meta.dir, "../../.amp/in");
 const width = 160;
@@ -264,6 +265,132 @@ test("uses the video clock when audio starts late or outside the trim", async ()
       expect(Array.from(samples.keys()).filter((i) => Math.abs(samples[i]!) > 1000)).toEqual([
         ...clicks,
       ]);
+    }
+  });
+}, 30_000);
+
+test("preserves the right and bottom edges of odd-sized footage", async () => {
+  await withTake("geometry", async (dir) => {
+    const w = 161;
+    const h = 97;
+    const pixels = new Uint8Array(w * h).fill(32);
+    for (let y = 0; y < h; y++) pixels[y * w + w - 1] = 128;
+    pixels.fill(224, w * (h - 1));
+    await ffmpeg(
+      [
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "gray",
+        "-video_size",
+        `${w}x${h}`,
+        "-framerate",
+        "24",
+        "-i",
+        "pipe:0",
+        "-c:v",
+        "libx264",
+        "-qp",
+        "0",
+        "-pix_fmt",
+        "yuv444p",
+        join(dir, "odd.mov"),
+      ],
+      new Blob([pixels]),
+    );
+    await Bun.write(
+      join(dir, "shot.json"),
+      JSON.stringify({
+        version: 1,
+        source: "odd.mov",
+        conform: { startSeconds: 0, frameCount: 1 },
+      }),
+    );
+    const result = await prepare(dir);
+    const plate = await decode(join(dirname(result), "plate.mov"), true);
+    expect(plate).toHaveLength(w * h);
+    expect(plate[w * 40 + w - 2]).toBeLessThan(40);
+    expect(plate[w * 40 + w - 1]).toBeWithin(118, 138);
+    expect(plate[w * (h - 2) + 20]).toBeLessThan(40);
+    expect(plate[w * (h - 1) + 20]).toBeWithin(214, 234);
+  });
+}, 30_000);
+
+test.each(["result.json", "lens.npz", "contact-sheet.jpg", "plate.mov"])(
+  "refuses to overwrite an occupied %s output",
+  async (name) => {
+    await withTake("geometry", async (dir) => {
+      const output = join(dir, "candidate");
+      await mkdir(output);
+      const existing = Bun.file(join(output, name));
+      await Bun.write(existing, "pre-existing file");
+      const attempt = conformPlate(join(dir, "take.mov"), output, {
+        startSeconds: 0,
+        frameCount: 1,
+        lens: { fx: 90, fy: 160, cx: 45, cy: 116, distortion: [0, 0, 0, 0, 0] },
+      });
+      const error = await attempt.catch((cause: unknown) => cause);
+      expect(await existing.text()).toBe("pre-existing file");
+      expect(error).toBeInstanceOf(Error);
+    });
+  },
+  30_000,
+);
+
+test("a missing track leaves the published plate visible but cannot replace it", async () => {
+  await withTake("24", async (dir) => {
+    const track = join(dir, "camera.json");
+    await Bun.write(track, '{"scale":2}');
+    await writeShot(dir, { startSeconds: 0, frameCount: 1, track: "camera.json" });
+    const published = await prepare(dir);
+    await rename(track, join(dir, "offline.json"));
+    const status = await runShotCommand(["status", dir]);
+    expect(status).toMatchObject({
+      stages: {
+        prepare: {
+          state: "stale",
+          output: published.slice(dir.length + 1),
+          inputError: "Track not found: camera.json",
+        },
+      },
+    });
+    await expect(prepare(dir)).rejects.toThrow(/Track not found: camera.json/);
+    expect(await Bun.file(published).exists()).toBe(true);
+  });
+}, 30_000);
+
+test("cancels an active prepare after its track goes offline", async () => {
+  await withTake("24", async (dir) => {
+    const track = join(dir, "camera.json");
+    await Bun.write(track, '{"scale":2}');
+    await writeShot(dir, { startSeconds: 0, frameCount: 1, track: "camera.json" });
+    const child = Bun.spawn(
+      [process.execPath, join(import.meta.dir, "../shot/cli.ts"), "run", dir, "prepare"],
+      {
+        env: { ...process.env, SHOT_FIXTURE_DELAY: "prepare" },
+        stdout: "ignore",
+        stderr: "ignore",
+      },
+    );
+    try {
+      const work = join(dir, ".shot");
+      const staging = await (async () => {
+        for (let i = 0; i < 250; i++) {
+          const entries = await readdir(work).catch(() => []);
+          if (entries[0] && (await Bun.file(join(work, entries[0], "result.json")).exists()))
+            return entries[0];
+          await Bun.sleep(20);
+        }
+        throw new Error("Prepare did not stage a result");
+      })();
+      expect(staging).toStartWith("tmp-");
+      await rename(track, join(dir, "offline.json"));
+      expect(await runShotCommand(["cancel", dir])).toHaveProperty("cancellationRequested");
+      expect(await child.exited).not.toBe(0);
+      expect(await runShotCommand(["status", dir])).toMatchObject({ run: { state: "cancelled" } });
+    } finally {
+      if (child.exitCode === null) child.kill();
+      await child.exited;
     }
   });
 }, 30_000);

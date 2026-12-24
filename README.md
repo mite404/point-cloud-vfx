@@ -219,6 +219,12 @@ copies the track byte for byte as `track`. It does not solve, retime or convert 
 If you exercise fixture generation on a real plate, run `prepare` before taking the approval hash
 from `plan`. The final hash depends on the published plate and its maps.
 
+To rerun the Take A acceptance check, run `bash scripts/verify-take-a.sh` with `jq` installed.
+The script uses the checksum-pinned `shots/source/mixkit-43213.mp4` by default. Pass a local path
+if you keep the master elsewhere. The script decodes and counts the plate frames, checks the first
+and last mappings, and compares the source hashes before and after conform. It saves the numbered
+contact sheet, frame map and verification report under `.amp/in/artifacts/`.
+
 ## Script Blender through the contract
 
 [`runBakuScript`](src/baku/contract.ts) runs a Psychoscript program against a short list of

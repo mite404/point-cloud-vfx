@@ -64,7 +64,13 @@ const manifestSchema = z.strictObject({
 type Manifest = z.infer<typeof manifestSchema>;
 type Run = z.infer<typeof run>;
 type State = "pending" | "stale" | "verified";
-type Entry = { inputHash: string; state: State; output?: string; outputHash?: string };
+type Entry = {
+  inputHash: string;
+  inputError?: string;
+  state: State;
+  output?: string;
+  outputHash?: string;
+};
 
 const manifestPath = "shot.json";
 const managed = ".shot";
@@ -214,9 +220,7 @@ function dependencyHash(stage: Stage, entry: Entry) {
 
 async function openTrack(dir: string, path: string) {
   if (managedPath.test(path)) throw new Error("Track cannot be a managed shot path.");
-  const track = await checked(dir, path);
-  if (!track) throw new Error(`Track not found: ${path}`);
-  return track;
+  return checked(dir, path);
 }
 
 function prepareHash(
@@ -227,17 +231,28 @@ function prepareHash(
   return digest(JSON.stringify(["conform", conformVersion, sourceHash, conform, trackHash]));
 }
 
+async function inspectConformInputs(
+  dir: string,
+  sourceHash: string,
+  conform: NonNullable<Manifest["conform"]>,
+) {
+  await using track = conform.track ? await openTrack(dir, conform.track) : undefined;
+  return {
+    inputHash: prepareHash(sourceHash, conform, track ? await fileHash(track) : undefined),
+    inputError: conform.track && !track ? `Track not found: ${conform.track}` : undefined,
+  };
+}
+
 async function stageInputHash(
   dir: string,
   manifest: Manifest,
   sourceHash: string,
   name: Stage,
   plan: Record<Stage, Entry>,
-) {
+): Promise<Pick<Entry, "inputHash" | "inputError">> {
   const { conform } = manifest;
   if (name === "prepare" && conform) {
-    await using track = conform.track ? await openTrack(dir, conform.track) : undefined;
-    return prepareHash(sourceHash, conform, track ? await fileHash(track) : undefined);
+    return inspectConformInputs(dir, sourceHash, conform);
   }
   const { deps, files } = stages[name];
   const inputs = await Promise.all(
@@ -247,7 +262,7 @@ async function stageInputHash(
       return input ? await fileHash(input) : null;
     }),
   );
-  return digest(
+  const inputHash = digest(
     JSON.stringify([
       name === "assess" ? assessmentVersion : fixtureVersion,
       name,
@@ -256,6 +271,7 @@ async function stageInputHash(
       ...(name === "assess" ? [manifest.assessmentOverrides ?? []] : []),
     ]),
   );
+  return { inputHash };
 }
 
 async function inspect(dir: string, manifest: Manifest) {
@@ -263,20 +279,21 @@ async function inspect(dir: string, manifest: Manifest) {
   const sourceHash = await inspectSource(dir, manifest);
   const plan = {} as Record<Stage, Entry>;
   for (const name of names) {
-    const inputHash = await stageInputHash(dir, manifest, sourceHash, name, plan);
+    const input = await stageInputHash(dir, manifest, sourceHash, name, plan);
     const verified = manifest.verified[name];
     if (!verified) {
-      plan[name] = { inputHash, state: "pending" };
+      plan[name] = { ...input, state: "pending" };
       continue;
     }
     const valid = await verifiedFile(dir, name, manifest);
     const ready = [
       valid,
-      verified.inputHash === inputHash,
+      !input.inputError,
+      verified.inputHash === input.inputHash,
       stages[name].deps.every((dep) => plan[dep].state === "verified"),
     ];
     plan[name] = {
-      inputHash,
+      ...input,
       state: ready.every(Boolean) ? "verified" : "stale",
       output: outputPath(name, verified.id),
       outputHash: verified.outputHash,
@@ -409,6 +426,15 @@ async function assessSource(root: FileHandle, manifest: Manifest) {
   return [bytes, jpeg];
 }
 
+async function snapshotTrack(dir: string, candidate: string, path?: string) {
+  if (!path) return undefined;
+  await using track = await openTrack(dir, path);
+  if (!track) throw new ShotStop("blocked", `Track not found: ${path}`);
+  const bytes = await track.readFile();
+  await writeNew(join(candidate, "track"), bytes);
+  return digest(bytes);
+}
+
 async function writeConformOutput(
   root: FileHandle,
   staging: FileHandle,
@@ -425,15 +451,13 @@ async function writeConformOutput(
   if (sourceHash !== manifest.sourceHash) {
     throw new SourceUnavailable("Source changed. Start a new shot for a replacement take.");
   }
-  await using track = conform.track ? await openTrack(dir, conform.track) : undefined;
-  const trackBytes = await track?.readFile();
-  if (prepareHash(sourceHash, conform, trackBytes && digest(trackBytes)) !== inputHash) {
+  const trackHash = await snapshotTrack(dir, candidate, conform.track);
+  if (prepareHash(sourceHash, conform, trackHash) !== inputHash) {
     throw new ShotStop(
       "blocked",
       "Track changed during the run. Use resume with the current inputs.",
     );
   }
-  if (trackBytes) await writeNew(join(candidate, "track"), trackBytes);
   await conformPlate(fdPath(source, process.pid), fdPath(staging, process.pid), conform);
   if ((await fileHash(source)) !== sourceHash) {
     throw new SourceUnavailable("Source changed during conform. Restore it or start a new shot.");
