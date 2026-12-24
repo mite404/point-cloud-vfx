@@ -62,7 +62,7 @@ def regular(path):
 
 
 def cameras(path, count):
-    with np.load(regular(path), allow_pickle=False) as archive:
+    with np.load(path, allow_pickle=False) as archive:
         arrays = []
         for key, shape in (("cam_c2w", (4, 4)), ("intrinsics", (4,))):
             data = archive[key]
@@ -96,21 +96,26 @@ def validate_camera(index, pose, intrinsics, width, height):
         raise ValueError("Camera frame 0: expected Pi3X's identity pose")
 
 
+def read_depth(path, width, height):
+    with OpenEXR.File(str(path), separate_channels=True) as exr:
+        header = exr.header()
+        channels = exr.channels()
+        depth = channels["Y"].pixels
+        if (
+            len(exr.parts) != 1
+            or set(channels) != {"Y"}
+            or depth.shape != (height, width)
+            or depth.dtype != np.float16
+            or not np.array_equal(header["dataWindow"][0], [0, 0])
+            or not np.array_equal(header["displayWindow"], header["dataWindow"])
+        ):
+            raise ValueError(f"expected a {width} x {height} origin-aligned half-float Y EXR")
+    return depth
+
+
 def usable_depth(path, index, width, height):
     try:
-        with OpenEXR.File(str(regular(path)), separate_channels=True) as exr:
-            header = exr.header()
-            channels = exr.channels()
-            depth = channels["Y"].pixels
-            if (
-                len(exr.parts) != 1
-                or set(channels) != {"Y"}
-                or depth.shape != (height, width)
-                or depth.dtype != np.float16
-                or not np.array_equal(header["dataWindow"][0], [0, 0])
-                or not np.array_equal(header["displayWindow"], header["dataWindow"])
-            ):
-                raise ValueError(f"expected a {width} x {height} origin-aligned half-float Y EXR")
+        depth = read_depth(regular(path), width, height)
         if not np.isfinite(depth).all():
             raise ValueError("non-finite depth")
         fraction = np.count_nonzero(depth > 0) / depth.size
@@ -152,7 +157,7 @@ def validate(folder, plate, count, width, height):
         raise ValueError("Expected a depths directory")
     names = {path.name for path in depth.iterdir()}
     frames = []
-    for index, (pose, intrinsics) in enumerate(cameras(folder / "cameras.npz", count)):
+    for index, (pose, intrinsics) in enumerate(cameras(regular(folder / "cameras.npz"), count)):
         name = f"{index:05}.exr"
         if name not in names:
             raise ValueError(f"Depth frame {index}: missing {name}")
@@ -194,22 +199,23 @@ def pixel_transform(width, height):
     }
 
 
-mode, path, *arguments = sys.argv[1:]
-try:
-    count, width, height = map(int, arguments[:3])
-    if mode == "plate":
-        video_shape(path, "Prepared plate", count, width, height)
-        print("true")
-    else:
-        frames = validate(Path(path), arguments[4], count, width, height)
-        print(
-            json.dumps(
-                {
-                    "frames": frames,
-                    "pixelTransform": pixel_transform(width, height),
-                    "inference": pi3_shape(width, height, int(arguments[3])),
-                }
+if __name__ == "__main__":
+    mode, path, *arguments = sys.argv[1:]
+    try:
+        count, width, height = map(int, arguments[:3])
+        if mode == "plate":
+            video_shape(path, "Prepared plate", count, width, height)
+            print("true")
+        else:
+            frames = validate(Path(path), arguments[4], count, width, height)
+            print(
+                json.dumps(
+                    {
+                        "frames": frames,
+                        "pixelTransform": pixel_transform(width, height),
+                        "inference": pi3_shape(width, height, int(arguments[3])),
+                    }
+                )
             )
-        )
-except (OSError, ValueError, KeyError, RuntimeError) as error:
-    print(json.dumps({"error": str(error)}))
+    except (OSError, ValueError, KeyError, RuntimeError) as error:
+        print(json.dumps({"error": str(error)}))

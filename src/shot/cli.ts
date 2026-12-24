@@ -13,6 +13,7 @@ import {
 import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
+import { cloudFiles, cloudOptions, cloudSettings, runCloud } from "../cloud/cloud.ts";
 import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
 import {
   isMatteName,
@@ -40,7 +41,8 @@ const stages = {
   prepare: { deps: [], files: ["source"], costCents: 0 },
   solve: { deps: ["prepare"], files: [], costCents: 0 },
   masks: { deps: ["solve"], files: [], costCents: 0 },
-  guide: { deps: ["masks"], files: ["camera.blend"], costCents: 0 },
+  cloud: { deps: ["prepare", "solve", "masks"], files: [], costCents: 0 },
+  guide: { deps: ["cloud"], files: ["camera.blend"], costCents: 0 },
   generation: { deps: ["guide"], files: [], costCents: 800 },
   finish: { deps: ["generation"], files: ["grade.json"], costCents: 0 },
 } as const;
@@ -70,6 +72,7 @@ const manifestSchema = z.strictObject({
   conform: conformOptions.optional(),
   solve: solveOptions.optional(),
   masks: maskOptions.optional(),
+  cloud: cloudOptions.optional(),
   approval: z.strictObject({ inputHash: hash, ceilingCents: z.int().nonnegative() }).optional(),
   verified: z
     .partialRecord(
@@ -113,6 +116,7 @@ const fixtureVersion = 2;
 const assessmentVersion = 4;
 const conformVersion = 1;
 const masksVersion = 1;
+const cloudVersion = 1;
 const matteFolder = "mattes";
 const maskShape = z.object({
   frameCount: z.int().positive(),
@@ -142,6 +146,7 @@ function artifactNames(stage: Stage, conform: Manifest["conform"]) {
   if (stage === "assess") return [artifact, contactSheet];
   if (!conform) return [artifact];
   if (stage === "solve") return [artifact, "solve.log", ...solveFiles(conform.frameCount)];
+  if (stage === "cloud") return [artifact, ...cloudFiles(conform.frameCount)];
   if (stage === "masks")
     return [
       artifact,
@@ -241,11 +246,6 @@ async function verifiedFile(dir: string, stage: Stage, manifest: Manifest) {
   if (!verified) return false;
   await using output = await checked(dir, `${managed}/${outputDir(stage, verified.id)}`, true);
   if (!output) return false;
-  if (stage === "solve" && manifest.conform) {
-    await using depths = await checked(fdPath(output), "depths", true);
-    if (!depths || (await readdir(fdPath(depths))).length !== manifest.conform.frameCount)
-      return false;
-  }
   return (await stageOutputHash(fdPath(output), stage, manifest.conform)) === verified.outputHash;
 }
 
@@ -382,6 +382,18 @@ async function stageInputHash(
   }
   if (name === "masks" && conform)
     return inspectMatteInputs(dir, conform.frameCount, manifest, plan.solve);
+  if (name === "cloud" && conform) {
+    return {
+      inputHash: digest(
+        JSON.stringify([
+          "cloud",
+          cloudVersion,
+          stages.cloud.deps.map((dep) => dependencyHash(dep, plan[dep])),
+          cloudSettings(manifest.cloud),
+        ]),
+      ),
+    };
+  }
   return fixtureInputHash(dir, manifest, sourceHash, name, plan);
 }
 
@@ -548,15 +560,20 @@ async function outputHash(candidate: string, files: string[], sync = false) {
 }
 
 async function stageOutputHash(candidate: string, stage: Stage, conform: Manifest["conform"]) {
-  if (stage === "masks" && conform) {
-    // The digest requires every expected file. The count rules out additional entries.
-    for (const kind of matteOutputs) {
-      await using sequence = await checked(candidate, kind, true);
-      if (!sequence || (await readdir(fdPath(sequence))).length !== conform.frameCount)
-        return undefined;
-    }
+  const files = artifactNames(stage, conform);
+  const sequences = new Map<string, number>();
+  for (const name of files) {
+    const slash = name.indexOf("/");
+    if (slash === -1) continue;
+    const folder = name.slice(0, slash);
+    sequences.set(folder, (sequences.get(folder) ?? 0) + 1);
   }
-  return outputHash(candidate, artifactNames(stage, conform));
+  // The digest requires every expected file. The count rules out additional entries.
+  for (const [folder, count] of sequences) {
+    await using sequence = await checked(candidate, folder, true);
+    if (!sequence || (await readdir(fdPath(sequence))).length !== count) return undefined;
+  }
+  return outputHash(candidate, files);
 }
 
 async function verifyOutput(
@@ -788,6 +805,36 @@ async function writeMasksOutput(
   return expected;
 }
 
+async function writeCloudOutput(
+  root: FileHandle,
+  staging: FileHandle,
+  manifest: Manifest,
+  files: string[],
+) {
+  const dir = fdPath(root);
+  const { prepare, solve, masks } = manifest.verified;
+  if (!prepare || !solve || !masks) throw new Error("Cloud requires a plate, solve and masks.");
+  await using plate = await checked(
+    dir,
+    `${managed}/${outputDir("prepare", prepare.id)}/plate.mov`,
+  );
+  await using depth = await checked(dir, `${managed}/${outputDir("solve", solve.id)}`, true);
+  await using mattes = await checked(dir, `${managed}/${outputDir("masks", masks.id)}`, true);
+  if (!plate || !depth || !mattes) throw new Error("Cloud inputs are missing.");
+  await runCloud(
+    fdPath(plate, process.pid),
+    fdPath(depth, process.pid),
+    fdPath(mattes, process.pid),
+    fdPath(staging, process.pid),
+    cloudSettings(manifest.cloud),
+  );
+  const expected = await outputHash(fdPath(staging), files, true);
+  if (!expected) throw new Error("Cloud did not produce all expected artifacts.");
+  await using subject = await checked(fdPath(staging), "subject", true);
+  await subject?.sync();
+  return expected;
+}
+
 async function writeStageOutput(
   root: FileHandle,
   staging: FileHandle,
@@ -796,13 +843,19 @@ async function writeStageOutput(
   inputHash: string,
   files: string[],
 ) {
-  if (stage === "prepare" && manifest.conform) {
-    return writeConformOutput(root, staging, manifest, manifest.conform, inputHash, files);
+  const { conform } = manifest;
+  if (conform) {
+    switch (stage) {
+      case "prepare":
+        return writeConformOutput(root, staging, manifest, conform, inputHash, files);
+      case "solve":
+        return writeSolveOutput(root, staging, manifest, files);
+      case "masks":
+        return writeMasksOutput(root, staging, manifest, conform.frameCount, inputHash, files);
+      case "cloud":
+        return writeCloudOutput(root, staging, manifest, files);
+    }
   }
-  if (stage === "solve" && manifest.conform)
-    return writeSolveOutput(root, staging, manifest, files);
-  if (stage === "masks" && manifest.conform)
-    return writeMasksOutput(root, staging, manifest, manifest.conform.frameCount, inputHash, files);
   const bytes =
     stage === "assess" ? await assessSource(root, manifest) : [fixtureBytes(stage, inputHash)];
   for (const [index, name] of files.entries()) {
@@ -888,7 +941,7 @@ async function runStages(
     await checkCancellation(fdPath(outputs), active.id);
     await publishStage(root, outputs, manifest, active, inputHash);
     if (
-      ["prepare", "solve", "masks"].includes(stage) &&
+      ["prepare", "solve", "masks", "cloud"].includes(stage) &&
       manifest.conform &&
       stage !== queue.at(-1)
     ) {

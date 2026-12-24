@@ -127,7 +127,7 @@ bun run shot cancel shots/take-a
 bun run shot resume shots/take-a
 ```
 
-Stages run in dependency order: `prepare`, `solve`, `masks`, `guide`, `generation`, `finish`.
+Stages run in dependency order: `prepare`, `solve`, `masks`, `cloud`, `guide`, `generation`, `finish`.
 `plan` and `run` target `finish` unless you name a stage. `resume` defaults to the last run's
 target. Use `cancel` from another terminal to request a stop at the next safe boundary. The runner
 accepts cancellation through final verification and refuses it once it starts saving completion.
@@ -221,7 +221,7 @@ source.
 Set `track` inside `conform` to a shot-relative file path to preserve a supplied track. Conform
 copies the track byte for byte as `track`. It does not solve, retime or convert camera data.
 If you exercise fixture generation on a real plate, run `guide` before taking the approval hash
-from `plan`. The final hash depends on the published plate, solve, masks and guide.
+from `plan`. The final hash depends on the published plate, solve, masks, cloud and guide.
 
 To rerun the Take A acceptance check, run `bash scripts/verify-take-a.sh` with `jq` installed.
 The script uses the checksum-pinned `shots/source/mixkit-43213.mp4` by default. Pass a local path
@@ -312,6 +312,59 @@ It uses hand-traced dancer mattes on frames 0, 36 and 72, and deliberately empty
 elsewhere. Those three overlays were inspected against the dancer on 2026-12-24; the command saves
 the crops under `.amp/in/artifacts/f006-take-a/`. A stand-in checks the SAM3 call without
 downloading weights. Real SAM3 inference still needs owner approval and local checkpoint access.
+
+## Build the coloured point cloud
+
+With a verified plate, solve and masks, run `bun run shot run shots/take-a cloud`. The cloud stage
+works offline without model weights. Changing an artist matte rebuilds masks and the cloud while
+reusing the solve. Changing `cloud` settings rebuilds the cloud without changing its inputs.
+
+Set `"cloud": { "density": "preview", "pointSpacing": 0.04, "subjectMarginPixels": 3 }` in
+`shot.json` for a smaller cloud. The default `full` mode keeps every usable subject pixel and
+merges the set at 0.01 solve units. Preview defaults to 0.04 solve units and also samples subject
+points at that spacing within each frame. Both modes keep the first point in each set voxel, even
+outside the first camera's view. Spacing is the width of a voxel, not a minimum distance between
+neighbouring points. A square margin around the subject mask excludes a further three solve pixels
+from the set by default. Set `subjectMarginPixels` to 0 through 256 to adjust it.
+
+The cloud drops sky and non-positive or non-finite depth. It also drops both pixels at a depth
+jump greater than 5% of the nearer depth between two usable horizontal or vertical neighbours.
+This local rule rejects steep edges but does not recover missing depth. It samples the nearest
+prepared plate pixel to each transformed solve pixel centre. The projection follows
+[Vista4D](https://github.com/Eyeline-Labs/Vista4D)'s Apache-2.0 unprojection in
+`utils/point_cloud/point_cloud.py` at `0aebdee6384af74868c1ce392719bbe619a405ef`. It treats depth
+as camera Z.
+
+Open `stages.cloud.output` for `result.json`, which records axes, scale, colour space, the
+solve-to-plate transform, sampling settings and point counts. Coordinates use the solve scale
+as saved, with +X right, +Y down and +Z forward from the first camera. The same folder contains
+three `set-*.npy` arrays and three `subject/NNNNN-*.npy` arrays for every zero-based plate frame,
+including frames with no subject. Each uncompressed NumPy v1.0 array is row-major with shape
+`(pointCount, 3)`. The three files for each cloud have the same row order:
+
+| Suffix       | Type   | Columns                                           |
+| ------------ | ------ | ------------------------------------------------- |
+| `xyz.npy`    | `<f4`  | World X, Y, Z                                     |
+| `rgb.npy`    | `\|u1` | Full-range red, green, blue with Rec.709 transfer |
+| `source.npy` | `<u4`  | Plate frame index, solve pixel X, solve pixel Y  |
+
+### Take A measurement with made-up geometry
+
+Run `uv run --locked --offline python -B -m scripts.measure_cloud` after fetching Take A. The
+script checks the master hash, conforms 73 frames at 24 fps with a 1280 × 720 centre crop, and
+supplies made-up cameras, depth and masks. **This is not a reconstruction.** It checks every
+saved RGB triple against the prepared plate at the point's recorded source pixel.
+
+One run per density on 2026-12-24 in the orb's 3 GiB memory cgroup:
+
+| Density | Set points | Subject points | Output bytes | Peak RSS (KiB) | Wall time (s) |
+| ------- | ---------: | -------------: | -----------: | -------------: | ------------: |
+| Preview |     13,644 |         14,280 |      783,803 |        216,396 |         59.32 |
+| Full    |    214,215 |      6,186,312 |  172,844,228 |        247,436 |         99.69 |
+
+Every RGB triple matched in both runs. GNU `time` measured the cloud worker only; the figures
+exclude plate preparation and colour verification. Output bytes exclude the temporary on-disk
+voxel index. The run checks memory and disk on this fixture and does not predict real solve costs.
 
 ## Script Blender through the contract
 

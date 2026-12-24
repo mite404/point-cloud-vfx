@@ -276,6 +276,12 @@ test(
       const previous = await Bun.file(artist).bytes();
       const before = await shot(dir, {}, "run", "guide");
       expect(before.stages.masks.state).toBe("verified");
+      expect(before.stages.cloud.state).toBe("verified");
+      const cloud = dirname(join(dir, before.stages.cloud.output));
+      const extraPointFile = join(cloud, "subject/00003-xyz.npy");
+      await Bun.write(extraPointFile, "extra");
+      expect((await shot(dir, {}, "status")).stages.cloud.state).toBe("stale");
+      await rm(extraPointFile);
       const reportPath = join(dir, before.stages.masks.output);
       expect(await Bun.file(reportPath).json()).toMatchObject({
         noSubject: [1],
@@ -333,9 +339,14 @@ for i, x in enumerate([12, None, 39]):
       const stale = await shot(dir, {}, "status");
       expect(stale.stages.solve).toEqual(solve.stages.solve);
       expect(stale.stages.masks.state).toBe("stale");
+      expect(stale.stages.cloud.state).toBe("stale");
       expect(stale.stages.guide.state).toBe("stale");
-      const after = await shot(dir, {}, "run", "masks");
+      const after = await shot(dir, {}, "run", "cloud");
       expect(after.stages.solve).toEqual(solve.stages.solve);
+      expect(after.stages.cloud.state).toBe("verified");
+      expect(after.stages.cloud.output).not.toBe(before.stages.cloud.output);
+      const nextCloud = await Bun.file(join(dir, after.stages.cloud.output)).json();
+      expect(nextCloud.subjectCounts[2]).toBe(0);
       expect(await Bun.file(join(dir, solve.stages.solve.output)).bytes()).toEqual(original);
       const next = dirname(join(dir, after.stages.masks.output));
       for (const index of ["00000", "00001", "00002"]) {

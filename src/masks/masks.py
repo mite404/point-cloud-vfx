@@ -10,7 +10,7 @@ KINDS = ("subject", "sky")
 PNG_HEADER = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
 
 
-def mask_at(path, name, width, height):
+def mask_at(path, name, width, height, byte_limit):
     if not path.is_file():
         raise ValueError(f"Missing mask: {name}")
     with path.open("rb") as source:
@@ -39,7 +39,7 @@ def save(path, pixels):
         raise OSError(f"Could not write {path}")
 
 
-def compose(stage, plate, count, width, height, generation):
+def compose(stage, plate, count, width, height, byte_limit, generation):
     for folder in (*KINDS, "overlays"):
         (stage / folder).mkdir()
     report = dict(
@@ -70,7 +70,13 @@ def compose(stage, plate, count, width, height, generation):
                 source = "artist" if artist.is_file() else "generated"
                 folder = "mattes" if source == "artist" else "generated"
                 masks.append(
-                    mask_at(stage / folder / relative, Path(folder) / relative, width, height)
+                    mask_at(
+                        stage / folder / relative,
+                        Path(folder) / relative,
+                        width,
+                        height,
+                        byte_limit,
+                    )
                 )
                 row[kind] = source
             subject, sky = masks
@@ -108,17 +114,18 @@ def compose(stage, plate, count, width, height, generation):
     (stage / "result.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
-mode, directory, plate, count, width, height, limit, metadata = sys.argv[1:]
-stage = Path(directory)
-width, height, byte_limit = int(width), int(height), int(limit)
-try:
-    if mode == "validate":
-        for kind in KINDS:
-            for path in sorted((stage / "mattes" / kind).glob("*.png")):
-                mask_at(path, path.relative_to(stage), width, height)
+if __name__ == "__main__":
+    mode, directory, plate, count, width, height, limit, metadata = sys.argv[1:]
+    stage = Path(directory)
+    width, height, byte_limit = int(width), int(height), int(limit)
+    try:
+        if mode == "validate":
+            for kind in KINDS:
+                for path in sorted((stage / "mattes" / kind).glob("*.png")):
+                    mask_at(path, path.relative_to(stage), width, height, byte_limit)
+        else:
+            compose(stage, plate, int(count), width, height, byte_limit, json.loads(metadata))
+    except (ValueError, OSError, cv2.error) as err:
+        print(json.dumps(str(err)))
     else:
-        compose(stage, plate, int(count), width, height, json.loads(metadata))
-except (ValueError, OSError, cv2.error) as err:
-    print(json.dumps(str(err)))
-else:
-    print("null")
+        print("null")
