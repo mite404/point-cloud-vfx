@@ -23,23 +23,24 @@ Read the merged F004, F012 and F014 code first. F004 owns the frame map. F014 ow
 canvas sizes and the list of allowed lengths. Reuse both.
 
 For a 16:9 plate, the condition clips are 832 x 480 and the generated target is 1344 x 768. Neither
-has the plate's exact shape, so they need some crop or padding. A 1:1 plate needs none. The canvas
-is only for the model. F017 and F018 return to the plate's size.
+has the plate's exact shape, so pad them. Never crop: the model cannot generate what was cut off,
+so delivery could not restore it. A 1:1 plate needs no padding. The canvas is only for the model.
+F017 and F018 return to the plate's size.
 
 ## Approach
 
 Write `cond_source.mp4` and `cond_render.mp4` from F004's plate frames and F012's guide frames.
-Decode both again and compare them by index before publishing. Record the crop and padding so that
-F018 can restore the framing.
+Decode both again and compare them by index before publishing. Record the padding on the condition
+and target canvases, so that F017 can cut the bars from generated frames before upscaling.
 
 ## Scope
 
-- In: pairing, sizing, crop and padding record, tail padding, decoded checks, review wipe and tests.
-- Out: generation, retiming, automatic trimming and stretching to fit.
+- In: pairing, sizing, padding record, tail padding, decoded checks, review wipe and tests.
+- Out: generation, retiming, automatic trimming, and cropping or stretching to fit.
 
 ## Steps
 
-1. **Fit the canvas**. Crop or pad both clips identically, never stretch, and record the transform.
+1. **Fit the canvas**. Pad both clips identically, never crop or stretch, and record the transform.
 2. **Match the frame map**. Pair by plate index, not by position in a folder.
 3. **Pad on request only**. Hold the last frame of both clips up to the next allowed length.
 4. **Verify the decoded clips**. Compare count, size, timestamps, colour tags and frame identity.
@@ -54,8 +55,9 @@ F018 can restore the framing.
 - Give 73 frames and expect 73. Give 74 frames without padding and expect a refusal that names 90.
   Give 74 with padding and expect 90, with the last frame held in both clips. Give 244 and expect a
   refusal.
-- Restore a cropped and a padded frame with the recorded transform. State the pixel error limit.
-  Cover 16:9, 9:16, 4:3, 1:1, 2.33:1 and 1:2.33 plates.
+- Mark the plate's four edges and find all of them inside the padded canvas.
+- Restore a padded frame with the recorded transform. State the pixel error limit. Cover 16:9,
+  9:16, 4:3, 1:1, 2.33:1 and 1:2.33 plates.
 
 ## Why this approach?
 
@@ -83,6 +85,6 @@ F018 can restore the framing.
 
 - Both decoded clips carry the same frame numbers and timestamps at 24 fps.
 - The shifted, swapped, 74-frame and 244-frame cases give the results above.
-- Recorded crop and padding restore the original framing within the stated limit.
+- Recorded padding restores the original framing within the stated limit.
 - Take A's plate and its preview guide form a valid 73-frame pair on this orb.
 - `bun run check` and the cold review pass.

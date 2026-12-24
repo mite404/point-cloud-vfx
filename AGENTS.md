@@ -10,6 +10,9 @@
 - The software factory implements tickets. Its settings are in `factory/config/`, its queue in
   `.factory-tickets.json` and its ticket files in `docs/feats/`. It runs one worker, then a cold
   review.
+- Fit footage to Meridian's canvas by padding, never trimming, and cut the bars off before
+  upscaling. Why: no default canvas is exactly 16:9, and the model never generates trimmed edges, so
+  delivery could not restore them.
 - Ship by committing to `main` and pushing. No pull request is needed.
 - Log each major architectural decision in [docs/ADR.md](docs/ADR.md) as part of the change that
   makes it. An entry is a heading and four lines: decision, why, consequence and status. When a

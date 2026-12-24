@@ -108,8 +108,9 @@ The source sets the frame, and every output has square pixels. Convert a source 
 square ones once, in the plate. The plate, Blender scene, guide and master use the source's
 upright size and shape, whether it is 16:9, 9:16, 4:3, 1:1, 2.33:1 or 1:2.33. Only a crop the artist
 asks for changes that. The point cloud may extend past the frame. Never trim it to fit, because the
-new camera needs those points. Meridian accepts fixed canvas sizes only, so generation alone uses
-the nearest one and delivery restores the source frame.
+new camera needs those points. Meridian picks from nine default canvas sizes, so generation alone
+pads the frame to the nearest one and delivery restores the source frame. Never trim to fit a
+canvas. The model cannot generate what was cut off.
 
 ## Stage 2. Reconstruct the 4D point cloud with Vista4D
 
@@ -153,7 +154,8 @@ correct.
 Produce `cond_source.mp4` and `cond_render.mp4`. They must describe the same moment at every
 index. Check first and last frames, frame identity, cadence, geometry and colour. Use [Meridian's
 canvas sizes][canvas]. For a wide test the condition pair is 832 × 480 and the target is
-1344 × 768. Record crop or padding so delivery can restore the intended framing without stretch.
+1344 × 768. Pad to fit, never crop. Record the padding so finishing can cut the bars before
+upscaling and restore the framing without stretch.
 
 Allow only 73, 90, 107, 124, 141, 158, 175 or 243 frames for this profile. When padding is
 explicitly selected, extend both tails identically and trim once after generation. Reject a

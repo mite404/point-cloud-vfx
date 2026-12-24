@@ -47,7 +47,7 @@ resize as the control.
 ## Steps
 
 1. **Build a separate graph**. Read frames from disk, with no link to the generation graph.
-2. **Fit without stretching**. Apply the recorded crop or padding, then scale evenly to the plate's
+2. **Fit without stretching**. Cut off the recorded padding, then scale evenly to the plate's
    width and height. Take the size from the plate, never from a constant.
 3. **Work in batches**. Keep memory within limits and keep frame order across batch edges.
 4. **Save lossless frames**. Number them by plate index.

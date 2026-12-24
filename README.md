@@ -447,6 +447,11 @@ Add `meridian` to the existing `shot.json` while the runner is idle. Use the sho
 and height. Meridian selects the nearest target canvas by log aspect ratio and reports the matched
 condition canvas for the two prepared clips. The dry run does not resize or retime them.
 
+**Footage is padded to fit the canvas, never trimmed.** This is needed because Meridian picks from
+nine default sizes and none is exactly 16:9, so a 1920 × 1080 shot gets thin bars on 1344 × 768.
+The bars come off before upscaling, which keeps your whole picture and its shape. Trimming would cut
+edges that the model then never generates. The padding step is not built yet.
+
 ```json
 {
   "version": 1,

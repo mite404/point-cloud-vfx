@@ -42,7 +42,7 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Decision: Plate, scene, guide and master use the source's size and shape, with square pixels.
 - Why: The owner asked every tool to match the original video's frame settings.
 - Consequence: Replaces the fixed 1920x1080 export. The point cloud is never trimmed.
-- Status: Accepted. Trimming or padding to fit Meridian's default canvases has no explicit approval.
+- Status: Accepted. The padding decision below covers fitting Meridian's canvas.
 
 ## Refuse a changing focal ratio
 
@@ -64,5 +64,12 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Why: The owner asked for autonomous delivery of all seven stages.
 - Consequence: Factory PRs fast-forward `main`. Existing holds and ask-first warnings still apply.
 - Status: Accepted. The PR step is the owner's answer as relayed from the factory thread.
+
+## Pad to fit Meridian, never trim
+
+- Decision: Pad footage onto Meridian's canvas and cut the bars off before upscaling.
+- Why: No default size is exactly 16:9, and the model never generates trimmed edges.
+- Consequence: 16:9 gets 6 px bars on 1344x768. The first real run must check for edge artifacts.
+- Status: Accepted by the owner. ETH-182 builds it.
 
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0
