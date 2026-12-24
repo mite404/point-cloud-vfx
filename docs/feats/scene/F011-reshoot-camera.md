@@ -37,10 +37,12 @@ scene and camera path, checked by the runner before the `guide` stage.
 
 ## Steps
 
-1. **Copy the camera**. Give the copy its own object, lens data and animation.
+1. **Copy the camera**. Give the copy its own object, lens data and animation. It renders the same
+   frame size as the source camera.
 2. **Edit the move**. Set translation, roll, focal length and look-at target on the copy only.
 3. **Add example moves**. Offer a small sideways move and a larger orbit.
-4. **Measure every frame**. Report the uncovered share of each frame and of the subject area.
+4. **Measure every frame**. Report the uncovered share of each frame and of the subject area. Points
+   outside the frame are expected and are not an error.
 5. **Show the worst holes**. Mark them on a contact sheet with frame numbers and limits.
 6. **Bind the approval**. Store who approved which scene and path. Any change to either cancels it.
 

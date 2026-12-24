@@ -55,7 +55,8 @@ their bytes from JavaScript.
 3. **Separate the subject**. Keep subject points by plate index. Leave a margin around the subject
    mask out of the set, so soft edges do not become ghosts. Keep the margin adjustable.
 4. **Merge the set**. Combine repeated views of one surface at a chosen spacing. Keep each point's
-   source frame and pixel so that a bad point can be traced.
+   source frame and pixel so that a bad point can be traced. The merged set may be wider and taller
+   than any one frame. Never trim it to the frame.
 5. **Colour from the plate**. Sample the F004 plate through F005's pixel transform. Do not sample
    Vista4D's compressed `video.mp4`. Record the colour space.
 6. **Measure both densities**. Record point counts, peak memory, disk use and time for preview and

@@ -41,6 +41,8 @@ passes from one render when Blender allows it.
 
 - In: colour, depth, coverage and subject passes, colour handling, resume, review clip and tests.
 - In: a point radius check and a mid-grey hole colour as a setting.
+- In: the scene's own frame size. A quick preview may lower Blender's resolution percentage, which
+  keeps the shape. The frame store records it, so a preview never passes for a full-size pass.
 - Out: pairing with the plate (F013), generation, and proving which grey the model prefers.
 
 ## Steps
@@ -60,7 +62,9 @@ passes from one render when Blender allows it.
 - Check that coverage is empty exactly where the colour pass shows the hole colour, for all frames.
 - Stop the render halfway, damage one finished frame and resume. Only missing and damaged frames may
   be rendered again. Check their modification times and hashes.
-- Change the camera path. Every old frame must become stale.
+- Change the camera path. Every old frame must become stale. Do the same with the percentage.
+- Render a small tall scene and a small square one. Each pass must have the plate's shape
+  and square pixels.
 
 ## Why this approach?
 

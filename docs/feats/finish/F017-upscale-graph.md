@@ -47,7 +47,8 @@ resize as the control.
 ## Steps
 
 1. **Build a separate graph**. Read frames from disk, with no link to the generation graph.
-2. **Fit without stretching**. Apply the recorded crop or padding, then scale evenly.
+2. **Fit without stretching**. Apply the recorded crop or padding, then scale evenly to the plate's
+   width and height. Take the size from the plate, never from a constant.
 3. **Work in batches**. Keep memory within limits and keep frame order across batch edges.
 4. **Save lossless frames**. Number them by plate index.
 5. **Add a control**. Write a plain resize of the same frames for comparison.
@@ -57,7 +58,7 @@ resize as the control.
 
 - Number 73 small frames visibly. Upscale them in batches that do not divide 73 evenly. Read back
   every number once and in order. Overlap two batches by one frame and prove that the test fails.
-- Draw a circle and check that it is still round at 1920 x 1080.
+- Draw a circle and check that it is still round at 1920 x 1080, 1080 x 1920 and 1080 x 1080.
 - With `COMFYUI_URL` set, run the real graph on this orb with the generated test network. Create
   that file during the test, delete it afterwards and never commit it.
 - Change the upscaler and count generation jobs. Expect zero.
@@ -86,7 +87,7 @@ resize as the control.
 
 ## Done when
 
-- Exactly 73 frames leave the stage at 1920 x 1080, in order and without stretching.
+- Exactly 73 frames leave the stage at the plate's size, in order and without stretching.
 - The real ComfyUI nodes run the graph on this orb with the generated test network.
 - Changing the upscaler queues no generation job.
 - `bun run check` and the cold review pass.

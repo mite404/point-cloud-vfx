@@ -23,7 +23,8 @@ Read the merged F004, F012 and F014 code first. F004 owns the frame map. F014 ow
 canvas sizes and the list of allowed lengths. Reuse both.
 
 For a 16:9 plate, the condition clips are 832 x 480 and the generated target is 1344 x 768. Neither
-has the plate's exact shape, so some crop or padding is always needed.
+has the plate's exact shape, so they need some crop or padding. A 1:1 plate needs none. The canvas
+is only for the model. F017 and F018 return to the plate's size.
 
 ## Approach
 
@@ -54,6 +55,7 @@ F018 can restore the framing.
   Give 74 with padding and expect 90, with the last frame held in both clips. Give 244 and expect a
   refusal.
 - Restore a cropped and a padded frame with the recorded transform. State the pixel error limit.
+  Cover 16:9, 9:16, 4:3, 1:1, 2.33:1 and 1:2.33 plates.
 
 ## Why this approach?
 

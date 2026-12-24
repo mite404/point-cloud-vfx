@@ -46,6 +46,8 @@ source camera, one static object and the subject points by frame. Use relative p
 
 1. **Convert axes once**. Match hand-calculated Blender positions for a turned and moved camera.
 2. **Key the source camera**. Set focal length, sensor fit, shift and pixel aspect from intrinsics.
+   Set the scene's render size to the plate's width and height at 100%, with a rate of 24 fps.
+   Blender's pixel aspect may stand in for unequal focal lengths, but the plate's pixels are square.
 3. **Load both clouds**. Keep static and subject points separate, with colour and source frame.
 4. **Anchor the scale**. Accept a known distance and ground plane. Otherwise label scale as
    relative.
@@ -57,6 +59,8 @@ source camera, one static object and the subject points by frame. Use relative p
 - Use F007's synthetic scene. Project at least eight landmarks, near and far, through the Blender
   camera and compare with positions calculated by separate test code. The limit is 0.5 pixel.
 - Use unequal focal lengths, an offset principal point and a non-square pixel aspect.
+- Build scenes from 16:9, 9:16, 4:3, 1:1, 2.33:1 and 1:2.33 plates. Read each saved render size back
+  and check the 0.5 pixel limit in a wide, a tall and a square one.
 - Flip one axis, then shift the camera keys by one frame. Each must fail the test.
 - Copy the shot to a new folder, remove the original and reopen. No file may be missing.
 - Load take A's cloud with made-up depth from F007, and overlay its plate. Label it as made up.
@@ -89,6 +93,7 @@ tests must pass without it.
 ## Done when
 
 - Blender frame 1 shows source index 0, and frame 73 shows index 72.
+- The saved render size equals the plate's size for every shape in the test plan.
 - Known landmarks land within 0.5 pixel, and both deliberate mistakes fail.
 - The scene reopens from another folder with no missing files.
 - Rebuilding never overwrites a scene the artist changed.

@@ -104,6 +104,13 @@ without changing playback speed. Make a display-referred Rec.709 working copy. I
 undistort once and retain the inverse map. A supplied track can set scale or check the solve.
 Use 73 frames for the first proof. Save a numbered contact sheet and the source-to-shot map.
 
+The source sets the frame, and every output has square pixels. Convert a source with other pixels to
+square ones once, in the plate. The plate, Blender scene, guide and master use the source's
+upright size and shape, whether it is 16:9, 9:16, 4:3, 1:1, 2.33:1 or 1:2.33. Only a crop the artist
+asks for changes that. The point cloud may extend past the frame. Never trim it to fit, because the
+new camera needs those points. Meridian accepts fixed canvas sizes only, so generation alone uses
+the nearest one and delivery restores the source frame.
+
 ## Stage 2. Reconstruct the 4D point cloud with Vista4D
 
 Run [Vista4D] reconstruction and segmentation on the exact prepared range. Start with Pi3X and an
@@ -138,9 +145,10 @@ The artist can reduce the move or approve the risk. Save the approved scene revi
 
 ## Stage 5. Render the passes
 
-Render the approved view as an unlit, colour-controlled image sequence. Save a coverage mask,
-depth, subject matte and review movie. Preserve the original plate outside the model's resolution
-limits. Test the hole colour against a known guide rather than assuming grey is correct.
+Render the approved view in the plate's frame as an unlit, colour-controlled image sequence. Save a
+coverage mask, depth, subject matte and review movie. Preserve the original plate outside the
+model's resolution limits. Test the hole colour against a known guide rather than assuming grey is
+correct.
 
 Produce `cond_source.mp4` and `cond_render.mp4`. They must describe the same moment at every
 index. Check first and last frames, frame identity, cadence, geometry and colour. Use [Meridian's
@@ -179,12 +187,12 @@ unaffected pixels during local repairs. Use tracked source detail where the view
 If they do not, approve a bounded regeneration or send the shot back for a smaller camera move.
 
 Generate a second, independently runnable ComfyUI graph from the accepted native frames. Connect
-`UpscaleModelLoader` to `ImageUpscaleWithModel`, then fit to the delivery canvas and save frames.
+`UpscaleModelLoader` to `ImageUpscaleWithModel`, then fit to the plate's size and save frames.
 Keep a conventional resize as a control. Test moving hair, railings and small text for shimmer.
 Reject an upscale that invents detail or flickers. Rerun finishing without paying for H3 again.
 
-For the first 16:9 master, restore framing and any requested lens distortion, match the plate's
-grade and grain, and export 1920 × 1080 ProRes 422 HQ plus an H.264 review copy. Preserve trimmed
+For the master, restore framing and any requested lens distortion, match the plate's grade and
+grain, and export ProRes 422 HQ at the plate's size plus an H.264 review copy. Preserve trimmed
 source audio or intentional silence. Discard generated sound. Keep a native sequence and a report
 of generated regions, rejected attempts and model versions. Mark the result as AI-assisted.
 

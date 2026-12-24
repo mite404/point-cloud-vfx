@@ -42,14 +42,16 @@ report names each stand-in, and the result is `preview`, never `finished`.
 
 1. **Restore the framing**. Undo recorded crop, and apply lens distortion once if requested.
 2. **Apply grade and grain**. Read them from `grade.json`, with a fixed grain seed.
-3. **Export both files**. Write ProRes 422 HQ and an H.264 review copy with Rec.709 tags.
+3. **Export both files**. Write ProRes 422 HQ and an H.264 review copy with Rec.709 tags. Both use
+   the plate's size and square pixels.
 4. **Attach the source audio**. Use the exact plate range, or silence when the source has none.
 5. **Report the result**. List stand-ins, generated regions, versions, settings and AI assistance.
 6. **Run the whole pipeline**. Take one real clip from source to preview master on this orb.
 
 ## Test plan
 
-- Decode both files. Check 1920 x 1080, 24 fps, frame count, codec profile and colour tags.
+- Decode both files. Check the plate's size, 24 fps, frame count, codec profile and colour tags. Use
+  a wide, a tall and a square plate, and check for square pixels. Take A must give 1920 x 1080.
 - Read visible frame numbers back from the decoded master. Padded frames must be gone.
 - Place an audio click on a known frame and find it within one frame in the output. Repeat with a
   silent source.
