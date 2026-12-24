@@ -74,6 +74,15 @@ for (const obj of [set, subject]) {
   if (params.filter !== undefined) setting(obj, 'Edge Filter', params.filter);
 }
 if (params.frame) setting(subject, 'Frame', params.frame);
+const clouds = [set, subject];
+if (params.duplicate) {
+  setting(subject, 'Mirror Enabled', true);
+  const duplicate = subject.copy();
+  duplicate.data = subject.data.copy();
+  C.scene.collection.objects.link(duplicate);
+  duplicate.location = [1, 0, 0.5];
+  clouds.push(duplicate);
+}
 if (params.mirror) {
   const plane = D.objects.get('Mirror Plane');
   if (!plane) throw new Error('Saved scene has no Mirror Plane');
@@ -149,14 +158,14 @@ if (params.trails) {
 const frames = params.frames.map(f => {
   C.scene.frame_set(f);
   const deps = C.evaluated_depsgraph_get();
-  return [set, subject].map(obj => {
+  return clouds.map(obj => {
     const mesh = obj.evaluated_get(deps).data;
     const length = Math.min(mesh.vertices.length, 8);
     return [mesh.vertices.length, ...Array.from({length}, (_, i) => [
       [...mesh.vertices[i].co],
       [...mesh.color_attributes.get('color').data[i].color],
       mesh.attributes.get('source_frame').data[i].value,
-      ...(params.mirror ? [mesh.attributes.get('is_subject').data[i].value,
+      ...(params.mirror || params.duplicate ? [mesh.attributes.get('is_subject').data[i].value,
         [...Matrix(obj.matrix_world).matmul(Vector(mesh.vertices[i].co))]] : [])
     ])];
   });
@@ -513,10 +522,97 @@ def check_aspect_refusal(root):
     assert not any((root / ".shot").rglob("camera.blend"))
 
 
+def check_scene_upgrade(root, session, built):
+    scene = (root / built["output"]).with_name("camera.blend")
+    ba(session, "session.open", path=str(scene))
+    old_scene = scene.with_name("pre-mirror.blend")
+    ba(
+        session,
+        "script.run",
+        code="""
+const group = D.node_groups.get('Cloud Points');
+const mirror = group.nodes.values().find(n => n.node_tree?.name === 'Point Mirror');
+const input = group.links.values().find(l => l.to_node.name === mirror.name &&
+                                           l.to_socket.name === 'Geometry');
+const output = group.links.values().find(l => l.from_node.name === mirror.name);
+group.links.new(input.from_socket, output.to_socket);
+group.nodes.remove(mirror);
+for (const socket of group.interface.items_tree.values())
+  if (socket.name.startsWith('Mirror ')) group.interface.remove(socket);
+D.objects.remove(D.objects.get('Mirror Plane'), {do_unlink:true});
+""",
+        post=dict(save=str(old_scene)),
+    )
+    old_scene.replace(scene)
+    ba(session, "session.shutdown")
+    bundle = {path: path.read_bytes() for path in scene.parent.rglob("*") if path.is_file()}
+    path = root / "shot.json"
+    manifest = json.loads(path.read_text())
+    verified = manifest["verified"]
+    cloud = verified["cloud"].copy()
+    upstream = [verified[stage]["outputHash"] for stage in ("prepare", "solve", "masks", "cloud")]
+
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+
+    # Model a verified version-6 bundle with the same upstream outputs and scene settings.
+    frame_count = manifest["conform"]["frameCount"]
+    cache = ["cloud-full/set.ply", *[f"cloud-full/frame-{i + 1}.ply" for i in range(frame_count)]]
+    verified["scene"].update(
+        inputHash=digest(["scene", 6, upstream, {}]),
+        outputHash=digest(
+            [
+                hashlib.sha256(bundle[scene.parent / name]).hexdigest()
+                for name in ["result.json", "camera.blend", "plate.mov", *cache]
+            ]
+        ),
+    )
+    path.write_text(json.dumps(manifest))
+    after = shot(root, "resume", "scene")["stages"]["scene"]
+    assert after["output"] != built["output"], "resume reused the pre-mirror bundle"
+    assert after["state"] == "verified"
+    assert all(path.read_bytes() == data for path, data in bundle.items())
+    assert json.loads(path.read_text())["verified"]["cloud"] == cloud
+    new_scene = (root / after["output"]).with_name("camera.blend")
+    ba(session, "session.open", path=str(new_scene))
+    assert ba(
+        session,
+        "script.run",
+        code="""
+const controls = D.node_groups.get('Cloud Points').interface.items_tree.values().map(s => s.name);
+return !!D.objects.get('Mirror Plane') &&
+       controls.includes('Mirror Enabled') && controls.includes('Mirror Reveal Distance');
+""",
+    )["result"]
+    return new_scene
+
+
+def check_duplicate(scene, session, density):
+    ba(session, "session.open", path=str(scene))
+    data = ba(
+        session,
+        "script.run",
+        code=EVALUATE,
+        params=dict(frames=[37], density=density, filter=True, duplicate=True),
+    )["result"]
+    ba(session, "session.shutdown")
+    [(static, subject, duplicate)] = data["frames"]
+    assert [static[0], subject[0], duplicate[0]] == [1, 2, 2], (density, duplicate)
+    for row in duplicate[1:]:
+        assert row[2:4] == [36, True], (density, row)
+        assert row[1] == subject[1][1], (density, row)
+    np.testing.assert_allclose(
+        sorted(row[-1] for row in duplicate[1:]), [[-1, 2, 0.5], [1, 2, 0.5]], atol=2e-6
+    )
+
+
 def check_nodes(root, session):
     _, _, cloud_name = inputs(root, 160, 90, 73, False, False, markers=True)
-    original = root / shot(root, "run", "scene")["stages"]["scene"]["output"]
-    scene = original.with_name("camera.blend")
+    built = shot(root, "run", "scene")["stages"]["scene"]
+    scene = check_scene_upgrade(root, session, built)
+    ba(session, "session.shutdown")
+    for density in ("Preview", "Full"):
+        check_duplicate(scene, session, density)
     ba(session, "session.open", path=str(scene))
 
     def evaluate(**settings):

@@ -220,6 +220,7 @@ shader.links.new(light.outputs[0], surface.inputs['Surface']);
 const group = D.node_groups.new('Cloud Points', 'GeometryNodeTree');
 const {input, node, wire, math, gate} = graph(group);
 input('Geometry', 'Geometry', 'Static set mesh');
+input('Use Subject Frames', 'Bool', 'Select from the generated subject meshes').hide_in_modifier = true;
 const frameInput = input('Frame', 'Int', '0 follows the timeline; positive values select a Blender frame');
 frameInput.min_value = 0;
 const radius = input('Radius', 'Float', 'Point radius in scene units');
@@ -241,13 +242,6 @@ function attribute(name, type, x, y) {
 }
 
 const controls = node('NodeGroupInput', -1200, 300);
-const display = D.objects.new('Subject', D.meshes.new('Subject'));
-scene.collection.objects.link(display);
-const isSubject = node('FunctionNodeCompare', -990, -140);
-isSubject.data_type = 'OBJECT';
-isSubject.operation = 'EQUAL';
-wire(node('GeometryNodeSelfObject', -1200, -140), 'Self Object', isSubject, 'A');
-isSubject.inputs['B'].default_value = display;
 const children = node('GeometryNodeCollectionInfo', -990, 450);
 children.inputs['Separate Children'].default_value = true;
 children.inputs['Collection'].default_value = sources;
@@ -275,7 +269,7 @@ const subject = node('GeometryNodeRealizeInstances', -200, 450);
 wire(selected, 'Selection', subject, 'Geometry');
 const meshes = node('GeometryNodeSwitch', 0, 450);
 meshes.input_type = 'GEOMETRY';
-wire(isSubject, 'Result', meshes, 'Switch');
+wire(controls, 'Use Subject Frames', meshes, 'Switch');
 wire(subject, 'Geometry', meshes, 'True');
 wire(controls, 'Geometry', meshes, 'False');
 
@@ -293,7 +287,7 @@ wire(frame, 'Output', file, 'Frame');
 const path = node('GeometryNodeSwitch', -390, -50);
 path.input_type = 'STRING';
 path.inputs['False'].default_value = '//cloud-full/set.ply';
-wire(isSubject, 'Result', path, 'Switch');
+wire(controls, 'Use Subject Frames', path, 'Switch');
 wire(file, 'String', path, 'True');
 const cache = node('GeometryNodeImportPLY', -190, -50);
 wire(path, 'Output', cache, 'Path');
@@ -323,7 +317,7 @@ label.data_type = 'BOOLEAN';
 label.domain = 'POINT';
 label.inputs['Name'].default_value = 'is_subject';
 wire(paint, 'Geometry', label, 'Geometry');
-wire(isSubject, 'Result', label, 'Value');
+wire(controls, 'Use Subject Frames', label, 'Value');
 
 const plane = D.objects.new('Mirror Plane', null);
 scene.collection.objects.link(plane);
@@ -341,10 +335,16 @@ for (const [i, count] of preview.subjectCounts.entries()) {
   const index = String(i).padStart(5, '0');
   cloud('Subject ' + index, 'subject/' + index, count, sources);
 }
+const display = D.objects.new('Subject', D.meshes.new('Subject'));
+scene.collection.objects.link(display);
+// Blender copies the interface default into each modifier when its group is assigned.
+const subjectRole = group.interface.items_tree.get('Use Subject Frames');
 for (const obj of [set, display]) {
+  subjectRole.default_value = obj === display;
   const mod = obj.modifiers.new('Cloud Points', 'NODES');
   mod.node_group = group;
 }
+subjectRole.default_value = false;
 scene.frame_set(1);
 return true;
 `;
