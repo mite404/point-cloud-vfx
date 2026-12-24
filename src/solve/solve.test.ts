@@ -77,7 +77,11 @@ exec '${python}' "$@"
         "-frames:v",
         "5",
         "-vf",
-        "drawbox=x=18:y=12:w=20:h=24:color=white:t=fill:enable='eq(n,1)'",
+        [
+          "drawbox=x=20:y=12:w=10:h=27:color=white:t=fill:enable='eq(n,0)'",
+          "drawbox=x=47:y=12:w=10:h=27:color=white:t=fill:enable='eq(n,2)'",
+          "drawbox=x=8:y=24:w=72:h=3:color=black:t=fill",
+        ].join(","),
         "-color_primaries",
         "bt709",
         "-color_trc",
@@ -113,13 +117,14 @@ exec '${python}' "$@"
   }
 }
 
-async function approve(dir: string, fromShot = false) {
+async function approve(dir: string, fromShot = false, sam3 = false) {
   const approval = { licenseBasis: "test fixture", intendedUse: "no inference" };
   await Bun.write(
     join(dir, fromShot ? "." : "harness", ".amp/in/preflight-approvals.json"),
     JSON.stringify({
       vista4d: approval,
       pi3x: approval,
+      ...(sam3 ? { sam3: { ...approval, checkpointAccess: true } } : {}),
     }),
   );
 }
@@ -231,11 +236,226 @@ for i in range(len(c)):
   return folder;
 }
 
+async function artistMattes(dir: string) {
+  for (const kind of ["subject", "sky"])
+    await mkdir(join(dir, "mattes", kind), { recursive: true });
+  const result = Bun.spawnSync([
+    python,
+    "-c",
+    `
+import cv2, numpy as np, sys
+from pathlib import Path
+p = Path(sys.argv[1]) / 'mattes'
+for i, x in enumerate([12, None, 39]):
+    subject = np.zeros((48, 72), np.uint8)
+    if x is not None:
+        subject[8:35, x:x+10] = 255
+        subject[20:23, :] = 0
+        subject[8, x] = 127
+        subject[8, x+1] = 128
+    sky = np.zeros_like(subject)
+    sky[:10, :] = 255
+    assert cv2.imwrite(str(p / 'subject' / f'{i:05}.png'), subject)
+    assert cv2.imwrite(str(p / 'sky' / f'{i:05}.png'), sky)
+`,
+    dir,
+  ]);
+  expect(result.stderr.toString()).toBe("");
+  expect(result.exitCode).toBe(0);
+}
+
+test(
+  "complete mattes resolve overlap and preserve the rail without SAM3, then edits stale only masks onward",
+  () =>
+    fixture(async (dir, env) => {
+      await approve(dir);
+      const solve = await shot(dir, env);
+      const original = await Bun.file(join(dir, solve.stages.solve.output)).bytes();
+      await artistMattes(dir);
+      const artist = join(dir, "mattes/subject/00002.png");
+      const previous = await Bun.file(artist).bytes();
+      const before = await shot(dir, {}, "run", "guide");
+      expect(before.stages.masks.state).toBe("verified");
+      const reportPath = join(dir, before.stages.masks.output);
+      expect(await Bun.file(reportPath).json()).toMatchObject({
+        noSubject: [1],
+        suddenAreaChange: [1, 2],
+        artistFrames: [0, 1, 2],
+        overlapPixels: 38,
+        frames: [{ subject: "artist", sky: "artist" }, {}, {}],
+      });
+      const out = dirname(reportPath);
+      const pixels = Bun.spawnSync([
+        python,
+        "-c",
+        `
+import cv2, numpy as np, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+for i, x in enumerate([12, None, 39]):
+    subject = cv2.imread(str(p / 'subject' / f'{i:05}.png'), -1)
+    sky = cv2.imread(str(p / 'sky' / f'{i:05}.png'), -1)
+    overlay = cv2.imread(str(p / 'overlays' / f'{i:05}.png'))
+    assert subject.shape == sky.shape == (48,72)
+    assert not (subject[20:23] | sky[20:23]).any()
+    assert not (subject & sky).any()
+    assert np.count_nonzero(subject) == (239 if x is not None else 0)
+    if x is not None:
+        assert subject[8, x] == 0 and subject[8, x+1] == 255
+        assert tuple(overlay[8, x+1]) == (0, 255, 255)
+    assert tuple(overlay[9, 1]) == (255, 255, 0)
+`,
+        out,
+      ]);
+      expect(pixels.stderr.toString()).toBe("");
+      expect(pixels.exitCode).toBe(0);
+      expect(await Bun.file(artist).bytes()).toEqual(previous);
+      await copyFile(join(dir, "mattes/subject/00001.png"), artist);
+      const stale = await shot(dir, {}, "status");
+      expect(stale.stages.solve).toEqual(solve.stages.solve);
+      expect(stale.stages.masks.state).toBe("stale");
+      expect(stale.stages.guide.state).toBe("stale");
+      const after = await shot(dir, {}, "run", "masks");
+      expect(after.stages.solve).toEqual(solve.stages.solve);
+      expect(await Bun.file(join(dir, solve.stages.solve.output)).bytes()).toEqual(original);
+      const next = dirname(join(dir, after.stages.masks.output));
+      for (const index of ["00000", "00001", "00002"]) {
+        const file = `subject/${index}.png`;
+        const oldBytes = await Bun.file(join(out, file)).bytes();
+        const newBytes = await Bun.file(join(next, file)).bytes();
+        expect(Buffer.from(oldBytes).equals(newBytes)).toBe(index !== "00002");
+      }
+    }),
+  30_000,
+);
+
+test(
+  "partial mattes use offline SAM3 on the solved frames, and adding, editing and deleting a correction is reversible",
+  () =>
+    fixture(async (dir, env) => {
+      await approve(dir);
+      await shot(dir, env);
+      const checkpoint = join(dir, "sam3.pt");
+      const samEnv = { ...env, SAM3_CHECKPOINT: checkpoint };
+      const [blocked, , reason] = await start(dir, samEnv, "run", "masks").result;
+      expect(blocked).not.toBe(0);
+      expect(reason).toMatch(/No SAM3 approval.*sam3\.pt/i);
+      expect((await shot(dir, samEnv, "status")).run.state).toBe("blocked");
+      await approve(dir, false, true);
+      await Bun.write(checkpoint, "fixture, never loaded");
+      const manifest = Bun.file(join(dir, "shot.json"));
+      await Bun.write(
+        manifest,
+        JSON.stringify({ ...(await manifest.json()), masks: { keywords: ["dancer", "coat"] } }),
+      );
+      const upstream = join(env.VISTA4D_ROOT!, "utils/recon_and_seg/seg_sam3_official.py");
+      await Bun.write(
+        upstream,
+        `
+import os
+import numpy as np
+def build_sam3_video_predictor(checkpoint_path, gpus_to_use):
+    assert open(checkpoint_path).read() == 'fixture, never loaded'
+    assert gpus_to_use == [0]
+    assert os.environ['HF_HUB_OFFLINE'] == '1'
+    return None
+def run_sam3_video(frames, predictor, keywords):
+    assert frames.shape == (3, 48, 72, 3)
+    assert not np.array_equal(frames[0], frames[1])
+    masks = np.zeros(frames.shape[:3], dtype=bool)
+    if keywords == ['dancer', 'coat']:
+        masks[0, 8:16, 13:22] = True
+        masks[2, 10:17, 36:44] = True
+    else:
+        assert keywords == ['sky']
+        masks[:, :10] = True
+    return masks, []
+`,
+      );
+      await Bun.write(
+        join(env.VISTA4D_ROOT!, "torch.py"),
+        "class cuda:\n    current_device = staticmethod(lambda: 0)\n    is_available = staticmethod(lambda: True)\n",
+      );
+      const initial = await shot(dir, samEnv, "resume", "masks");
+      const out = dirname(join(dir, initial.stages.masks.output));
+      const name = "subject/00001.png";
+      const baseline = await Bun.file(join(out, name)).bytes();
+      await mkdir(join(dir, "mattes", "subject"), { recursive: true });
+      const correction = join(dir, "mattes", name);
+      for (const source of ["00000.png", "00002.png", null]) {
+        if (source) await copyFile(join(out, "subject", source), correction);
+        else await rm(correction);
+        expect((await shot(dir, samEnv, "status")).stages.masks.state).toBe("stale");
+        const next = await shot(dir, samEnv, "run", "masks");
+        const report = join(dir, next.stages.masks.output);
+        expect((await Bun.file(report).json()).frames[1].subject).toBe(
+          source ? "artist" : "generated",
+        );
+        const bytes = await Bun.file(join(dirname(report), name)).bytes();
+        expect(Buffer.from(bytes).equals(baseline)).toBe(!source);
+      }
+    }),
+  30_000,
+);
+
+test(
+  "invalid artist files are refused by name before segmentation",
+  () =>
+    fixture(async (dir, env) => {
+      await approve(dir);
+      await shot(dir, env);
+      await artistMattes(dir);
+      const folder = join(dir, "mattes/subject");
+      const original = await Bun.file(join(folder, "00001.png")).bytes();
+      const invalid = [
+        ["00003.png", original, /unknown.*mattes\/subject\/00003\.png/i],
+        ["00001.png", "broken image", /mattes\/subject\/00001\.png.*8-bit grayscale PNG/i],
+      ] as const;
+      for (const [name, bytes, expected] of invalid) {
+        const path = join(folder, name);
+        await Bun.write(path, bytes);
+        const [code, , error] = await start(dir, {}, "run", "masks").result;
+        expect(code).not.toBe(0);
+        expect(error).toMatch(expected);
+        await rm(path);
+      }
+      const invalidImage = Bun.spawnSync([
+        python,
+        "-c",
+        `
+import cv2, numpy as np, sys
+from pathlib import Path
+folder = Path(sys.argv[1])
+assert cv2.imwrite(str(folder / '00000.png'), np.zeros((48, 72, 3), np.uint8))
+assert cv2.imwrite(str(folder / '00001.png'), np.zeros((47, 72), np.uint8))
+`,
+        folder,
+      ]);
+      expect(invalidImage.exitCode).toBe(0);
+      for (const [index, reason] of [
+        ["00000", "an 8-bit grayscale PNG"],
+        ["00001", "72x48 pixels"],
+      ]) {
+        const [code, , error] = await start(dir, {}, "run", "masks").result;
+        expect(code).not.toBe(0);
+        expect(error).toContain(`mattes/subject/${index}.png: expected ${reason}`);
+        await copyFile(join(dir, "mattes/sky", `${index}.png`), join(folder, `${index}.png`));
+      }
+      await rm(join(folder, "00001.png"));
+      const [code, , error] = await start(dir, {}, "run", "masks").result;
+      expect(code).not.toBe(0);
+      expect(error).toContain("mattes/subject/00001.png");
+      expect((await shot(dir, {}, "status")).run.state).toBe("blocked");
+    }),
+  30_000,
+);
+
 test(
   "solve checks exact plate settings, persists indexed geometry, and detects changed depth",
   () =>
     fixture(async (dir, env) => {
       await approve(dir);
+      await artistMattes(dir);
       const folder = await verified(dir, env, 3, 72, 48, "guide");
       expect((await shot(dir, env)).stages.solve.output).toBe(
         `${folder.slice(dir.length + 1)}/result.json`,
@@ -295,6 +515,7 @@ test(
     fixture(async (dir, env) => {
       await approve(dir);
       const before = await shot(dir, env);
+      await artistMattes(dir);
       const noRuntime = { VISTA4D_ROOT: "", VISTA4D_PYTHON: "", PI3X_CHECKPOINT: "" };
       const after = await shot(dir, noRuntime, "run", "guide");
       expect(after.stages.solve).toEqual(before.stages.solve);
@@ -533,11 +754,76 @@ test(
 );
 
 test.skipIf(!takeA)(
-  "Take A's pinned 73-frame conform runs through solve without trimming or resizing",
+  "Take A's pinned 73-frame conform runs through solve and imports hand-drawn mattes",
   () =>
     fixture(async (dir, env) => {
       await approve(dir);
       await verified(dir, env, 73, 1920, 1080);
+      const sample = Bun.spawnSync([
+        python,
+        "-c",
+        `
+import cv2, numpy as np, sys
+from pathlib import Path
+root = Path(sys.argv[1]) / 'mattes'
+polygons = {
+    0: [(428,271),(432,265),(440,265),(446,273),(443,281),(439,282),(445,288),
+        (450,305),(448,312),(455,330),(466,348),(460,352),(450,355),(446,362),
+        (438,364),(435,372),(425,373),(425,361),(423,349),(424,333),(422,321),
+        (425,308),(428,300),(424,290),(428,283)],
+    36: [(433,273),(438,265),(441,254),(447,249),(455,252),(455,261),(463,254),
+         (471,247),(477,247),(480,251),(472,251),(462,263),(451,273),(458,278),
+         (460,295),(458,301),(464,321),(475,344),(460,351),(457,360),(461,364),
+         (454,363),(452,352),(437,350),(434,356),(440,364),(434,363),(429,356),
+         (432,349),(424,346),(431,323),(437,306),(438,290),(435,284),(428,294),
+         (422,297),(423,292),(433,282),(435,275)],
+    72: [(451,263),(454,252),(457,247),(466,247),(472,236),(474,226),(476,230),
+         (474,243),(472,255),(468,266),(471,274),(475,286),(474,309),(471,339),
+         (461,340),(456,339),(458,352),(462,360),(459,363),(456,359),(453,345),
+         (453,338),(446,335),(451,317),(447,305),(440,307),(438,303),(441,298),
+         (447,301),(451,297),(454,285),(451,272),(438,270),(430,266),(422,263),
+         (421,256),(425,260),(424,255),(430,261),(442,265)],
+}
+for kind in ('subject', 'sky'):
+    (root / kind).mkdir(parents=True)
+    for i in range(73):
+        matte = np.zeros((1080,1920), np.uint8)
+        if kind == 'subject' and i in polygons:
+            cv2.fillPoly(matte, [2 * np.array(polygons[i], np.int32)], 255)
+        assert cv2.imwrite(str(root / kind / f'{i:05}.png'), matte)
+`,
+        dir,
+      ]);
+      expect(sample.stderr.toString()).toBe("");
+      expect(sample.exitCode).toBe(0);
+      const after = await shot(dir, {}, "run", "masks");
+      const result = join(dir, after.stages.masks.output);
+      expect(await Bun.file(result).json()).toMatchObject({
+        width: 1920,
+        height: 1080,
+        frameCount: 73,
+        generation: null,
+        noSubject: Array.from({ length: 73 }, (_, i) => i).filter((i) => ![0, 36, 72].includes(i)),
+      });
+      const evidence = join(scratch, "artifacts/f006-take-a");
+      await mkdir(evidence, { recursive: true });
+      for (const frame of ["00000", "00036", "00072"]) {
+        const preview = Bun.spawnSync([
+          "ffmpeg",
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          join(dirname(result), "overlays", `${frame}.png`),
+          "-vf",
+          "crop=240:320:760:440",
+          "-frames:v",
+          "1",
+          join(evidence, `${frame}.png`),
+        ]);
+        expect(preview.stderr.toString()).toBe("");
+        expect(preview.exitCode).toBe(0);
+      }
     }, true),
-  120_000,
+  240_000,
 );

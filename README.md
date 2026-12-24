@@ -127,12 +127,12 @@ bun run shot cancel shots/take-a
 bun run shot resume shots/take-a
 ```
 
-Stages run in dependency order: `prepare`, `solve`, `guide`, `generation`, `finish`. `plan` and
-`run` target `finish` unless you name a stage. `resume` defaults to the last run's target. Use
-`cancel` from another terminal to request a stop at the next safe boundary. The runner accepts
-cancellation through final verification and refuses it once it starts saving completion. `status`
-shows the run state and last published paths. If the source changes or goes missing, it reports
-`inputError` and marks published outputs stale. `run` and `resume` still refuse to execute.
+Stages run in dependency order: `prepare`, `solve`, `masks`, `guide`, `generation`, `finish`.
+`plan` and `run` target `finish` unless you name a stage. `resume` defaults to the last run's
+target. Use `cancel` from another terminal to request a stop at the next safe boundary. The runner
+accepts cancellation through final verification and refuses it once it starts saving completion.
+`status` shows the run state and last published paths. If the source changes or goes missing, it
+reports `inputError` and marks published outputs stale. `run` and `resume` still refuse to execute.
 The runner ignores
 uncommitted staging files left by unsuccessful runs and does not delete them automatically. Keep
 `.shot/` and the runner-managed fields in `shot.json` intact so resume can verify results and
@@ -221,7 +221,7 @@ source.
 Set `track` inside `conform` to a shot-relative file path to preserve a supplied track. Conform
 copies the track byte for byte as `track`. It does not solve, retime or convert camera data.
 If you exercise fixture generation on a real plate, run `guide` before taking the approval hash
-from `plan`. The final hash depends on the published plate, solve and guide.
+from `plan`. The final hash depends on the published plate, solve, masks and guide.
 
 To rerun the Take A acceptance check, run `bash scripts/verify-take-a.sh` with `jq` installed.
 The script uses the checksum-pinned `shots/source/mixkit-43213.mp4` by default. Pass a local path
@@ -280,6 +280,37 @@ On 2026-12-24, the checksum-pinned Take A passed with 73 frames at 1920 × 1080 
 zero crop and unit scale in the plate-to-solve pixel transform. The stand-in test checks the
 media and artifact handling without CUDA or model weights. A GPU run is still needed to validate
 Pi3X's depth and camera quality.
+
+## Correct subject and sky masks without repeating the solve
+
+With a verified solve, put artist mattes in `mattes/subject/` and `mattes/sky/` under the shot
+directory. Name them after the zero-based output frame, such as `00000.png`. Use 8-bit grayscale
+PNG at the prepared plate's exact size. Values from 0 to 127 leave a pixel unselected; 128 to 255
+select it. A black matte explicitly selects nothing. Each file replaces one layer on one frame.
+The runner never writes to `mattes/`.
+
+```sh
+bun run shot run shots/take-a masks
+```
+
+If both layers cover every frame, the stage needs no GPU, model, or new approval. Otherwise it
+runs the missing layers on the solved video using approved Vista4D and SAM3 access and the local
+`SAM3_CHECKPOINT`. It refuses to start without an offline network namespace. Set
+`"masks": { "keywords": ["dancer"] }` in `shot.json` to change the subject prompt from `person`.
+Sky uses a separate `sky` pass. Adding, changing, or removing a matte invalidates masks and later
+stages, leaving the solve intact. Removing a correction lets SAM3 supply that frame again.
+
+Open the directory containing `stages.masks.output` for the final binary `subject/` and `sky/`
+PNGs and the numbered `overlays/` on the prepared plate. Yellow outlines the subject; cyan outlines
+the sky. Subject pixels win overlaps. `result.json` counts those pixels, records which source each
+layer used on every frame, and flags artist replacements, empty subjects, and subject area changes
+greater than half the larger of two adjacent areas.
+
+The Take A acceptance command above imports both layers for the checksum-pinned 73-frame plate.
+It uses hand-traced dancer mattes on frames 0, 36 and 72, and deliberately empty test mattes
+elsewhere. Those three overlays were inspected against the dancer on 2026-12-24; the command saves
+the crops under `.amp/in/artifacts/f006-take-a/`. A stand-in checks the SAM3 call without
+downloading weights. Real SAM3 inference still needs owner approval and local checkpoint access.
 
 ## Script Blender through the contract
 

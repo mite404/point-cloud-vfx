@@ -373,7 +373,7 @@ test.each([false, true])(
   "a replacement at the staging name survives (original damaged: %s)",
   (damage) =>
     withShot(async (dir) => {
-      await shot(dir, "run", "solve");
+      await shot(dir, "run", "masks");
       const work = join(dir, ".shot");
       const run = start(dir, ["run", "guide"], { SHOT_FIXTURE_DELAY: "guide" });
       try {
