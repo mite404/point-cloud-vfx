@@ -28,7 +28,7 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Decision: No weights, uploads or paid compute without the owner's recorded approval.
 - Why: The H3 licence excludes the US, EU, UK and South Korea, including outputs.
 - Consequence: Preflight blocks unapproved models and the solve runs with no network.
-- Status: Accepted. Paid or client use and where H3 would run are unanswered.
+- Status: Accepted. Use is the owner's non-commercial tests. H3 is still not licensed in the US.
 
 ## Build without a GPU first
 
@@ -71,5 +71,12 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Why: No default size is exactly 16:9, and the model never generates trimmed edges.
 - Consequence: 16:9 gets 6 px bars on 1344x768. The first real run must check for edge artifacts.
 - Status: Accepted by the owner. ETH-182 builds it.
+
+## Trial Vista4D while H3 has no US licence
+
+- Decision: Test Vista4D as the generator, fed by our Blender passes, on a 49-frame clip.
+- Why: H3 is not licensed in the US, and Vista4D's weights are labelled Apache 2.0.
+- Consequence: Trial shots run about 2 seconds, and the mirror waits for a later ticket.
+- Status: Queued as F024. Not yet qualified, and H3 stays the plan if MiniMax grants permission.
 
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0
