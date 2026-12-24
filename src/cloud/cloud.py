@@ -5,7 +5,6 @@ import stat
 import sys
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import cv2
 import numpy as np
@@ -166,8 +165,9 @@ def collect(db, plate, solve, masks, out, settings, record):
 def build(plate, solve, masks, out, settings):
     with pinned(solve / "result.json") as report:
         record = json.loads(report.read_text())
-    # The voxel index lives on disk so memory scales with one frame, not the shot's spatial extent.
-    with TemporaryDirectory(dir=out) as work, closing(sqlite3.connect(Path(work) / "voxels")) as db:
+    # SQLite manages the disk spill without reopening a path in the shot tree.
+    with closing(sqlite3.connect("")) as db:
+        db.execute("PRAGMA temp_store = FILE")
         set_count, subjects = collect(db, plate, solve, masks, out, settings, record)
     result = dict(
         version=1,

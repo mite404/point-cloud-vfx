@@ -17,6 +17,7 @@ DX, DY = 2, 1
 PW, PH = 44, 30
 K = (27, 37, 17.25, 15.75)
 VIEWS = [(0, np.zeros(3)), (0.19, np.array([0.65, -0.16, 0.21]))]
+MARGIN = 4
 
 
 def turn(vector, angle):
@@ -122,6 +123,49 @@ def read_cloud(prefix):
     return xyz, rgb, source
 
 
+def usable_pixels(depth, selected):
+    for y, x in zip(*np.nonzero(selected), strict=True):
+        z = depth[y, x]
+        if not np.isfinite(z) or z <= 0:
+            continue
+        for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+            if 0 <= ny < H and 0 <= nx < W:
+                other = depth[ny, nx]
+                if np.isfinite(other) and other > 0 and abs(z - other) > min(z, other) / 20:
+                    break
+        else:
+            yield x, y
+
+
+def static_voxels(scene, index, spacing):
+    depth, geometry, _, sky, subject, _ = scene
+    quantized = depth.astype(np.float16).astype(float)
+    origin = VIEWS[index][1]
+    voxels = {}
+    for x, y in usable_pixels(quantized, ~sky):
+        if subject[max(0, y - MARGIN) : y + MARGIN + 1, max(0, x - MARGIN) : x + MARGIN + 1].any():
+            continue
+        ray = geometry[y, x] - origin
+        point = origin + ray * (quantized[y, x] / depth[y, x])
+        cell = tuple(np.floor(point.astype(np.float32).astype(float) / spacing))
+        voxels.setdefault(cell, (index, x, y))
+    return voxels
+
+
+def verify_merge(xyz, source, scenes, spacing):
+    cells = np.floor(xyz.astype(float) / spacing)
+    actual = {tuple(cell): tuple(pixel) for cell, pixel in zip(cells, source, strict=True)}
+    assert len(actual) == len(xyz), "duplicate set voxel"
+    first, second = (static_voxels(scene, i, spacing) for i, scene in enumerate(scenes))
+    for index, (view, other) in enumerate(((first, second), (second, first))):
+        unique = view.keys() - other.keys()
+        assert unique, f"fixture needs a voxel unique to view {index}"
+        assert unique <= actual.keys(), f"lost static voxels unique to view {index}"
+    shared = first.keys() & second.keys()
+    assert shared, "fixture needs shared static voxels"
+    assert all(actual.get(cell) == first[cell] for cell in shared), "shared voxel lost first sample"
+
+
 def verify(root, out, scenes, spacing, density):
     decoded = subprocess.check_output(
         [
@@ -146,18 +190,7 @@ def verify(root, out, scenes, spacing, density):
         assert len(cloud[0]) > 0 and (cloud[2][:, 0] == i).all()
         depth, geometry, _, sky, subject, _ = scenes[i]
         quantized = depth.astype(np.float16).astype(float)
-        expected = set()
-        for y, x in zip(*np.nonzero(subject & ~sky), strict=True):
-            z = quantized[y, x]
-            if not np.isfinite(z) or z <= 0:
-                continue
-            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
-                if 0 <= ny < H and 0 <= nx < W:
-                    other = quantized[ny, nx]
-                    if np.isfinite(other) and other > 0 and abs(z - other) > min(z, other) / 20:
-                        break
-            else:
-                expected.add((x, y))
+        expected = set(usable_pixels(quantized, subject & ~sky))
         actual = [tuple(pixel) for pixel in cloud[2][:, 1:]]
         assert len(set(actual)) == len(actual) and set(actual) <= expected
         if density == "full":
@@ -196,7 +229,7 @@ def verify(root, out, scenes, spacing, density):
                 errors = np.linalg.norm(project(xyz[saved], VIEWS[view]) - expected, axis=1)
                 assert np.all(errors <= 0.5), ("projection", layer, i, view, errors.max())
     xyz, _, source = clouds[0]
-    assert len(np.unique(np.floor(xyz.astype(np.float64) / spacing), axis=0)) == len(xyz)
+    verify_merge(xyz, source, scenes, spacing)
     # The second camera sees beyond the first camera's frame. Those points must survive the merge.
     assert np.any(project(xyz, VIEWS[0])[:, 0] > W + 1)
     # This swept volume includes both box positions and the unmasked silhouette fringe.
@@ -211,7 +244,7 @@ def verify(root, out, scenes, spacing, density):
 
 
 def settings(density):
-    return dict(density=density, pointSpacing=0.173, subjectMarginPixels=4)
+    return dict(density=density, pointSpacing=0.173, subjectMarginPixels=MARGIN)
 
 
 def run_worker(root, out, density):
@@ -263,6 +296,9 @@ def check_subject(root):
     def move_directory(*args):
         for i, frame in enumerate(original_decode(*args)):
             if i == 1:
+                assert {path.name for path in out.iterdir()} == {"subject"}, (
+                    "temporary voxel storage must stay outside staging"
+                )
                 (out / "subject").rename(out / "original-subject")
                 (out / "subject").symlink_to(outside, target_is_directory=True)
             yield frame
