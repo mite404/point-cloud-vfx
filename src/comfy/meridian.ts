@@ -1,4 +1,5 @@
-import { constants, existsSync } from "node:fs";
+import { dlopen } from "bun:ffi";
+import { constants } from "node:fs";
 import { access, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -20,13 +21,14 @@ const canvases = [
   [1536, 672, 960, 416],
 ] as const;
 
+const menuValue = z.union([z.string(), z.number(), z.boolean()]);
 const menu = z.union([
   z
-    .tuple([z.array(z.unknown())])
+    .tuple([z.array(menuValue)])
     .rest(z.unknown())
     .transform(([choices]) => choices),
   z
-    .tuple([z.literal("COMBO"), z.object({ options: z.array(z.unknown()) })])
+    .tuple([z.literal("COMBO"), z.object({ options: z.array(menuValue) })])
     .transform(([, { options }]) => options),
   z
     .tuple([
@@ -56,6 +58,13 @@ const shotSettings = z
     assetsDir: absolutePath,
     seed: z.int().nonnegative(),
     outputPrefix: comfyPath,
+    generationEstimate: z
+      .strictObject({
+        route: z.string().trim().min(1),
+        amountMinor: z.int().nonnegative(),
+        currency: z.string().regex(/^[A-Z]{3}$/),
+      })
+      .optional(),
   })
   .refine(({ plate, guide }) => plate !== guide, {
     path: ["guide"],
@@ -108,20 +117,25 @@ function officialGraphIssues(graph: Graph, expected: Graph) {
   return issues;
 }
 
+function menuIssue(input: string, value: unknown, kind: unknown, field: unknown) {
+  if (kind !== "COMBO" && kind !== "COMFY_DYNAMICCOMBO_V3") return [];
+  const choices = menu.safeParse(field);
+  if (!choices.success) return [`Missing or invalid menu inventory for ${input}`];
+  return choices.data.some((choice) => choice === value)
+    ? []
+    : [`${input} does not offer ${JSON.stringify(value)}`];
+}
+
 function menuIssues(graph: Graph, nodes: NodeSchemas) {
-  const issues = [];
-  for (const { class_type: type, inputs } of Object.values(graph)) {
-    const schema = nodes[type];
-    for (const [key, value] of Object.entries(inputs)) {
-      if (Array.isArray(value)) continue;
-      const choices = menu.safeParse(
-        schema?.input.required?.[key] ?? schema?.input.optional?.[key],
-      );
-      if (choices.success && !choices.data.some((choice) => choice === value))
-        issues.push(`${type}.${key} does not offer ${JSON.stringify(value)}`);
-    }
-  }
-  return issues;
+  return Object.values(graph).flatMap(({ class_type: type, inputs }) => {
+    const pinned = (snapshot as NodeSchemas)[type]?.input;
+    const live = nodes[type]?.input;
+    const pinnedFields = { ...pinned?.optional, ...pinned?.required };
+    const liveFields = { ...live?.optional, ...live?.required };
+    return Object.entries(inputs).flatMap(([key, value]) =>
+      menuIssue(`${type}.${key}`, value, pinnedFields[key]?.[0], liveFields[key]),
+    );
+  });
 }
 
 /** Builds the pinned API graph and its dry-run recipe. @throws If shot settings are invalid. */
@@ -162,6 +176,9 @@ export function meridianGraph(settings: unknown) {
     frames: shot.frames,
     fps: graph.mk.inputs.fps,
     seed: shot.seed,
+    generationCost: shot.generationEstimate
+      ? { status: "estimated", ...shot.generationEstimate }
+      : { status: "unpriced" },
     outputs,
   };
   return { graph, recipe };
@@ -191,6 +208,37 @@ export async function checkMeridianGraph(settings: unknown, graph: Graph, nodes?
   return { ...recipe, checks: { schemas: nodes ? "live" : "snapshot" } };
 }
 
+function publishDirectory(staging: string, target: string) {
+  const source = Buffer.from(`${staging}\0`);
+  const destination = Buffer.from(`${target}\0`);
+  if (process.platform === "darwin") {
+    const library = dlopen("/usr/lib/libSystem.B.dylib", {
+      renamex_np: { args: ["ptr", "ptr", "u32"], returns: "i32" },
+    });
+    try {
+      return library.symbols.renamex_np(source, destination, 0x4 /* RENAME_EXCL */);
+    } finally {
+      library.close();
+    }
+  }
+  if (process.platform !== "linux") throw new Error("Meridian dry runs require Linux or macOS.");
+  const library = dlopen("libc.so.6", {
+    renameat2: { args: ["i32", "ptr", "i32", "ptr", "u32"], returns: "i32" },
+  });
+  try {
+    const atFdcwd = -100;
+    return library.symbols.renameat2(
+      atFdcwd,
+      source,
+      atFdcwd,
+      destination,
+      1 /* RENAME_NOREPLACE */,
+    );
+  } finally {
+    library.close();
+  }
+}
+
 async function dryRun(args: string[]) {
   const [settingsPath, destination] = args;
   if (args.length !== 2 || !settingsPath || !destination) {
@@ -213,9 +261,7 @@ async function dryRun(args: string[]) {
         mode: 0o600,
       });
     }
-    // A same-directory no-clobber move refuses even an empty destination created concurrently.
-    const move = Bun.spawn(["mv", "-nT", "--", staging, target], { stderr: "inherit" });
-    if ((await move.exited) !== 0 || existsSync(staging)) {
+    if (publishDirectory(staging, target) !== 0) {
       throw new Error(`Could not publish a new dry-run directory: ${destination}`);
     }
   } finally {

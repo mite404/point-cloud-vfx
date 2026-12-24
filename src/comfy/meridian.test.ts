@@ -35,46 +35,71 @@ const shot = {
 };
 
 test.each([
-  [1920, 1080, 73, 1344, 768, 832, 480],
-  [1080, 1920, 90, 768, 1344, 480, 832],
-])("dry run for %i × %i at %i frames", async (width, height, frames, w, h, cw, ch) => {
-  await withShot(async (root, settings) => {
-    const args = { ...settings, width, height, frames };
-    const path = join(root, "settings.json");
-    const output = join(root, "dry-run");
-    await Bun.write(path, JSON.stringify(args));
-    const process = Bun.spawnSync([processExec, "run", "meridian", path, output], {
-      env: { ...Bun.env, COMFYUI_URL: "" },
+  [
+    1920,
+    1080,
+    73,
+    1344,
+    768,
+    832,
+    480,
+    { route: "approved-gpu", amountMinor: 1265, currency: "AUD" },
+  ],
+  [1080, 1920, 90, 768, 1344, 480, 832, undefined],
+  [
+    1920,
+    1080,
+    90,
+    1344,
+    768,
+    832,
+    480,
+    { route: "approved-local", amountMinor: 0, currency: "USD" },
+  ],
+] as const)(
+  "dry run for %i × %i at %i frames",
+  async (width, height, frames, w, h, cw, ch, generationEstimate) => {
+    await withShot(async (root, settings) => {
+      const args = { ...settings, width, height, frames, generationEstimate };
+      const path = join(root, "settings.json");
+      const output = join(root, "dry-run");
+      await Bun.write(path, JSON.stringify(args));
+      const process = Bun.spawnSync([processExec, "run", "meridian", path, output], {
+        env: { ...Bun.env, COMFYUI_URL: "" },
+      });
+      expect(process.exitCode, process.stderr.toString()).toBe(0);
+      const expected = structuredClone(official);
+      expected.vsrc.inputs.file = args.plate;
+      expected.vren.inputs.file = args.guide;
+      Object.assign(expected.ref.inputs, { width: w, height: h, length: frames });
+      expected.froz.inputs.assets_dir = args.assetsDir;
+      expected.ks.inputs.seed = args.seed;
+      expected.save.inputs.filename_prefix = `${args.outputPrefix}/movie`;
+      expect(await Bun.file(join(output, "graph.json")).json()).toEqual({
+        ...expected,
+        png: {
+          class_type: "SaveImage",
+          inputs: { images: ["dec", 0], filename_prefix: `${args.outputPrefix}/frames` },
+        },
+      });
+      expect(await Bun.file(join(output, "recipe.json")).json()).toMatchObject({
+        inputs: {
+          plate: args.plate,
+          guide: args.guide,
+          embedding: join(args.assetsDir, `fixed_embed_${frames}.pt`),
+        },
+        condition: { width: cw, height: ch },
+        target: { width: w, height: h },
+        frames,
+        generationCost: generationEstimate
+          ? { status: "estimated", ...generationEstimate }
+          : { status: "unpriced" },
+        outputs: { png: `${args.outputPrefix}/frames`, mp4: `${args.outputPrefix}/movie` },
+      });
+      expect(await readdir(output)).toEqual(["graph.json", "recipe.json"]);
     });
-    expect(process.exitCode, process.stderr.toString()).toBe(0);
-    const expected = structuredClone(official);
-    expected.vsrc.inputs.file = args.plate;
-    expected.vren.inputs.file = args.guide;
-    Object.assign(expected.ref.inputs, { width: w, height: h, length: frames });
-    expected.froz.inputs.assets_dir = args.assetsDir;
-    expected.ks.inputs.seed = args.seed;
-    expected.save.inputs.filename_prefix = `${args.outputPrefix}/movie`;
-    expect(await Bun.file(join(output, "graph.json")).json()).toEqual({
-      ...expected,
-      png: {
-        class_type: "SaveImage",
-        inputs: { images: ["dec", 0], filename_prefix: `${args.outputPrefix}/frames` },
-      },
-    });
-    expect(await Bun.file(join(output, "recipe.json")).json()).toMatchObject({
-      inputs: {
-        plate: args.plate,
-        guide: args.guide,
-        embedding: join(args.assetsDir, `fixed_embed_${frames}.pt`),
-      },
-      condition: { width: cw, height: ch },
-      target: { width: w, height: h },
-      frames,
-      outputs: { png: `${args.outputPrefix}/frames`, mp4: `${args.outputPrefix}/movie` },
-    });
-    expect(await readdir(output)).toEqual(["graph.json", "recipe.json"]);
-  });
-});
+  },
+);
 
 const processExec = process.execPath;
 
@@ -145,6 +170,33 @@ test.each([
       },
     },
     /minimax_h3_fl2va_bf16.safetensors/,
+  ],
+  [
+    "exposing the base filename as text instead of a menu",
+    73,
+    {
+      UNETLoader: {
+        ...snapshot.UNETLoader,
+        input: { required: { ...snapshot.UNETLoader.input.required, unet_name: ["STRING"] } },
+      },
+    },
+    /UNETLoader\.unet_name.*inventory/i,
+  ],
+  [
+    "advertising malformed base inventory",
+    73,
+    {
+      UNETLoader: {
+        ...snapshot.UNETLoader,
+        input: {
+          required: {
+            ...snapshot.UNETLoader.input.required,
+            unet_name: ["COMBO", { options: [official.unet.inputs.unet_name, {}] }],
+          },
+        },
+      },
+    },
+    /UNETLoader\.unet_name.*inventory/i,
   ],
   [
     "limiting length to 175",
@@ -230,7 +282,9 @@ test("dry runs publish both files together without clobbering another output", a
       } }));
     `,
     );
-    const options = { env: { ...Bun.env, COMFYUI_URL: "", TEST_CREATE_DESTINATION: "0" } };
+    const options = {
+      env: { ...Bun.env, PATH: root, COMFYUI_URL: "", TEST_CREATE_DESTINATION: "0" },
+    };
     const fault = [processExec, "--preload", preload, "src/comfy/meridian.ts", path, output];
     const interrupted = Bun.spawnSync(fault, options);
     expect(interrupted.signalCode).toBe("SIGKILL");
@@ -241,7 +295,7 @@ test("dry runs publish both files together without clobbering another output", a
     expect(collision.exitCode).toBe(1);
     expect(await readdir(output)).toEqual([]);
     await rm(output, { recursive: true });
-    const retry = Bun.spawnSync([processExec, "run", "meridian", path, output], options);
+    const retry = Bun.spawnSync([processExec, "src/comfy/meridian.ts", path, output], options);
     expect(retry.exitCode, retry.stderr.toString()).toBe(0);
     expect(await readdir(output)).toEqual(["graph.json", "recipe.json"]);
   });
