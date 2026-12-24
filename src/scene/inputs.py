@@ -4,14 +4,32 @@ from itertools import accumulate, pairwise
 from math import isclose
 from pathlib import Path
 
+import cv2
 import numpy as np
 
+from src.masks.masks import mask_at
 from src.solve.validate import cameras
 
 PREVIEW_LIMIT = 1_000_000
+PLY_FIELDS = (
+    ("float", "x", "<f4"),
+    ("float", "y", "<f4"),
+    ("float", "z", "<f4"),
+    ("uchar", "red", "u1"),
+    ("uchar", "green", "u1"),
+    ("uchar", "blue", "u1"),
+    ("float", "source_frame", "<f4"),
+    ("uchar", "cloud_edge", "u1"),
+)
+POINT = np.dtype([(name, dtype) for _, name, dtype in PLY_FIELDS])
+CODE = np.arange(256) / 255
+LINEAR = np.where(CODE < 0.081, CODE / 4.5, ((CODE + 0.099) / 1.099) ** (20 / 9))
+SRGB = np.rint(
+    255 * np.where(LINEAR <= 0.0031308, 12.92 * LINEAR, 1.055 * LINEAR ** (1 / 2.4) - 0.055)
+).astype(np.uint8)
 
 
-def sample_preview(root, counts):
+def preview_counts(counts):
     if any(type(count) is not int or count < 0 for count in counts):
         raise ValueError("Cloud point counts must be nonnegative integers")
     total = sum(counts)
@@ -25,27 +43,68 @@ def sample_preview(root, counts):
     spare = PREVIEW_LIMIT - nonempty
     extras = accumulate((max(0, count - 1) for count in counts), initial=0)
     shares = (extra * spare // (total - nonempty) for extra in extras)
-    kept = [
+    return [
         int(count > 0) + end - start
         for count, (start, end) in zip(counts, pairwise(shares), strict=True)
     ]
-    for i, (count, keep) in enumerate(zip(counts, kept, strict=True)):
-        if keep == count:
-            continue
-        prefix = "set" if i == 0 else f"subject/{i - 1:05}"
-        # ponytail: sample rows; switch to spatial voxels if row ordering causes aliasing.
-        indices = np.arange(keep, dtype=np.int64) * count // keep
-        for column, dtype in (("xyz", "<f4"), ("rgb", "|u1"), ("source", "<u4")):
-            path = root / f"{prefix}-{column}.npy"
-            rows = np.load(path, mmap_mode="r", allow_pickle=False)
+
+
+def write_points(root, counts, preview, size, affine):
+    width, height = size["width"], size["height"]
+    cache = root / "cloud-full"
+    cache.mkdir(exist_ok=True)
+    for frame, (count, keep) in enumerate(zip(counts, preview, strict=True)):
+        prefix = root / ("set" if frame == 0 else f"subject/{frame - 1:05}")
+        arrays = []
+        for name, dtype in (("xyz", "<f4"), ("rgb", "u1"), ("source", "<u4")):
+            rows = np.load(f"{prefix}-{name}.npy", mmap_mode="r", allow_pickle=False)
             if rows.shape != (count, 3) or rows.dtype != np.dtype(dtype):
-                raise ValueError(f"Unexpected point layout: {path.name}")
-            # The caller supplied a private snapshot, so replacing its arrays leaves F007 intact.
-            sampled = path.with_suffix(".preview.npy")
-            np.save(sampled, rows[indices], allow_pickle=False)
-            del rows
-            sampled.replace(path)
-    return kept
+                raise ValueError(f"Unexpected point layout: {prefix.name}-{name}.npy")
+            arrays.append(rows)
+        xyz, rgb, source = arrays
+        if frame:
+            matte = mask_at(
+                prefix.with_suffix(".png"), prefix.name, width, height, 2 * width * height + 65536
+            )
+            interior = cv2.erode(
+                matte.astype(np.uint8),
+                np.ones((3, 3), np.uint8),
+                borderType=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+        path = cache / (f"frame-{frame}.ply" if frame else "set.ply")
+        header = (
+            f"ply\nformat binary_little_endian 1.0\nelement vertex {count}\n"
+            + "".join(f"property {kind} {name}\n" for kind, name, _ in PLY_FIELDS)
+            + "end_header\n"
+        ).encode("ascii")
+        with path.open("wb") as out:
+            out.write(header)
+            for start in range(0, count, 262144):
+                part = slice(start, start + 262144)
+                rows = np.zeros(len(xyz[part]), dtype=POINT)
+                for column, axis in enumerate("xyz"):
+                    rows[axis] = (
+                        np.einsum("ij,j->i", xyz[part], affine[column, :3]) + affine[column, 3]
+                    )
+                rows["red"], rows["green"], rows["blue"] = SRGB[rgb[part]].T
+                source_frame, x, y = source[part].T
+                rows["source_frame"] = source_frame
+                if frame:
+                    if (
+                        np.any(source_frame != frame - 1)
+                        or np.any(x >= width)
+                        or np.any(y >= height)
+                    ):
+                        raise ValueError(f"Subject points outside source frame {frame - 1}")
+                    rows["cloud_edge"] = 1 - interior[y, x]
+                rows.tofile(out)
+        # ponytail: sample ordered rows; use spatial voxels if rows alias in preview.
+        with Path(f"{prefix}-preview.bin").open("wb") as out:
+            if keep:
+                points = np.memmap(path, dtype=POINT, mode="r", offset=len(header), shape=(count,))
+                points[np.arange(keep, dtype=np.int64) * count // keep].tofile(out)
+                del points
 
 
 def describe(root, settings):
@@ -132,7 +191,10 @@ def describe(root, settings):
                 shift=[(width / 2 - cx) / width, (cy - height / 2) * aspect / width],
             )
         )
-    set_count, *subjects = sample_preview(root, [cloud["setCount"], *cloud["subjectCounts"]])
+    counts = [cloud["setCount"], *cloud["subjectCounts"]]
+    preview = preview_counts(counts)
+    set_count, *subjects = preview
+    write_points(root, counts, preview, solve["solve"], affine)
     return dict(
         plate=solve["plate"],
         fps=24,
@@ -142,7 +204,6 @@ def describe(root, settings):
         setCount=cloud["setCount"],
         subjectCounts=cloud["subjectCounts"],
         preview=dict(setCount=set_count, subjectCounts=subjects),
-        transform=affine.tolist(),
         aspect=[max(1, 1 / aspect), max(1, aspect)],
         frames=frames,
     )

@@ -380,23 +380,38 @@ voxel index. The run checks memory and disk on this fixture and does not predict
 ## Build the Blender scene
 
 Run `bun run shot run shots/take-a scene` after the cloud verifies. Open `camera.blend` beside
-`stages.scene.output`. Keep the sibling `plate.mov` with it when you move the bundle. The scene uses
-that relative path for the **Source Camera** background in camera view. Blender frame 1 is prepared
+`stages.scene.output`. Keep `plate.mov` and `cloud-full/` beside it when you move the bundle. The
+scene uses the relative movie path for the **Source Camera** background. Blender frame 1 is prepared
 plate index 0. The camera is transform-locked and keyed at 24 fps. The render uses the plate's
 dimensions at 100%. Blender uses one pixel aspect for the entire scene and leaves the movie file
 square-pixel. Focal length and principal point can change, but the scene refuses the first frame
 whose horizontal-to-vertical focal ratio differs from frame 1 beyond float32 rounding tolerance.
 
-The `Set` mesh holds the static cloud. Only the current frame's `Subject` mesh is visible. Both
-store point-domain `color` (BT.709 decoded to linear light and stored by Blender as sRGB bytes) and
-`source_frame` (zero-based prepared plate index).
-The scene caps the set and all subject meshes combined at 1,000,000 preview points. Larger clouds
-are sampled in proportion to their sizes, with at least one point per nonempty mesh. The full
-cloud files stay unchanged. The scene report lists the loaded counts under `preview` and the
-original counts at the top level.
+The `Set` and `Subject` objects share the **Cloud Points** Geometry Nodes group. The set stays
+visible and the subject selects one source mesh at a time. Both use an emission material that
+reads the stored `color` in linear light without scene lighting. The scene saves Blender's
+Standard view transform so the display does not apply AgX tone mapping to the point colours.
+Preview meshes and full-density files both retain the zero-based `source_frame` attribute.
 
-Point display nodes are a separate stage of work. Rebuilds publish a new bundle when inputs or the
-previous output change, preserving the previous bundle and any artist-owned `camera.blend`.
+Select `Set` or `Subject` and open the **Cloud Points** modifier:
+
+- **Frame** on `Subject` defaults to 0 and follows the timeline. Enter a positive Blender frame
+  number to hold that subject frame while moving the camera.
+- **Radius** changes point size in scene units without moving the points.
+- **Density** defaults to **Auto**, which previews in the viewport and uses every available point
+  in renders. Choose **Preview** or **Full** to override it on that object. **Full** uses the
+  verified cloud as built. Rerun `cloud` at full density if it was built in preview mode.
+- **Edge Filter** on `Subject` hides the one-pixel rim of the subject matte. It leaves the source
+  mesh and static set unchanged.
+
+The `.blend` stores at most 1,000,000 source vertices across the set and all subject frames, with
+at least one sample per nonempty mesh. Full mode reads the set and the selected subject frame
+from the relative PLY cache in `cloud-full/`. Auto scrubbing does not read that cache. The runner
+verifies each cache file with the bundle. `result.json` gives the resident counts under `preview`
+and the full counts at the top level.
+
+Rebuilds publish a new bundle when inputs or the previous output change, preserving the previous
+bundle and any artist-owned `camera.blend`.
 
 The scene inherits the solve's scale. Without a measurement, `result.json` labels it `relative`.
 Use the optional `scene` settings in `shot.json` to set a measured distance, a ground plane, or
@@ -417,8 +432,10 @@ toward Blender +Z.
 95th percentile and worst landmark error by plate size. The limit is 0.5 px. It checks every frame
 of the 73-frame calibration with varying intrinsics and seeks from frame 73 back to 37 and 1. It
 also checks the combined preview cap and compares Blender's linear point colours with the plate.
-An axis flip and a one-frame camera offset both exceed the error limit. Real-solve landmarks still
-need an approved GPU run.
+An axis flip and a one-frame camera offset both exceed the error limit. The test renders the same
+marker frame before and after reopening and verifies that bypassing the frame selector exposes old
+markers. An over-budget bundle keeps its retained landmark at the same pixel and shows a full-only
+marker in the Auto render after moving. Real-solve landmarks still need an approved GPU run.
 
 On 2026-12-24, before preview sampling, the checksum-pinned Take A plate reopened from a moved
 bundle with 214,215 set points and 6,186,312 subject points. This used **made-up geometry**, not a
@@ -429,6 +446,12 @@ recorded plate pixels.
 | ------------: | -------------------: | ----------------: | -------------: | ---------------: |
 |             1 |                    0 |          0.000150 |       0.000164 |         0.000169 |
 |            73 |                   72 |          0.000151 |       0.000165 |         0.000174 |
+
+With the same 73-frame made-up Take A cloud (6,400,527 points), Baku 0.7.5 on the CPU orb peaked
+at **405,136 KiB RSS** during build and save. Reopening and scrubbing frames 1, 73, 37 and 1 in
+Auto kept 1,000,000 resident vertices and peaked at **323,460 KiB RSS**. An Auto Cycles render of
+frame 37 at 832 × 468 and eight samples peaked at **751,936 KiB RSS**. Each figure is one fresh
+Blender host process's Linux `VmHWM`. They exclude input preparation and cloud generation.
 
 ## Script Blender through the contract
 
