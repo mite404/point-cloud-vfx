@@ -323,5 +323,67 @@
       "Report the result",
       "Run the whole pipeline"
     ]
+  },
+  {
+    "id": "F019-stop-after-cut",
+    "brief": "Implement docs/feats/fixes/F019-stop-after-cut.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F018-edit-master"
+    ],
+    "size": "small",
+    "risky": true,
+    "outcome": "A detected cut blocks the solve until the artist picks a new trim",
+    "steps": [
+      "Reproduce the run",
+      "Block on the verdict",
+      "Say what to do",
+      "Keep other runs working"
+    ]
+  },
+  {
+    "id": "F020-moving-shot-cuts",
+    "brief": "Implement docs/feats/fixes/F020-moving-shot-cuts.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F018-edit-master"
+    ],
+    "size": "medium",
+    "risky": false,
+    "outcome": "A hard cut between two panning shots is reported as a cut, and a fast pan is not",
+    "steps": [
+      "Reproduce the miss",
+      "Separate cuts from pans",
+      "Keep uncertain cases unknown",
+      "Check the real takes"
+    ]
+  },
+  {
+    "id": "F021-stabilisation-notice",
+    "brief": "Implement docs/feats/fixes/F021-stabilisation-notice.md. Reproduce the problem first. If it does not occur, change no code and report back with the evidence. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F018-edit-master"
+    ],
+    "size": "small",
+    "risky": false,
+    "outcome": "The capture report says plainly that digital stabilisation was not assessed",
+    "steps": [
+      "Reproduce the silence",
+      "State the gap",
+      "Avoid false claims"
+    ]
+  },
+  {
+    "id": "F022-preflight-isolation",
+    "brief": "Implement docs/feats/fixes/F022-preflight-isolation.md. Reproduce the problem first. If it does not occur, change no code and report back with the evidence. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F018-edit-master"
+    ],
+    "size": "small",
+    "risky": false,
+    "outcome": "Finishing can be reported ready while generation is blocked in the default preflight",
+    "steps": [
+      "Reproduce the block",
+      "Judge each stage alone",
+      "Protect blocked stages"
+    ]
   }
 ]
