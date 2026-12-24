@@ -92,6 +92,47 @@ test("planning selects a named target without writing shot state", () =>
     expect((await readdir(dir)).sort()).toEqual(["shot.json", "take.mov"]);
   }));
 
+test("authoring from shot.json binds a seed change to generation without dispatching", () =>
+  withShot(async (dir) => {
+    const path = join(dir, "shot.json");
+    const assetsDir = join(dir, "assets");
+    await mkdir(assetsDir);
+    await writeFile(join(assetsDir, "fixed_embed_73.pt"), "fixture");
+    await writeFile(join(dir, "guide.mov"), "Guide");
+    const meridian = {
+      width: 1920,
+      height: 1080,
+      frames: 73,
+      seed: 42,
+      plate: "take.mov",
+      guide: "guide.mov",
+      inputDir: dir,
+      assetsDir,
+      outputPrefix: "test/native",
+    };
+    await Bun.write(path, JSON.stringify({ version: 1, source: "take.mov", meridian }));
+    await shot(dir, "run", "guide");
+    await approve(dir, 800);
+    const before = await shot(dir, "plan", "generation");
+    const manifest = await Bun.file(path).json();
+    manifest.meridian.seed = 77;
+    await Bun.write(path, JSON.stringify(manifest));
+    const after = await shot(dir, "plan", "generation");
+    expect(after.stages.guide).toEqual(before.stages.guide);
+    expect(after.stages.generation.inputHash).not.toBe(before.stages.generation.inputHash);
+    const destination = join(dir, "recipe");
+    const author = Bun.spawnSync([process.execPath, "run", "meridian", path, destination], {
+      cwd: repo,
+      env: { ...Bun.env, COMFYUI_URL: "" },
+    });
+    expect(author.exitCode, author.stderr.toString()).toBe(0);
+    expect(await Bun.file(join(destination, "graph.json")).json()).toMatchObject({
+      ks: { inputs: { seed: 77 } },
+    });
+    await refused(dir, ["run", "generation"], /Stale approval/);
+    expect((await shot(dir, "status")).attempts).toEqual([]);
+  }));
+
 test("bare plan and run agree after a partial run, including approved generation", () =>
   withShot(async (dir) => {
     await shot(dir, "run", "guide");

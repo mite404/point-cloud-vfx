@@ -61,9 +61,9 @@ test.each([
   async (width, height, frames, w, h, cw, ch, generationEstimate) => {
     await withShot(async (root, settings) => {
       const args = { ...settings, width, height, frames, generationEstimate };
-      const path = join(root, "settings.json");
+      const path = join(root, "shot.json");
       const output = join(root, "dry-run");
-      await Bun.write(path, JSON.stringify(args));
+      await Bun.write(path, JSON.stringify({ version: 1, source: "take.mov", meridian: args }));
       const process = Bun.spawnSync([processExec, "run", "meridian", path, output], {
         env: { ...Bun.env, COMFYUI_URL: "" },
       });
@@ -159,114 +159,137 @@ test.skipIf(!Bun.env.COMFYUI_URL)(
   },
 );
 
+function installedInventory(settings: typeof shot): NodeSchemas {
+  const nodes = structuredClone<NodeSchemas>(snapshot);
+  nodes.UNETLoader!.input.required = {
+    unet_name: [[official.unet.inputs.unet_name]],
+    weight_dtype: [["default"]],
+  };
+  nodes.CLIPLoader!.input.required = {
+    clip_name: [[official.clip.inputs.clip_name]],
+    type: [["minimax"]],
+  };
+  nodes.VAELoader!.input.required = {
+    vae_name: [[official.vae.inputs.vae_name, official.avae.inputs.vae_name]],
+  };
+  nodes.LoraLoaderModelOnly!.input.required!.lora_name = [
+    [official.teach.inputs.lora_name, official.turbo.inputs.lora_name],
+  ];
+  nodes.LoadVideo!.input.required!.file = ["COMBO", { options: [settings.plate, settings.guide] }];
+  nodes.MiniMaxH3ReferenceToVideo!.input.required!.ref_image_size = [
+    "COMBO",
+    { options: ["match", "max"] },
+  ];
+  nodes.KSampler!.input.required!.sampler_name = [["euler"]];
+  nodes.KSampler!.input.required!.scheduler = [["simple"]];
+  nodes.SaveVideo!.input.required!.format = [
+    "COMFY_DYNAMICCOMBO_V3",
+    { options: [{ key: "mp4" }] },
+  ];
+  nodes.SaveVideo!.input.optional!.codec = [
+    "COMFY_DYNAMICCOMBO_V3",
+    { options: [{ key: "h264" }] },
+  ];
+  return nodes;
+}
+
 test.each([
+  ["fully provisioned", null],
   [
     "missing the official base",
-    73,
-    {
-      UNETLoader: {
-        ...snapshot.UNETLoader,
-        input: { required: { unet_name: [[]], weight_dtype: [["default"]] } },
-      },
-    },
-    /minimax_h3_fl2va_bf16.safetensors/,
+    ["UNETLoader", "unet_name", [[]], /minimax_h3_fl2va_bf16.safetensors/],
   ],
   [
-    "exposing the base filename as text instead of a menu",
-    73,
-    {
-      UNETLoader: {
-        ...snapshot.UNETLoader,
-        input: { required: { ...snapshot.UNETLoader.input.required, unet_name: ["STRING"] } },
-      },
-    },
-    /UNETLoader\.unet_name.*inventory/i,
+    "exposing the base filename as text",
+    ["UNETLoader", "unet_name", ["STRING"], /UNETLoader\.unet_name.*inventory/i],
   ],
   [
     "advertising malformed base inventory",
-    73,
-    {
-      UNETLoader: {
-        ...snapshot.UNETLoader,
-        input: {
-          required: {
-            ...snapshot.UNETLoader.input.required,
-            unet_name: ["COMBO", { options: [official.unet.inputs.unet_name, {}] }],
-          },
-        },
-      },
-    },
-    /UNETLoader\.unet_name.*inventory/i,
+    [
+      "UNETLoader",
+      "unet_name",
+      ["COMBO", { options: [official.unet.inputs.unet_name, {}] }],
+      /UNETLoader\.unet_name.*inventory/i,
+    ],
   ],
   [
     "limiting length to 175",
-    243,
-    {
-      MiniMaxH3ReferenceToVideo: {
-        ...snapshot.MiniMaxH3ReferenceToVideo,
-        input: {
-          ...snapshot.MiniMaxH3ReferenceToVideo.input,
-          required: {
-            ...snapshot.MiniMaxH3ReferenceToVideo.input.required,
-            length: ["INT", { min: 73, max: 175 }],
-          },
-        },
-      },
-    },
-    /MiniMaxH3ReferenceToVideo\.length.*243/,
+    [
+      "MiniMaxH3ReferenceToVideo",
+      "length",
+      ["INT", { min: 73, max: 175 }],
+      /MiniMaxH3ReferenceToVideo\.length.*243/,
+    ],
   ],
   [
     "expecting text for LoRA strength",
-    73,
-    {
-      LoraLoaderModelOnly: {
-        ...snapshot.LoraLoaderModelOnly,
-        input: {
-          required: { ...snapshot.LoraLoaderModelOnly.input.required, strength_model: ["STRING"] },
-        },
-      },
-    },
-    /LoraLoaderModelOnly\.strength_model/,
+    ["LoraLoaderModelOnly", "strength_model", ["STRING"], /LoraLoaderModelOnly\.strength_model/],
   ],
-] as const)("dry run refuses a server %s", async (_scenario, frames, changes, problem) => {
-  const requests: string[] = [];
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(request) {
-      requests.push(`${request.method} ${new URL(request.url).pathname}`);
-      return Response.json({
-        ...snapshot,
-        ...changes,
-      });
-    },
-  });
-  try {
-    await withShot(async (root, settings) => {
-      const path = join(root, "settings.json");
+  [
+    "excluding the embedding directory from its selector",
+    [
+      "MeridianFrozenPrompt",
+      "assets_dir",
+      ["COMBO", { options: ["/other/assets"] }],
+      /MeridianFrozenPrompt\.assets_dir does not offer/,
+    ],
+  ],
+] as const)("dry run with installed inventory: %s", async (_scenario, change) =>
+  withShot(async (root, settings) => {
+    const requests: string[] = [];
+    const nodes = installedInventory(settings);
+    const [, , , problem] = change ?? [];
+    if (change) {
+      const [node, field, value] = change;
+      nodes[node]!.input.required![field] = [...value];
+    }
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        requests.push(`${request.method} ${new URL(request.url).pathname}`);
+        return Response.json(nodes);
+      },
+    });
+    try {
+      const path = join(root, "shot.json");
       const output = join(root, "dry-run");
-      await Bun.write(path, JSON.stringify({ ...settings, frames }));
-      await Bun.write(join(settings.assetsDir, `fixed_embed_${frames}.pt`), "fixture");
+      await Bun.write(
+        path,
+        JSON.stringify({ version: 1, source: "take.mov", meridian: { ...settings, frames: 243 } }),
+      );
+      await Bun.write(join(settings.assetsDir, "fixed_embed_243.pt"), "fixture");
       const child = Bun.spawn([processExec, "run", "meridian", path, output], {
         env: { ...Bun.env, COMFYUI_URL: server.url.href },
         stderr: "pipe",
       });
-      expect(await child.exited).toBe(1);
-      expect(await new Response(child.stderr).text()).toMatch(problem);
-      expect(await readdir(root)).not.toContain("dry-run");
+      const code = await child.exited;
+      const stderr = await new Response(child.stderr).text();
+      if (problem) {
+        expect(code).toBe(1);
+        expect(stderr).toMatch(problem);
+        expect(stderr.split("; ")).toHaveLength(1);
+        expect(await readdir(root)).not.toContain("dry-run");
+      } else {
+        expect(code, stderr).toBe(0);
+        expect(await Bun.file(join(output, "recipe.json")).json()).toMatchObject({
+          checks: { schemas: "live" },
+          frames: 243,
+        });
+      }
       expect(requests).toEqual(["GET /object_info"]);
-    });
-  } finally {
-    await server.stop(true);
-  }
-});
+    } finally {
+      await server.stop(true);
+    }
+  }),
+);
 
 test("dry runs publish both files together without clobbering another output", async () => {
   await withShot(async (root, settings) => {
-    const path = join(root, "settings.json");
+    const path = join(root, "shot.json");
     const output = join(root, "dry-run");
     const preload = join(root, "interrupt.ts");
-    await Bun.write(path, JSON.stringify(settings));
+    await Bun.write(path, JSON.stringify({ version: 1, source: "take.mov", meridian: settings }));
     await Bun.write(
       preload,
       `

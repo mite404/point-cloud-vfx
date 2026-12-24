@@ -1,10 +1,11 @@
 import { dlopen } from "bun:ffi";
 import { constants } from "node:fs";
 import { access, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import official from "../../experiments/meridian/graph.json";
+import { meridianSettings, shotConfig } from "../shot/config.ts";
 import { comfyClient, graphIssues, type Graph, type NodeSchemas } from "./client.ts";
 import snapshot from "./meridian-object-info.json";
 
@@ -37,39 +38,6 @@ const menu = z.union([
     ])
     .transform(([, { options }]) => options.map(({ key }) => key)),
 ]);
-const absolutePath = z.string().refine((path) => isAbsolute(path) && !path.includes("\0"), {
-  message: "Expected an absolute local path",
-});
-const comfyPath = z
-  .string()
-  .refine(
-    (path) =>
-      path.split("/").every((part) => /^[\w. -]+$/.test(part) && ![".", ".."].includes(part)),
-    { message: "Expected a relative ComfyUI path without traversal or filename substitutions" },
-  );
-const shotSettings = z
-  .strictObject({
-    width: z.int().positive(),
-    height: z.int().positive(),
-    frames: z.literal([73, 90, 107, 124, 141, 158, 175, 243]),
-    plate: comfyPath,
-    guide: comfyPath,
-    inputDir: absolutePath,
-    assetsDir: absolutePath,
-    seed: z.int().nonnegative(),
-    outputPrefix: comfyPath,
-    generationEstimate: z
-      .strictObject({
-        route: z.string().trim().min(1),
-        amountMinor: z.int().nonnegative(),
-        currency: z.string().regex(/^[A-Z]{3}$/),
-      })
-      .optional(),
-  })
-  .refine(({ plate, guide }) => plate !== guide, {
-    path: ["guide"],
-    message: "Guide must be distinct from plate",
-  });
 
 function chooseCanvas(width: number, height: number) {
   const distance = ([w, h]: (typeof canvases)[number]) =>
@@ -117,10 +85,14 @@ function officialGraphIssues(graph: Graph, expected: Graph) {
   return issues;
 }
 
-function menuIssue(input: string, value: unknown, kind: unknown, field: unknown) {
-  if (kind !== "COMBO" && kind !== "COMFY_DYNAMICCOMBO_V3") return [];
+function isMenu(kind: unknown) {
+  return Array.isArray(kind) || kind === "COMBO" || kind === "COMFY_DYNAMICCOMBO_V3";
+}
+
+function menuIssue(input: string, value: unknown, kind: unknown, field: unknown[] | undefined) {
+  if (!isMenu(kind) && !isMenu(field?.[0])) return [];
   const choices = menu.safeParse(field);
-  if (!choices.success) return [`Missing or invalid menu inventory for ${input}`];
+  if (!choices.success) return [`${input} has missing or invalid menu inventory`];
   return choices.data.some((choice) => choice === value)
     ? []
     : [`${input} does not offer ${JSON.stringify(value)}`];
@@ -140,7 +112,7 @@ function menuIssues(graph: Graph, nodes: NodeSchemas) {
 
 /** Builds the pinned API graph and its dry-run recipe. @throws If shot settings are invalid. */
 export function meridianGraph(settings: unknown) {
-  const shot = shotSettings.parse(settings);
+  const shot = meridianSettings.parse(settings);
   const [width, height, conditionWidth, conditionHeight] = chooseCanvas(shot.width, shot.height);
   const outputs = { png: `${shot.outputPrefix}/frames`, mp4: `${shot.outputPrefix}/movie` };
   const graph = {
@@ -240,11 +212,12 @@ function publishDirectory(staging: string, target: string) {
 }
 
 async function dryRun(args: string[]) {
-  const [settingsPath, destination] = args;
-  if (args.length !== 2 || !settingsPath || !destination) {
-    throw new Error("Usage: bun run meridian <settings.json> <new-output-directory>");
+  const [manifestPath, destination] = args;
+  if (args.length !== 2 || !manifestPath || !destination) {
+    throw new Error("Usage: bun run meridian <shot.json> <new-output-directory>");
   }
-  const settings: unknown = await Bun.file(settingsPath).json();
+  const { meridian: settings } = shotConfig.parse(await Bun.file(manifestPath).json());
+  if (!settings) throw new Error("Missing meridian settings in the shot manifest.");
   const { graph } = meridianGraph(settings);
   const url = Bun.env.COMFYUI_URL;
   const recipe = await checkMeridianGraph(

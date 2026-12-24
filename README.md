@@ -192,21 +192,25 @@ Baku and Blender. After an upgrade, run `bun run snapshot:baku` and review the d
 
 ## Dry-run a Meridian shot
 
-Save these settings as `meridian.json`. Use the shot's intended width and height. Meridian
-selects the nearest target canvas by log aspect ratio and reports the matched condition canvas
-for the two prepared clips. The dry run does not resize or retime them.
+Add `meridian` to the existing `shot.json` while the runner is idle. Use the shot's intended width
+and height. Meridian selects the nearest target canvas by log aspect ratio and reports the matched
+condition canvas for the two prepared clips. The dry run does not resize or retime them.
 
 ```json
 {
-  "width": 1920,
-  "height": 1080,
-  "frames": 73,
-  "seed": 1234,
-  "plate": "take-a/cond_source.mp4",
-  "guide": "take-a/cond_render.mp4",
-  "inputDir": "/absolute/path/to/ComfyUI/input",
-  "assetsDir": "/absolute/path/to/Meridian/assets",
-  "outputPrefix": "take-a/native"
+  "version": 1,
+  "source": "take.mov",
+  "meridian": {
+    "width": 1920,
+    "height": 1080,
+    "frames": 73,
+    "seed": 1234,
+    "plate": "take-a/cond_source.mp4",
+    "guide": "take-a/cond_render.mp4",
+    "inputDir": "/absolute/path/to/ComfyUI/input",
+    "assetsDir": "/absolute/path/to/Meridian/assets",
+    "outputPrefix": "take-a/native"
+  }
 }
 ```
 
@@ -217,16 +221,18 @@ The command checks file presence and readability. It does not inspect the video 
 contents. Use a relative `outputPrefix` under the ComfyUI output directory.
 
 ```sh
-bun run meridian meridian.json shots/take-a/meridian-dry-run
+bun run meridian shots/take-a/shot.json shots/take-a/meridian-dry-run
 ```
 
 On glibc Linux and macOS, the command publishes a new directory only after writing both the exact
 API `graph.json` and a `recipe.json`. It refuses to replace an existing destination. The recipe lists
 inputs, sizes, frame count and outputs. Open `graph.json` directly in the ComfyUI editor. The PNG
 and MP4 branches both use the decoded images, so the PNGs do not pass through movie compression.
-The dry run never submits a job, changes the shot runner or loads weights.
+The dry run never submits a job, edits `shot.json` or loads weights. The fixture runner includes
+the `meridian` settings in the generation input hash. Changing them invalidates generation and
+downstream results and requires a new spend approval. It leaves the guide and earlier stages intact.
 
-If you have an estimate from an approved route, add `generationEstimate` to the settings with
+If you have an estimate from an approved route, add `generationEstimate` inside `meridian` with
 `route`, `amountMinor`, and a three-letter `currency` code. For example,
 `"generationEstimate": { "route": "my-approved-route", "amountMinor": 1250, "currency": "AUD" }`
 records an estimate of AUD 12.50 for generation. The recipe marks missing estimates as `unpriced`.

@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, open, realpath, rename, type FileHandle } from "
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
+import { shotConfig } from "./config.ts";
 
 const stages = {
   assess: { deps: [], files: ["source"], costCents: 0 },
@@ -31,8 +32,7 @@ const run = z.strictObject({
   reason: z.string().optional(),
 });
 const manifestSchema = z.strictObject({
-  version: z.literal(1),
-  source: z.string().min(1),
+  ...shotConfig.shape,
   sourceHash: hash.optional(),
   assessmentOverrides: assessmentOverrides.optional(),
   approval: z.strictObject({ inputHash: hash, ceilingCents: z.int().nonnegative() }).optional(),
@@ -215,6 +215,7 @@ async function inspect(dir: string, manifest: Manifest) {
         deps.map((dep) => dependencyHash(dep, plan[dep])),
         inputs,
         ...(name === "assess" ? [manifest.assessmentOverrides ?? []] : []),
+        ...(name === "generation" && manifest.meridian ? [manifest.meridian] : []),
       ]),
     );
     const verified = manifest.verified[name];
