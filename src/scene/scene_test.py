@@ -116,6 +116,15 @@ def ba(session, tool, **params):
     return command(["ba", "--session", session, tool, "--json", "-"], json.dumps(params))
 
 
+def evaluate_scene(session, scene, **params):
+    # After EVALUATE edits the node group, Baku 0.7.5 can misread modifier inputs or crash, even
+    # after rollback or session.open. Only a new session is safe.
+    result = ba(session, "script.run", code=EVALUATE, params=params)["result"]
+    ba(session, "session.shutdown")
+    ba(session, "session.open", path=str(scene))
+    return result
+
+
 def seed(root, stage, names):
     manifest = json.loads((root / "shot.json").read_text())
     record = shot(root, "plan", stage)["stages"][stage]
@@ -359,13 +368,7 @@ def check_scene(work, session, width, height, count, anchor):
     if oversized:
 
         def evaluated(**settings):
-            return ba(
-                session,
-                "script.run",
-                code=EVALUATE,
-                rollback=True,
-                params=dict(frames=[1, 2], **settings),
-            )["result"]["frames"]
+            return evaluate_scene(session, scene, frames=[1, 2], **settings)["frames"]
 
         cache = scene.with_name("cloud-full")
         hidden = cache.rename(scene.with_name("hidden-cache"))
@@ -455,14 +458,8 @@ def check_nodes(root, session):
     ba(session, "session.open", path=str(scene))
 
     def evaluate(**settings):
-        result = ba(
-            session,
-            "script.run",
-            code=EVALUATE,
-            params=dict(frames=[1, 73, 37, 1], filter=True) | settings,
-        )["result"]
-        ba(session, "session.open", path=str(scene))
-        return result
+        settings = dict(frames=[1, 73, 37, 1], filter=True) | settings
+        return evaluate_scene(session, scene, **settings)
 
     def check_markers(result):
         for frame, (static, subject) in zip([1, 73, 37, 1], result["frames"], strict=True):
