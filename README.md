@@ -220,15 +220,17 @@ contents. Use a relative `outputPrefix` under the ComfyUI output directory.
 bun run meridian meridian.json shots/take-a/meridian-dry-run
 ```
 
-The command creates a new directory with the exact API `graph.json` and a `recipe.json` listing
+On Linux with GNU `mv`, the command publishes a new directory only after writing both the exact API
+`graph.json` and a `recipe.json`. It refuses to replace an existing destination. The recipe lists
 inputs, sizes, frame count and outputs. Open `graph.json` directly in the ComfyUI editor. The PNG
 and MP4 branches both use the decoded images, so the PNGs do not pass through movie compression.
 The dry run never submits a job, changes the shot runner or loads weights.
 
 Without `COMFYUI_URL`, validation uses the [node schema snapshot][meridian-schema]. It verifies
 wiring against the official graph without claiming the server has the models. With a loopback
-`COMFYUI_URL` set, the command also refuses missing installed nodes and unavailable menu choices,
-including model and video filenames. Run preflight separately for permissions and VRAM. On the
+`COMFYUI_URL` set, the command also refuses missing installed nodes, values outside the server's
+numeric limits, and unavailable menu choices, including model and video filenames. Run preflight
+separately for permissions and VRAM. On the
 stock orb, `MeridianFrozenPrompt` is absent. The editor opens the API graph but cannot restore
 that node's two outgoing links until the node is installed. Reopen the original API JSON after
 installation rather than saving over it from the incomplete canvas.

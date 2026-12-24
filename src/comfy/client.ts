@@ -40,10 +40,12 @@ export type Graph = Record<
 const autogrow = z.object({
   template: z.object({
     prefix: z.string(),
+    min: z.int().nonnegative(),
     max: z.number().int().positive(),
     input: z.object({ required: nodeInputs }),
   }),
 });
+const numericBounds = z.object({ min: z.number().optional(), max: z.number().optional() });
 const pngHeader = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
 const maxPngBytes = 64 * 1024;
 
@@ -60,18 +62,19 @@ function schemaInput(schema: NodeSchemas[string], name: string) {
   const inputs = { ...schema.input.required, ...schema.input.optional };
   if (Object.hasOwn(inputs, name)) return inputs[name];
   const [, group, slot] = /^([^.]+)\.([^.]+)$/.exec(name) ?? [];
-  if (group && slot) return generatedInput(inputs[group], slot);
-}
-
-function generatedInput(field: unknown[] | undefined, slot: string) {
-  const [kind, config] = field ?? [];
+  if (!group || !slot) return;
+  const [kind, config] = inputs[group] ?? [];
   if (kind !== "COMFY_AUTOGROW_V3") return;
   const spec = autogrow.safeParse(config);
-  if (!spec.success) return;
-  const { prefix, max, input } = spec.data.template;
-  if (!slot.startsWith(prefix)) return;
+  if (spec.success && generatedSlot(spec.data.template, slot)) {
+    return Object.values(spec.data.template.input.required)[0];
+  }
+}
+
+function generatedSlot({ prefix, max }: { prefix: string; max: number }, slot: string) {
+  if (!slot.startsWith(prefix)) return false;
   const index = slot.slice(prefix.length);
-  if (/^\d+$/.test(index) && Number(index) < max) return Object.values(input.required)[0];
+  return /^(0|[1-9]\d*)$/.test(index) && Number(index) < max;
 }
 
 function connectionType(nodes: NodeSchemas, graph: Graph, link: unknown[]) {
@@ -81,13 +84,66 @@ function connectionType(nodes: NodeSchemas, graph: Graph, link: unknown[]) {
   if (node) return nodes[node.class_type]?.output?.[index];
 }
 
-function unsetInputs(schema: NodeSchemas[string], inputs: Graph[string]["inputs"]) {
-  return Object.entries(schema.input.required ?? {})
-    .filter(([name, [kind]]) => kind !== "COMFY_AUTOGROW_V3" && !Object.hasOwn(inputs, name))
-    .map(([name]) => name);
+function hasRequiredInput(
+  inputs: Graph[string]["inputs"],
+  name: string,
+  [kind, config]: unknown[],
+) {
+  if (kind !== "COMFY_AUTOGROW_V3") return Object.hasOwn(inputs, name);
+  const spec = autogrow.safeParse(config);
+  if (!spec.success) return false;
+  const template = spec.data.template;
+  const prefix = `${name}.`;
+  const count = Object.keys(inputs).filter(
+    (key) => key.startsWith(prefix) && generatedSlot(template, key.slice(prefix.length)),
+  ).length;
+  return count >= template.min;
 }
 
-/** Lists missing classes, missing or unset inputs, and incompatible connections in a prompt graph. */
+function numericInput(kind: "INT" | "FLOAT", config: unknown, value: unknown) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return false;
+  if (kind === "INT" && !Number.isInteger(value)) return false;
+  const bounds = numericBounds.safeParse(config ?? {});
+  if (!bounds.success) return false;
+  const { min = -Infinity, max = Infinity } = bounds.data;
+  return value >= min && value <= max;
+}
+
+function literalInput([kind, config]: unknown[], value: unknown) {
+  switch (kind) {
+    case "INT":
+    case "FLOAT":
+      return numericInput(kind, config, value);
+    case "STRING":
+    case "COMFY_DYNAMICCOMBO_V3":
+      return typeof value === "string";
+    case "BOOLEAN":
+      return typeof value === "boolean";
+    default:
+      return (
+        (Array.isArray(kind) || kind === "COMBO") &&
+        ["string", "number", "boolean"].includes(typeof value)
+      );
+  }
+}
+
+function inputIssue(
+  nodes: NodeSchemas,
+  graph: Graph,
+  input: string,
+  value: unknown,
+  field: unknown[] | undefined,
+) {
+  if (!field) return `Missing input ${input}`;
+  if (Array.isArray(value)) {
+    if ((connectionType(nodes, graph, value) ?? null) !== field[0])
+      return `Incompatible connection ${input}`;
+  } else if (!literalInput(field, value)) {
+    return `Invalid literal ${input}: ${JSON.stringify(value)}`;
+  }
+}
+
+/** Lists missing classes or inputs and incompatible connections or literals in a prompt graph. */
 export function graphIssues(nodes: NodeSchemas, graph: Graph) {
   const issues = new Set<string>();
   for (const { class_type: type, inputs } of Object.values(graph)) {
@@ -96,15 +152,13 @@ export function graphIssues(nodes: NodeSchemas, graph: Graph) {
       issues.add(`Missing node class: ${type}`);
       continue;
     }
-    for (const name of unsetInputs(schema, inputs)) {
-      issues.add(`Missing required input ${type}.${name}`);
+    for (const [name, field] of Object.entries(schema.input.required ?? {})) {
+      if (!hasRequiredInput(inputs, name, field))
+        issues.add(`Missing required input ${type}.${name}`);
     }
     for (const [input, value] of Object.entries(inputs)) {
-      const field = schemaInput(schema, input);
-      if (!field) issues.add(`Missing input ${type}.${input}`);
-      else if (Array.isArray(value) && (connectionType(nodes, graph, value) ?? null) !== field[0]) {
-        issues.add(`Incompatible connection ${type}.${input}`);
-      }
+      const issue = inputIssue(nodes, graph, `${type}.${input}`, value, schemaInput(schema, input));
+      if (issue) issues.add(issue);
     }
   }
   return [...issues].sort();

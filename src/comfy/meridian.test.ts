@@ -134,7 +134,49 @@ test.skipIf(!Bun.env.COMFYUI_URL)(
   },
 );
 
-test("refuses a server missing the official base and writes no dry-run files", async () => {
+test.each([
+  [
+    "missing the official base",
+    73,
+    {
+      UNETLoader: {
+        ...snapshot.UNETLoader,
+        input: { required: { unet_name: [[]], weight_dtype: [["default"]] } },
+      },
+    },
+    /minimax_h3_fl2va_bf16.safetensors/,
+  ],
+  [
+    "limiting length to 175",
+    243,
+    {
+      MiniMaxH3ReferenceToVideo: {
+        ...snapshot.MiniMaxH3ReferenceToVideo,
+        input: {
+          ...snapshot.MiniMaxH3ReferenceToVideo.input,
+          required: {
+            ...snapshot.MiniMaxH3ReferenceToVideo.input.required,
+            length: ["INT", { min: 73, max: 175 }],
+          },
+        },
+      },
+    },
+    /MiniMaxH3ReferenceToVideo\.length.*243/,
+  ],
+  [
+    "expecting text for LoRA strength",
+    73,
+    {
+      LoraLoaderModelOnly: {
+        ...snapshot.LoraLoaderModelOnly,
+        input: {
+          required: { ...snapshot.LoraLoaderModelOnly.input.required, strength_model: ["STRING"] },
+        },
+      },
+    },
+    /LoraLoaderModelOnly\.strength_model/,
+  ],
+] as const)("dry run refuses a server %s", async (_scenario, frames, changes, problem) => {
   const requests: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -143,10 +185,7 @@ test("refuses a server missing the official base and writes no dry-run files", a
       requests.push(`${request.method} ${new URL(request.url).pathname}`);
       return Response.json({
         ...snapshot,
-        UNETLoader: {
-          ...snapshot.UNETLoader,
-          input: { required: { unet_name: [[]], weight_dtype: [["default"]] } },
-        },
+        ...changes,
       });
     },
   });
@@ -154,21 +193,58 @@ test("refuses a server missing the official base and writes no dry-run files", a
     await withShot(async (root, settings) => {
       const path = join(root, "settings.json");
       const output = join(root, "dry-run");
-      await Bun.write(path, JSON.stringify(settings));
+      await Bun.write(path, JSON.stringify({ ...settings, frames }));
+      await Bun.write(join(settings.assetsDir, `fixed_embed_${frames}.pt`), "fixture");
       const child = Bun.spawn([processExec, "run", "meridian", path, output], {
         env: { ...Bun.env, COMFYUI_URL: server.url.href },
         stderr: "pipe",
       });
       expect(await child.exited).toBe(1);
-      expect(await new Response(child.stderr).text()).toContain(
-        "minimax_h3_fl2va_bf16.safetensors",
-      );
+      expect(await new Response(child.stderr).text()).toMatch(problem);
       expect(await readdir(root)).not.toContain("dry-run");
       expect(requests).toEqual(["GET /object_info"]);
     });
   } finally {
     await server.stop(true);
   }
+});
+
+test("dry runs publish both files together without clobbering another output", async () => {
+  await withShot(async (root, settings) => {
+    const path = join(root, "settings.json");
+    const output = join(root, "dry-run");
+    const preload = join(root, "interrupt.ts");
+    await Bun.write(path, JSON.stringify(settings));
+    await Bun.write(
+      preload,
+      `
+      import { mock } from "bun:test";
+      import * as fs from "node:fs/promises";
+      const write = fs.writeFile;
+      mock.module("node:fs/promises", () => ({ ...fs, async writeFile(path, ...args) {
+        if (path.endsWith("/recipe.json")) {
+          if (process.env.TEST_CREATE_DESTINATION !== "1") process.kill(process.pid, "SIGKILL");
+          await fs.mkdir(process.argv.at(-1));
+        }
+        return write(path, ...args);
+      } }));
+    `,
+    );
+    const options = { env: { ...Bun.env, COMFYUI_URL: "", TEST_CREATE_DESTINATION: "0" } };
+    const fault = [processExec, "--preload", preload, "src/comfy/meridian.ts", path, output];
+    const interrupted = Bun.spawnSync(fault, options);
+    expect(interrupted.signalCode).toBe("SIGKILL");
+    expect(await readdir(root)).not.toContain("dry-run");
+    const collision = Bun.spawnSync(fault, {
+      env: { ...options.env, TEST_CREATE_DESTINATION: "1" },
+    });
+    expect(collision.exitCode).toBe(1);
+    expect(await readdir(output)).toEqual([]);
+    await rm(output, { recursive: true });
+    const retry = Bun.spawnSync([processExec, "run", "meridian", path, output], options);
+    expect(retry.exitCode, retry.stderr.toString()).toBe(0);
+    expect(await readdir(output)).toEqual(["graph.json", "recipe.json"]);
+  });
 });
 
 function ports(inputs: Record<string, unknown[]> | undefined): Record<string, unknown> {

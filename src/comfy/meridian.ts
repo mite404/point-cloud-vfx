@@ -1,6 +1,6 @@
-import { constants } from "node:fs";
-import { access, mkdir, realpath, stat, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import { constants, existsSync } from "node:fs";
+import { access, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import official from "../../experiments/meridian/graph.json";
@@ -113,12 +113,12 @@ function menuIssues(graph: Graph, nodes: NodeSchemas) {
   for (const { class_type: type, inputs } of Object.values(graph)) {
     const schema = nodes[type];
     for (const [key, value] of Object.entries(inputs)) {
-      if (typeof value !== "string") continue;
+      if (Array.isArray(value)) continue;
       const choices = menu.safeParse(
         schema?.input.required?.[key] ?? schema?.input.optional?.[key],
       );
-      if (choices.success && !choices.data.includes(value))
-        issues.push(`${type}.${key} does not offer ${value}`);
+      if (choices.success && !choices.data.some((choice) => choice === value))
+        issues.push(`${type}.${key} does not offer ${JSON.stringify(value)}`);
     }
   }
   return issues;
@@ -204,12 +204,22 @@ async function dryRun(args: string[]) {
     graph,
     url ? await comfyClient(url).nodes() : undefined,
   );
-  await mkdir(destination, { mode: 0o700 });
-  for (const [name, data] of Object.entries({ graph, recipe })) {
-    await writeFile(join(destination, `${name}.json`), `${JSON.stringify(data, null, 2)}\n`, {
-      flag: "wx",
-      mode: 0o600,
-    });
+  const target = resolve(destination);
+  const staging = await mkdtemp(join(dirname(target), ".meridian-"));
+  try {
+    for (const [name, data] of Object.entries({ graph, recipe })) {
+      await writeFile(join(staging, `${name}.json`), `${JSON.stringify(data, null, 2)}\n`, {
+        flag: "wx",
+        mode: 0o600,
+      });
+    }
+    // A same-directory no-clobber move refuses even an empty destination created concurrently.
+    const move = Bun.spawn(["mv", "-nT", "--", staging, target], { stderr: "inherit" });
+    if ((await move.exited) !== 0 || existsSync(staging)) {
+      throw new Error(`Could not publish a new dry-run directory: ${destination}`);
+    }
+  } finally {
+    await rm(staging, { recursive: true, force: true });
   }
 }
 

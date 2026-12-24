@@ -15,6 +15,47 @@ test("graph validation names an unset required input", () => {
   );
 });
 
+test("required autogrow groups respect the minimum number of generated slots", () => {
+  const graph = {
+    source: { class_type: "LoadImage", inputs: { image: "example.png" } },
+    sink: { class_type: "Collect", inputs: {} },
+  };
+  const schemas = (min: number) => ({
+    ...nodes,
+    Collect: {
+      input: {
+        required: {
+          items: [
+            "COMFY_AUTOGROW_V3",
+            {
+              template: {
+                min,
+                max: 3,
+                prefix: "image_",
+                input: { required: { image: ["IMAGE"] } },
+              },
+            },
+          ],
+        },
+      },
+    },
+  });
+  expect(graphIssues(schemas(0), graph)).toEqual([]);
+  expect(graphIssues(schemas(1), graph)).toContain("Missing required input Collect.items");
+  expect(
+    graphIssues(schemas(1), {
+      ...graph,
+      sink: { class_type: "Collect", inputs: { "items.image_0": ["source", 0] } },
+    }),
+  ).toEqual([]);
+  expect(
+    graphIssues(schemas(1), {
+      ...graph,
+      sink: { class_type: "Collect", inputs: { "items.image_3": ["source", 0] } },
+    }),
+  ).toContain("Missing required input Collect.items");
+});
+
 const otherOutput = {
   status: { status_str: "success", completed: true },
   outputs: { "2": { images: [{ filename: "other.png", subfolder: "", type: "output" }] } },
