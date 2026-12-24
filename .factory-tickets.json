@@ -385,5 +385,23 @@
       "Judge each stage alone",
       "Protect blocked stages"
     ]
+  },
+  {
+    "id": "F023-meridian-best-quality",
+    "brief": "Implement docs/feats/generate/F023-meridian-best-quality.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F014-meridian-graph",
+      "F015-comfy-jobs"
+    ],
+    "size": "small",
+    "risky": false,
+    "outcome": "One shot setting switches the Meridian graph between turbo and a 49-step best pass",
+    "steps": [
+      "Add the setting",
+      "Build the best graph",
+      "Keep turbo unchanged",
+      "Keep results apart",
+      "Record the pass"
+    ]
   }
 ]
