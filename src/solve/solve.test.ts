@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { fixtureHarness } from "../preflight/harness.fixture.ts";
 
 const repo = join(import.meta.dir, "../..");
 const scratch = join(repo, ".amp/in");
@@ -23,6 +24,7 @@ async function fixture(
   const interpreter = join(bin, "vista-python");
   try {
     await Promise.all([
+      fixtureHarness(join(dir, "harness")),
       mkdir(dirname(script), { recursive: true }),
       mkdir(join(vista, "utils/recon_and_seg"), { recursive: true }),
       mkdir(model),
@@ -111,10 +113,10 @@ exec '${python}' "$@"
   }
 }
 
-async function approve(dir: string) {
+async function approve(dir: string, fromShot = false) {
   const approval = { licenseBasis: "test fixture", intendedUse: "no inference" };
   await Bun.write(
-    join(dir, ".amp/in/preflight-approvals.json"),
+    join(dir, fromShot ? "." : "harness", ".amp/in/preflight-approvals.json"),
     JSON.stringify({
       vista4d: approval,
       pi3x: approval,
@@ -126,7 +128,7 @@ function start(dir: string, env: Record<string, string>, action = "run", stage =
   const child = Bun.spawn(
     [
       process.execPath,
-      join(repo, "src/shot/cli.ts"),
+      join(dir, "harness/src/shot/cli.ts"),
       action,
       dir,
       ...(action === "status" ? [] : [stage]),
@@ -238,6 +240,13 @@ test(
       expect((await shot(dir, env)).stages.solve.output).toBe(
         `${folder.slice(dir.length + 1)}/result.json`,
       );
+      const extra = join(folder, "depths/00003.exr");
+      await copyFile(join(folder, "depths/00000.exr"), extra);
+      const withExtra = (await shot(dir, env, "status")).stages;
+      expect(withExtra.solve.state).toBe("stale");
+      expect(withExtra.guide.state).toBe("stale");
+      await rm(extra);
+      expect((await shot(dir, env, "status")).stages.solve.state).toBe("verified");
       await writeFile(join(folder, "depths/00001.exr"), "changed");
       const { stages } = await shot(dir, env, "status");
       expect(stages.solve.state).toBe("stale");
@@ -257,6 +266,7 @@ test.each([
   ["nan", /depth.*frame 1.*non-finite/i],
   ["unusable", /depth.*frame 1.*usable/i],
   ["focal", /camera.*frame 1.*focal/i],
+  ["principal", /camera.*frame 1.*principal point.*36.*24/i],
   ["rotation", /camera.*frame 1.*rigid/i],
   ["pose-count", /camera.*frame 2.*cam_c2w/i],
   ["exit", /Vista4D.*22.*solve.log/i],
@@ -385,12 +395,73 @@ test(
 );
 
 test(
+  "a shot repository cannot grant permission to the harness",
+  () =>
+    fixture(async (dir, env) => {
+      await approve(dir, true);
+      const [code, , error] = await start(dir, env).result;
+      expect(code).not.toBe(0);
+      expect(error).toMatch(/No Vista4D approval.*No Pi3X approval/);
+      expect(await Bun.file(join(env.VISTA4D_ROOT!, "probe.log")).exists()).toBe(false);
+      await rm(join(dir, ".gitignore"));
+      await approve(dir);
+      expect((await shot(dir, env, "resume")).stages.solve.state).toBe("verified");
+    }),
+  30_000,
+);
+
+async function waitForSolver(dir: string) {
+  for (let i = 0; i < 200; i++) {
+    for (const candidate of await rejected(dir).catch(() => [])) {
+      const args = await Bun.file(join(candidate, "fixture.json"))
+        .json()
+        .catch(() => undefined);
+      if (typeof args?.pid === "number") return args.pid as number;
+    }
+    await Bun.sleep(20);
+  }
+  throw new Error("Solver did not start");
+}
+
+async function solverAlive(pid: number) {
+  const stat = await Bun.file(`/proc/${pid}/stat`)
+    .text()
+    .catch(() => "");
+  const state = stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3);
+  return state !== "" && state !== "Z" && state !== "X";
+}
+
+test(
+  "killing the runner stops its working solver before resume",
+  () =>
+    fixture(async (dir, env) => {
+      await approve(dir);
+      const run = start(dir, { ...env, TEST_SOLVE_MODE: "wait" });
+      let pid: number | undefined;
+      try {
+        pid = await waitForSolver(dir);
+        expect(await solverAlive(pid)).toBe(true);
+        run.child.kill("SIGKILL");
+        expect((await run.result)[0]).toBe(137);
+        for (let i = 0; i < 50 && (await solverAlive(pid)); i++) await Bun.sleep(20);
+        expect(await solverAlive(pid)).toBe(false);
+        expect((await shot(dir, env, "resume")).stages.solve.state).toBe("verified");
+      } finally {
+        run.child.kill("SIGKILL");
+        if (pid && (await solverAlive(pid))) process.kill(pid, "SIGKILL");
+        await run.result;
+      }
+    }),
+  30_000,
+);
+
+test(
   "solve preflight needs no SAM3, Blender or ComfyUI",
   () =>
     fixture(async (dir, env) => {
       await approve(dir);
       const child = Bun.spawn(
-        [process.execPath, join(repo, "scripts/preflight.ts"), "--stage=solve", "--json"],
+        [process.execPath, join(dir, "harness/scripts/preflight.ts"), "--stage=solve", "--json"],
         {
           cwd: dir,
           env: { ...process.env, ...env },

@@ -1,5 +1,5 @@
 import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
 import { probeCommand } from "../subprocess.ts";
 
@@ -11,13 +11,15 @@ const approval = z.object({
 const approvalFile = z.record(z.string(), z.unknown());
 const sam = approval.extend({ checkpointAccess: z.literal(true) });
 
-/** Reads model permissions from the ignored local approvals file, denying missing or invalid entries. */
+/** Reads model permissions from the harness checkout, denying missing or invalid entries. */
 export async function permissions() {
   let approvals: Record<string, unknown> = {};
   try {
-    await probeCommand(["git", "check-ignore", "--quiet", "--", approvalPath], 2000);
-    if ((await realpath(approvalPath)) === resolve(approvalPath)) {
-      approvals = approvalFile.parse(await Bun.file(approvalPath).json());
+    const harness = await realpath(join(import.meta.dir, "../.."));
+    await probeCommand(["git", "-C", harness, "check-ignore", "--quiet", "--", approvalPath], 2000);
+    const path = join(harness, approvalPath);
+    if ((await realpath(path)) === path) {
+      approvals = approvalFile.parse(await Bun.file(path).json());
     }
   } catch {
     // A missing, tracked or unreadable file grants no permission.

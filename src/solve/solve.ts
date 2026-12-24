@@ -48,7 +48,7 @@ export const solveOptions = z.strictObject({
 });
 
 /** Versioned, machine-independent settings of the solve implementation. */
-export const solveIdentity = [2, revision, pixelLimit] as const;
+export const solveIdentity = [3, revision, pixelLimit] as const;
 
 type Runtime = { root: string; python: string; model: string; checkpoint: string };
 
@@ -193,6 +193,7 @@ export async function solvePlate(plate: string, map: string) {
 /** Runs the pinned Vista4D script with the exact plate range and no segmentation. @throws On job failure. */
 export async function runSolve(
   runtime: Runtime,
+  owner: FileHandle,
   plate: FileHandle,
   staging: FileHandle,
   { width, height, count }: Awaited<ReturnType<typeof solvePlate>>,
@@ -221,10 +222,22 @@ export async function runSolve(
   ];
   await using log = await open(`/proc/self/fd/${staging.fd}/solve.log`, "wx", 0o600);
   const child = Bun.spawn(
-    [...offline, runtime.python, "-I", "-B", "-u", launcher, "--run", runtime.root, ...args],
+    [
+      ...offline,
+      runtime.python,
+      "-I",
+      "-B",
+      "-u",
+      launcher,
+      "--run",
+      runtime.root,
+      String(process.pid),
+      ...args,
+    ],
     {
       cwd: runtime.root,
-      stdio: ["ignore", log.fd, log.fd, plate.fd, staging.fd],
+      // Keep the owner's flock alive until the solver actually exits, even after runner death.
+      stdio: ["ignore", log.fd, log.fd, plate.fd, staging.fd, owner.fd],
     },
   );
   const exit = await child.exited;

@@ -77,11 +77,14 @@ def cameras(path, count):
         return zip(*arrays, strict=True)
 
 
-def validate_camera(index, pose, intrinsics):
+def validate_camera(index, pose, intrinsics, width, height):
     if not np.isfinite(pose).all() or not np.isfinite(intrinsics).all():
         raise ValueError(f"Camera frame {index}: non-finite pose or intrinsics")
     if np.any(intrinsics[:2] <= 0):
         raise ValueError(f"Camera frame {index}: focal lengths must be positive")
+    centre = [width / 2, height / 2]
+    if not np.allclose(intrinsics[2:], centre, atol=1e-3, rtol=0):
+        raise ValueError(f"Camera frame {index}: principal point must match plate centre {centre}")
     r = pose[:3, :3]
     if (
         not np.allclose(pose[3], [0, 0, 0, 1], atol=1e-4, rtol=0)
@@ -155,7 +158,7 @@ def validate(folder, plate, count, width, height):
             raise ValueError(f"Depth frame {index}: missing {name}")
         names.remove(name)
         fraction = usable_depth(depth / name, index, width, height)
-        validate_camera(index, pose, intrinsics)
+        validate_camera(index, pose, intrinsics, width, height)
         frames.append({"index": index, "usableDepthFraction": fraction})
     if names:
         extra = min(names)

@@ -233,7 +233,8 @@ contact sheet, frame map and verification report under `.amp/in/artifacts/`.
 
 Use a shot with a `conform` trim. Before running a real solve, get approval to run inference on
 the selected footage and CUDA device. From the repository root, use the Git-ignored approvals
-file described above to record approved Vista4D and Pi3X use. Point `VISTA4D_ROOT` at a clean
+file described above to record approved Vista4D and Pi3X use. The harness always reads approvals
+from its own checkout, even if you invoke it from the shot directory. Point `VISTA4D_ROOT` at a clean
 checkout at `0aebdee6384af74868c1ce392719bbe619a405ef`, `VISTA4D_PYTHON` at its CUDA interpreter,
 and `PI3X_CHECKPOINT` at the existing `model.safetensors` file in a folder ending in `Pi3X`.
 The solve-only gate needs neither SAM3 nor ComfyUI. It probes the local environment without
@@ -249,11 +250,12 @@ bun run shot run shots/take-a solve
 Read `stages.solve.output` for `result.json`. Its directory contains `video.mp4`, `cameras.npz`,
 zero-indexed `depths/*.exr` and `solve.log`. The runner decodes the video and checks its frame
 count, dimensions and 24 fps timing, and compares each frame with the prepared plate using a
-compression-tolerant luma check. Each frame needs a rigid camera pose, positive focal
-lengths, and a half-float Y depth map with finite values and at least 95% positive pixels. The
-record gives Pi3X's internal dimensions and both directions of the saved pixel transform. The
-saved solve uses the prepared plate's pixels without another crop or resize. Vista4D may write
-empty mask folders or empty masks as placeholders; the solve does not verify masks.
+compression-tolerant luma check. Each frame needs a rigid camera pose, positive focal lengths, a
+principal point at the plate centre, and a half-float Y depth map with finite values and at least
+95% positive pixels. The record gives Pi3X's internal dimensions and both directions of the
+saved pixel transform. The saved solve uses the prepared plate's pixels without another crop or
+resize. Vista4D may write empty mask folders or empty masks as placeholders. The solve does not
+verify masks.
 
 The solve record saves the Vista4D revision and checkpoint SHA-256. A verified solve can travel
 with its shot to a machine without Vista4D, CUDA or the checkpoint. To request specific weights,
@@ -265,7 +267,8 @@ Depth and camera translation use relative units. If a measurement establishes me
 unit, set `solve: { "metersPerUnit": 2.5 }` in `shot.json` with that measured factor. Vista4D then
 scales depth and camera translation, and the record names the factor. A preserved track alone
 does not set the scale. Failed jobs keep their log and rejected outputs under `.shot/tmp-*` and
-leave the last verified solve intact. Use `bun run shot resume shots/take-a` to retry.
+leave the last verified solve intact. If the runner dies, the solver stops and holds the shot lock
+until it exits. Use `bun run shot resume shots/take-a` to retry once the lock is released.
 
 To repeat the local acceptance check with the checksum-pinned Mixkit master, run:
 

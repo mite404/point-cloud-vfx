@@ -1,5 +1,14 @@
 import { constants } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, realpath, rename, type FileHandle } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  realpath,
+  rename,
+  type FileHandle,
+} from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
@@ -204,10 +213,15 @@ async function verifiedFile(dir: string, stage: Stage, manifest: Manifest) {
   const verified = manifest.verified[stage];
   if (!verified) return false;
   await using output = await checked(dir, `${managed}/${outputDir(stage, verified.id)}`, true);
+  if (!output) return false;
+  if (stage === "solve" && manifest.conform) {
+    await using depths = await checked(fdPath(output), "depths", true);
+    if (!depths || (await readdir(fdPath(depths))).length !== manifest.conform.frameCount)
+      return false;
+  }
   return (
-    !!output &&
     (await outputHash(fdPath(output), artifactNames(stage, manifest.conform))) ===
-      verified.outputHash
+    verified.outputHash
   );
 }
 
@@ -556,7 +570,7 @@ async function writeSolveOutput(
   const destination = fdPath(staging, process.pid);
   const shape = await solvePlate(input, await map.readFile("utf8"));
   const scale = manifest.solve?.metersPerUnit;
-  await runSolve(runtime, plate, staging, shape, scale);
+  await runSolve(runtime, root, plate, staging, shape, scale);
   if (checkpointSha256 !== (await hashCheckpoint(runtime))) {
     throw new Error("Pi3X checkpoint SHA-256 changed during the solve.");
   }

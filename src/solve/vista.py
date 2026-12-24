@@ -1,7 +1,17 @@
+import ctypes
 import os
 import runpy
+import signal
 import sys
 from pathlib import Path
+
+
+def stop_with_owner(owner):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(1, int(signal.SIGKILL), 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+        raise OSError(os.strerror(ctypes.get_errno()))
+    if os.getppid() != int(owner):
+        raise SystemExit("Shot runner exited before the solver started")
 
 
 def check_decoder(path, expected):
@@ -38,6 +48,8 @@ if mode == "--probe":
     if not which("ffmpeg") or not which("ffprobe"):
         raise SystemExit("Solve needs FFmpeg and FFprobe on PATH")
 else:
+    owner, *args = args
+    stop_with_owner(owner)
     # FFmpeg is a child of this interpreter and needs to reopen its pinned inputs and outputs.
     args = [arg.replace("/proc/self/fd/", f"/proc/{os.getpid()}/fd/", 1) for arg in args]
     check_decoder(args[args.index("--video_path") + 1], int(args[args.index("--num_frames") + 1]))

@@ -76,6 +76,9 @@ poses[:, 0, 3] = np.arange(n) * 0.25
 intrinsics = np.tile([w * 1.1, h * 1.2, w / 2, h / 2], (n, 1))
 if mode == "focal":
     intrinsics[1, 0] *= -1
+if mode == "principal":
+    # 72 x 48 rounds to 70 x 42 at the pinned network's multiple of 14.
+    intrinsics[1, 2:] = [35, 21]
 if mode == "rotation":
     poses[1, 0, 0] *= 2
 if mode == "pose-count":

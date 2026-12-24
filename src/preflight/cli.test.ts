@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import graph from "../../experiments/meridian/graph.json";
+import { fixtureHarness } from "./harness.fixture.ts";
 
 const root = join(import.meta.dir, "../..");
 const stageByCase: Record<string, "generation" | "finishing"> = {
@@ -244,8 +245,7 @@ function breakConnection(nodes: typeof generationNodes, blocked: string) {
 }
 
 async function runFixture(cwd: string, blocked: string, url: string): Promise<unknown> {
-  expect(Bun.spawnSync(["git", "init", "-q"], { cwd }).exitCode).toBe(0);
-  await Bun.write(join(cwd, ".gitignore"), ".amp/in/\n");
+  await fixtureHarness(cwd);
   const stage = stageByCase[blocked];
   const approval = { licenseBasis: "Fixture only", intendedUse: "Fixture only" };
   const approvals = {
@@ -259,7 +259,7 @@ async function runFixture(cwd: string, blocked: string, url: string): Promise<un
   const args = ["--json"];
   if (stage) args.push(`--stage=${stage}`);
   if (blocked === "missing embedding") args.push("--frames=243");
-  const subprocess = Bun.spawn([process.execPath, join(root, "scripts/preflight.ts"), ...args], {
+  const subprocess = Bun.spawn([process.execPath, join(cwd, "scripts/preflight.ts"), ...args], {
     cwd,
     env: { ...process.env, ...env, COMFYUI_URL: url },
     stdout: "pipe",
