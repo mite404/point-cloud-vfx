@@ -73,6 +73,8 @@ record with the settings, revisions, shapes, pixel transform and relative scale.
 - Point the stage at a stand-in Python program that saves its arguments and writes such a folder.
   Assert the exact arguments, then return each failure: 121 frames, a missing middle file, a short
   video, a wrong size, NaN depth, a negative focal length and a scaled rotation.
+- Run take A's real 73-frame plate from F004 through the stage with the stand-in. Check the frame
+  count, dimensions and crop. This proves the handling of real footage, not the depth.
 - Kill the job partway. The last verified solve survives, and resume runs the job again.
 - Run without permission. The job never starts and the reason names what is missing.
 
@@ -97,12 +99,18 @@ record with the settings, revisions, shapes, pixel transform and relative scale.
 | Command                    | Expected result                   |
 | -------------------------- | --------------------------------- |
 | `bun run check`            | Passes before the first edit      |
+| `scripts/fetch-clips.sh`   | Take A passes its checksum        |
 | `bun run preflight --json` | Reconstruction is blocked on orbs |
+
+Take A is not in Git or CI. Fetch it in the worktree, run its checks locally and record the results
+in the README. Committed tests must pass without it.
 
 ## Done when
 
 - Every listed failure is rejected with its frame or setting named, and a valid folder is accepted.
 - The stand-in job receives the exact plate frame count, dimensions and empty keyword list.
+- Take A's 73-frame plate passes through the stage with every frame and pixel transform accounted
+  for.
 - Without permission the stage blocks, starts no process and downloads nothing.
 - No output claims metres without a supplied measurement.
 - `bun run check` and the cold review pass.

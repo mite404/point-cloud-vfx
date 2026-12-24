@@ -63,6 +63,9 @@ frame, the stage needs no SAM3 and runs without a GPU.
 
 - Render a figure that crosses behind a foreground rail, leaves the frame and returns. Derive the
   true mask from the drawing code. The rail's pixels must stay in the set in every frame.
+- Import masks for take A's real 73-frame plate and draw the overlays. Hand-draw the dancer on the
+  first, middle and last frames, and inspect those overlays. Take A has no rail crossing, so the
+  drawn figure covers that case.
 - Replace one frame's mask. Compare the solve's files and run ID before and after, and prove that
   only that frame's final mask changed.
 - Add, edit and delete a correction. Each one makes the stage stale, and deleting it restores the
@@ -91,11 +94,16 @@ frame, the stage needs no SAM3 and runs without a GPU.
 | Command                    | Expected result                    |
 | -------------------------- | ---------------------------------- |
 | `bun run check`            | Passes before the first edit       |
+| `scripts/fetch-clips.sh`   | Take A passes its checksum         |
 | `bun run preflight --json` | SAM3 permission is blocked on orbs |
+
+Take A is not in Git or CI. Fetch it in the worktree, run its checks locally and record the results
+in the README. Committed tests must pass without it.
 
 ## Done when
 
 - A full set of artist mattes completes the stage with no GPU, model or permission.
+- Take A's overlays line up with the dancer on the three hand-drawn frames.
 - The rail stays in the set and the subject is masked through the crossing and return.
 - Changing one correction reruns masks only, and the solve is unchanged byte for byte.
 - Every mismatched mask is refused by name, and no artist file is ever modified.
