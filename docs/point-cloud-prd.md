@@ -178,6 +178,12 @@ shot manifest. It need not recreate private Khaki helper nodes or install a seco
    retrieve that job's outputs and preserve native frames before compression. Never submit a
    second paid job when the first job's status is unknown. Keep intermediate evidence on failure.
 
+On the first approved real run, compare that turbo pass with a best-quality pass. Generate the same
+take again with the teacher adapter alone, at 49 ComfyUI steps and shift 12, using the same clips,
+seed and frame count. The harness generates this graph too, so the editor wires nothing. Price both
+passes in the approved spend ceiling. Compare them at the same timecodes and record time and cost
+for each. Turbo stays the default until the artist picks.
+
 Dry-run evidence only. A local probe expanded the official 17-node graph to 22 nodes with a
 second output for upscaling. It detected a wrong reference, missing link and bypassed upscale.
 It did not run ComfyUI, load weights or establish that the model respects a mirrored dancer.
