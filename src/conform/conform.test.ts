@@ -512,10 +512,47 @@ test("normalizes the corners of a translated MOV quarter-turn", async () => {
   });
 }, 30_000);
 
+test("refuses a joined MOV with an embedded pixel aspect change masked by the container", async () => {
+  await withTake("geometry", async (dir) => {
+    for (const sar of [1, 2]) {
+      await ffmpeg([
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=160x96:r=24:d=0.25",
+        "-vf",
+        `setsar=${sar}`,
+        "-c:v",
+        "libx264",
+        "-x264-params",
+        "repeat-headers=1",
+        join(dir, `${sar}.mov`),
+      ]);
+    }
+    const list = join(dir, "join.txt");
+    await Bun.write(list, "file '1.mov'\nfile '2.mov'\n");
+    await ffmpeg(["-f", "concat", "-i", list, "-c", "copy", join(dir, "joined.mov")]);
+    await Bun.write(
+      join(dir, "shot.json"),
+      JSON.stringify({
+        version: 1,
+        source: "joined.mov",
+        conform: { startSeconds: 0, frameCount: 12 },
+      }),
+    );
+    await expect(prepare(dir)).rejects.toThrow(/pixel aspect/i);
+  });
+}, 30_000);
+
 test.each([
   ["count", "-frames:v 1", /frame count/i],
   ["cadence", "-itsscale 2", /cadence/i],
   ["geometry", "-vf crop=100:80 -c:v libx264", /geometry/i],
+  [
+    "picture",
+    "-vf reverse -fps_mode passthrough -c:v libx264 -crf 12 -colorspace bt709 -color_trc bt709 -color_primaries bt709 -color_range tv",
+    /picture.*frame/i,
+  ],
   ["audio", "-af atrim=end_sample=1000 -c:a pcm_s24le", /audio range/i],
   [
     "colour",

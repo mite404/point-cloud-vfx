@@ -1,11 +1,13 @@
 import json
+import re
 import subprocess
 import sys
 from bisect import bisect_right
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
+from tempfile import TemporaryFile
 
 import cv2 as cv
 import numpy as np
@@ -26,7 +28,7 @@ def probe(source, video):
     entries = "stream=index,sample_rate,time_base"
     if video:
         entries = (
-            "stream=width,height,time_base,start_pts,duration_ts,avg_frame_rate,sample_aspect_ratio,"
+            "stream=codec_name,width,height,time_base,start_pts,duration_ts,avg_frame_rate,sample_aspect_ratio,"
             "color_space,"
             "color_transfer,color_primaries,color_range:stream_side_data=side_data_type,rotation,"
             "displaymatrix:frame=pts,duration,pkt_duration,width,height"
@@ -142,7 +144,7 @@ def geometry(stream, crop):
     return (width, height), square_width, rotation, upright, (x, y, w, h), pixel_aspect
 
 
-def lens_map(lens, size, destination):
+def lens_map(lens, size, destination=None):
     camera = np.array(
         [[lens["fx"], 0, lens["cx"]], [0, lens["fy"], lens["cy"]], [0, 0, 1]], dtype=np.float64
     )
@@ -150,6 +152,8 @@ def lens_map(lens, size, destination):
     inverse = np.stack(
         cv.initUndistortRectifyMap(camera, distortion, None, camera, size, cv.CV_32FC1), axis=-1
     )
+    if destination is None:
+        return inverse
     w, h = size
     grid = np.indices((h, w), dtype=np.float32)[::-1].transpose(1, 2, 0).copy()
     forward = cv.undistortPointsIter(
@@ -176,18 +180,28 @@ def lens_map(lens, size, destination):
 
 
 @contextmanager
-def ffmpeg(args, **kwargs):
-    with subprocess.Popen([*FFMPEG, *args], stderr=subprocess.PIPE, **kwargs) as process:
+def ffmpeg(args, log=None, **kwargs):
+    with subprocess.Popen([*FFMPEG, *args], stderr=log or subprocess.PIPE, **kwargs) as process:
+
+        def error_message():
+            if log is None:
+                return process.stderr.read().decode().strip()
+            log.seek(max(0, log.seek(0, 2) - 4096))
+            return log.read().decode(errors="replace").strip()
+
         try:
             yield process
+        except GeneratorExit:
+            process.kill()
+            raise
         except BaseException:
             process.kill()
-            error = process.stderr.read().decode().strip()
+            error = error_message()
             if error:
                 raise ValueError(error) from None
             raise
         if process.wait():
-            raise ValueError(process.stderr.read().decode().strip() or "FFmpeg failed.")
+            raise ValueError(error_message() or "FFmpeg failed.")
 
 
 def decode_filter(stream):
@@ -243,9 +257,162 @@ def audio_options(media, audio, start, end):
     ]
 
 
+def decoded_pictures(source, size, filters, count=None, log=None):
+    width, height = size
+    args = [
+        *(["-loglevel", "info", "-nostats"] if log else []),
+        "-noautorotate",
+        "-threads",
+        "2",
+        *INPUT,
+        "-i",
+        "fd:",
+        "-map",
+        "0:V:0",
+        "-vf",
+        filters,
+        "-fps_mode",
+        "passthrough",
+        *(["-frames:v", str(count)] if count is not None else []),
+        "-threads",
+        "1",
+        "-c:v",
+        "rawvideo",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ]
+    with (
+        open(source, "rb") as media,
+        ffmpeg(args, log=log, stdin=media, stdout=subprocess.PIPE) as decoder,
+    ):
+        while pixels := decoder.stdout.read(width * height * 3):
+            if len(pixels) != width * height * 3:
+                raise ValueError("Decoded picture has the wrong byte count.")
+            yield np.frombuffer(pixels, np.uint8).reshape(height, width, 3)
+
+
+def check_pixel_aspect(log, indexes, pixel_aspect):
+    expected = Fraction(pixel_aspect.replace(":", "/")) if pixel_aspect != "N/A" else Fraction(1)
+    log.seek(0)
+    aspects = [
+        Fraction(int(match[1]), int(match[2])) or Fraction(1)
+        for line in log
+        if (match := re.search(rb"\[Parsed_showinfo_\S+ @ [^\]]+\].*\bsar:(\d+)/(\d+)", line))
+    ]
+    if any(index >= len(aspects) or aspects[index] != (expected or 1) for index in indexes):
+        raise ValueError("Decoded source pixel aspect does not match the fixed shot geometry.")
+
+
+def packet_pixel_aspects(lines):
+    standard = (
+        None,
+        (1, 1),
+        (12, 11),
+        (10, 11),
+        (16, 11),
+        (40, 33),
+        (24, 11),
+        (20, 11),
+        (32, 11),
+        (80, 33),
+        (18, 11),
+        (15, 11),
+        (64, 33),
+        (160, 99),
+        (4, 3),
+        (3, 2),
+        (2, 1),
+    )
+    pts = aspect = sar_width = None
+    for line in lines:
+        if packet := re.search(rb"\] Packet:.*\bpts (-?\d+),", line):
+            yield pts, aspect
+            pts = int(packet[1])
+        elif field := re.search(
+            rb"\b(aspect_ratio_idc|sar_width|sar_height)\s+[01]+ = (\d+)", line
+        ):
+            name, value = field[1], int(field[2])
+            if name == b"aspect_ratio_idc" and 0 < value < len(standard):
+                aspect = Fraction(*standard[value])
+            elif name == b"sar_width":
+                sar_width = value
+            elif name == b"sar_height" and sar_width and value:
+                aspect = Fraction(sar_width, value)
+    yield pts, aspect
+
+
+def check_embedded_pixel_aspect(source, mapping):
+    # MOV and Matroska can mask changes in H.264 sequence headers with one track-level SAR.
+    selected = {entry["sourcePts"] for entry in mapping}
+    args = [
+        "-loglevel",
+        "info",
+        "-nostats",
+        "-copyts",
+        *INPUT,
+        "-i",
+        "fd:",
+        "-map",
+        "0:V:0",
+        "-c",
+        "copy",
+        "-bsf:v",
+        "trace_headers",
+        "-f",
+        "null",
+        "-",
+    ]
+    with open(source, "rb") as media, ffmpeg(args, stdin=media, stdout=subprocess.DEVNULL) as trace:
+        aspects = {
+            aspect
+            for pts, aspect in packet_pixel_aspects(trace.stderr)
+            if pts in selected and aspect
+        }
+    if len(aspects) > 1:
+        raise ValueError("Embedded H.264 pixel aspect changes inside the selected pictures.")
+
+
+def mapped_pictures(source, mapping, stream, picture, lens):
+    size, square_width, rotation, _, (x, y, w, h), pixel_aspect = picture
+    width, height = size
+    indexes = [entry["sourceIndex"] for entry in mapping]
+    # showinfo reads the actual decoder output before color filters can normalize frame metadata.
+    with (
+        TemporaryFile() as log,
+        closing(
+            decoded_pictures(
+                source,
+                size,
+                "showinfo=checksum=0," + decode_filter(stream),
+                indexes[-1] + 1,
+                log,
+            )
+        ) as pictures,
+    ):
+        previous = -1
+        for index in indexes:
+            if index != previous:
+                for _ in range(index - previous):
+                    frame = next(pictures, None)
+                    if frame is None:
+                        raise ValueError("Decoded frames do not match probed timestamps.")
+                if square_width != width:
+                    frame = cv.resize(frame, (square_width, height), interpolation=cv.INTER_LINEAR)
+                if rotation:
+                    frame = np.rot90(frame, rotation // 90).copy()
+                if lens is not None:
+                    frame = cv.remap(frame, lens, None, cv.INTER_LINEAR)
+                frame = frame[y : y + h, x : x + w]
+            yield frame
+            previous = index
+        if next(pictures, None) is not None:
+            raise ValueError("Decoded frames exceed the source range.")
+        check_pixel_aspect(log, indexes, pixel_aspect)
+
+
 def write_plate(source, destination, mapping, stream, audio, start, end, picture, lens):
-    (width, height), square_width, rotation, _, (x, y, w, h), _ = picture
-    last_index = mapping[-1]["sourceIndex"]
+    _, _, _, _, (_, _, w, h), _ = picture
     cols = 8
     tile_w, tile_h = 192, 128
     # ponytail: bound sheet height for long trims; the complete frame map stays in result.json.
@@ -260,35 +427,11 @@ def write_plate(source, destination, mapping, stream, audio, start, end, picture
     )
     tile = 0
     with (
-        open(source, "rb") as video_source,
         open(source, "rb") as audio_source,
         (destination / "plate.mov").open("xb") as plate,
     ):
         audio_input, audio_map = audio_options(audio_source, audio, start, end)
         encoder_fds = (plate.fileno(), audio_source.fileno()) if audio else (plate.fileno(),)
-        decoder_args = [
-            "-noautorotate",
-            "-threads",
-            "2",
-            *INPUT,
-            "-i",
-            "fd:",
-            "-map",
-            "0:V:0",
-            "-vf",
-            decode_filter(stream),
-            "-fps_mode",
-            "passthrough",
-            "-frames:v",
-            str(last_index + 1),
-            "-threads",
-            "1",
-            "-c:v",
-            "rawvideo",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ]
         encoder_args = [
             "-copyts",
             "-f",
@@ -335,32 +478,14 @@ def write_plate(source, destination, mapping, stream, audio, start, end, picture
             "fd:",
         ]
         with (
-            ffmpeg(decoder_args, stdin=video_source, stdout=subprocess.PIPE) as decoder,
+            closing(mapped_pictures(source, mapping, stream, picture, lens)) as pictures,
             ffmpeg(
                 encoder_args,
                 stdin=subprocess.PIPE,
                 pass_fds=encoder_fds,
             ) as encoder,
         ):
-            source_index = -1
-            for entry in mapping:
-                while source_index < entry["sourceIndex"]:
-                    pixels = decoder.stdout.read(width * height * 3)
-                    if len(pixels) != width * height * 3:
-                        raise ValueError("Decoded frames do not match probed timestamps.")
-                    source_index += 1
-                    if source_index != entry["sourceIndex"]:
-                        continue
-                    frame = np.frombuffer(pixels, np.uint8).reshape(height, width, 3)
-                    if square_width != width:
-                        frame = cv.resize(
-                            frame, (square_width, height), interpolation=cv.INTER_LINEAR
-                        )
-                    if rotation:
-                        frame = np.rot90(frame, rotation // 90).copy()
-                    if lens is not None:
-                        frame = cv.remap(frame, lens, None, cv.INTER_LINEAR)
-                    frame = frame[y : y + h, x : x + w]
+            for entry, frame in zip(mapping, pictures, strict=True):
                 encoder.stdin.write(frame.tobytes())
                 if entry["outputIndex"] in sheet_indexes:
                     scale = min(tile_w / w, (tile_h - 20) / h)
@@ -369,7 +494,7 @@ def write_plate(source, destination, mapping, stream, audio, start, end, picture
                     left = col * tile_w + (tile_w - thumb.shape[1]) // 2
                     top = row * tile_h
                     sheet[top : top + thumb.shape[0], left : left + thumb.shape[1]] = thumb
-                    label = f"{entry['outputIndex']:03d} / source {source_index}"
+                    label = f"{entry['outputIndex']:03d} / source {entry['sourceIndex']}"
                     cv.putText(
                         sheet,
                         label,
@@ -427,6 +552,8 @@ def conform_plan(source, options):
 
 def conform(source, destination, options):
     report, stream, picture = conform_plan(source, options)
+    if stream.get("codec_name") == "h264":
+        check_embedded_pixel_aspect(source, report["frames"])
     lens = (
         lens_map(options["lens"], picture[3], destination / "lens.npz")
         if "lens" in options
@@ -492,7 +619,7 @@ def validate_audio(plate, report):
 
 
 def validate(source, plate, mapping, options):
-    report, _, _ = conform_plan(source, options)
+    report, stream, picture = conform_plan(source, options)
     with open(mapping, encoding="utf-8") as file:
         if json.load(file) != report:
             raise ValueError("Plate frame map does not match the source and requested trim.")
@@ -508,6 +635,26 @@ def validate(source, plate, mapping, options):
     )
     validate_video(decoded, report)
     validate_audio(decoded, report)
+    validate_pictures(source, plate, report, stream, picture)
+
+
+def validate_pictures(source, plate, report, stream, picture):
+    _, _, _, upright, (_, _, w, h), _ = picture
+    lens = lens_map(report["lens"], upright) if report["lens"] else None
+    with (
+        closing(mapped_pictures(source, report["frames"], stream, picture, lens)) as expected,
+        closing(
+            decoded_pictures(plate, (w, h), "scale=in_color_matrix=bt709:in_range=tv,format=bgr24")
+        ) as actual,
+    ):
+        for index, (reference, decoded) in enumerate(zip(expected, actual, strict=True)):
+            # Smooth chroma subsampling noise before checking both whole-frame and local errors.
+            error = cv.absdiff(cv.blur(reference, (5, 5)), cv.blur(decoded, (5, 5)))
+            local = cv.resize(error, ((w + 15) // 16, (h + 15) // 16), interpolation=cv.INTER_AREA)
+            if max(cv.mean(error)[:3]) > 4 or local.max() > 16:
+                raise ValueError(
+                    f"Plate picture at frame {index} does not match the mapped source."
+                )
 
 
 if __name__ == "__main__":
