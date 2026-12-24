@@ -7,6 +7,7 @@ import { probeCommand } from "../subprocess.ts";
 
 const revision = "0aebdee6384af74868c1ce392719bbe619a405ef";
 const entry = "scripts/preprocess/recon_and_seg_single.py";
+const segmentation = "utils/recon_and_seg/seg_sam3_official.py";
 const launcher = join(import.meta.dir, "vista.py");
 const pixelLimit = 255000;
 const offline = ["unshare", "--map-current-user", "--net", "--"];
@@ -64,16 +65,17 @@ async function readable(path: string, mode = constants.R_OK) {
   await access(path, mode);
 }
 
-async function vistaReady(root: string, python: string) {
+async function vistaReady(root: string, python: string, sam3 = false) {
+  const script = sam3 ? segmentation : entry;
   const git = async (...args: string[]) =>
     decode(await probeCommand(["git", "-C", root, ...args], 4000));
   try {
     if ((await git("rev-parse", "HEAD")) !== revision || (await git("status", "--porcelain"))) {
       return `Vista4D must be a clean checkout at ${revision}.`;
     }
-    await readable(join(root, entry));
+    await readable(join(root, script));
   } catch {
-    return `Vista4D checkout or ${entry} is unavailable at ${root}.`;
+    return `Vista4D checkout or ${script} is unavailable at ${root}.`;
   }
   try {
     await probeCommand([...offline, "true"], 4000);
@@ -82,10 +84,13 @@ async function vistaReady(root: string, python: string) {
   }
   try {
     await readable(python, constants.X_OK);
-    await probeCommand([...offline, python, "-I", "-B", launcher, "--probe", root], 20_000);
+    await probeCommand(
+      [...offline, python, "-I", "-B", launcher, sam3 ? "--probe-sam3" : "--probe", root],
+      20_000,
+    );
     return true;
   } catch {
-    return "Vista4D Python could not import Pi3X offline or verify CUDA, FFmpeg and FFprobe.";
+    return `Vista4D Python could not import ${sam3 ? "SAM3" : "Pi3X"} offline or verify CUDA, FFmpeg and FFprobe.`;
   }
 }
 
@@ -138,6 +143,62 @@ export async function hashCheckpoint(runtime: Runtime) {
   await using file = await open(runtime.checkpoint, "r");
   for await (const bytes of file.createReadStream({ autoClose: false })) hash.update(bytes);
   return hash.digest("hex");
+}
+
+/** Checks the approvals and offline runtime needed to generate missing mattes. */
+export async function sam3Preflight() {
+  const { vistaApproval, sam3Approval } = await permissions();
+  const root = envPath("VISTA4D_ROOT");
+  const python = envPath("VISTA4D_PYTHON");
+  const checkpoint = envPath("SAM3_CHECKPOINT");
+  const reasons: string[] = [vistaApproval, sam3Approval].filter((reason) => reason !== true);
+  if (!checkpoint) reasons.push("Set SAM3_CHECKPOINT to the approved local checkpoint file.");
+  else {
+    try {
+      await readable(checkpoint);
+    } catch {
+      reasons.push(`Missing or unreadable SAM3 checkpoint: ${checkpoint}.`);
+    }
+  }
+  if (!root || !python)
+    reasons.push("Set VISTA4D_ROOT and VISTA4D_PYTHON to the local SAM3 environment.");
+  if (reasons.length || !root || !python || !checkpoint) return { reasons };
+  const ready = await vistaReady(root, python, true);
+  return ready === true ? { runtime: { root, python, checkpoint } } : { reasons: [ready] };
+}
+
+/** Generates raw mattes with the pinned Vista4D SAM3 adapter in an offline network namespace. @throws On job failure. */
+export async function runSam3(
+  runtime: Pick<Runtime, "root" | "python">,
+  owner: FileHandle,
+  video: FileHandle,
+  staging: FileHandle,
+  checkpoint: FileHandle,
+  shape: { count: number; width: number; height: number },
+  passes: Record<string, string[]>,
+) {
+  const exit = await Bun.spawn(
+    [
+      ...offline,
+      runtime.python,
+      "-I",
+      "-B",
+      "-u",
+      launcher,
+      "--run-sam3",
+      runtime.root,
+      String(process.pid),
+      String(shape.count),
+      String(shape.width),
+      String(shape.height),
+      JSON.stringify(passes),
+    ],
+    {
+      cwd: runtime.root,
+      stdio: ["ignore", 2, "inherit", video.fd, staging.fd, owner.fd, checkpoint.fd],
+    },
+  ).exited;
+  if (exit !== 0) throw new Error(`Vista4D SAM3 exited with status ${exit}.`);
 }
 
 /** Names the raw files covered by a verified solve's digest. */

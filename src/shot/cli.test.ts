@@ -92,6 +92,29 @@ test("planning selects a named target without writing shot state", () =>
     expect((await readdir(dir)).sort()).toEqual(["shot.json", "take.mov"]);
   }));
 
+test("planning and status inspect empty matte folders with a large declared frame count", () =>
+  withShot(async (dir) => {
+    await Bun.write(
+      join(dir, "shot.json"),
+      JSON.stringify({
+        version: 1,
+        source: "take.mov",
+        conform: { startSeconds: 0, frameCount: 2 ** 32 },
+      }),
+    );
+    await mkdir(join(dir, "mattes", "subject"), { recursive: true });
+    const planned = (await shot(dir, "plan", "masks")).stages.masks;
+    expect(planned).toEqual({
+      state: "pending",
+      inputHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect((await shot(dir, "status")).stages.masks).toEqual(planned);
+    await writeFile(join(dir, "mattes/subject/00000.png"), "artist input bytes");
+    const withMatte = (await shot(dir, "plan", "masks")).stages.masks;
+    expect(withMatte.inputError).toBeUndefined();
+    expect(withMatte.inputHash).not.toBe(planned.inputHash);
+  }));
+
 test("bare plan and run agree after a partial run, including approved generation", () =>
   withShot(async (dir) => {
     await shot(dir, "run", "guide");
@@ -373,7 +396,7 @@ test.each([false, true])(
   "a replacement at the staging name survives (original damaged: %s)",
   (damage) =>
     withShot(async (dir) => {
-      await shot(dir, "run", "solve");
+      await shot(dir, "run", "masks");
       const work = join(dir, ".shot");
       const run = start(dir, ["run", "guide"], { SHOT_FIXTURE_DELAY: "guide" });
       try {
