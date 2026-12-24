@@ -3,7 +3,7 @@ import { lstat, mkdir, mkdtemp, open, realpath, rename, type FileHandle } from "
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
-import { conformOptions, conformPlate } from "../conform/conform.ts";
+import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
 
 const stages = {
   assess: { deps: [], files: ["source"], costCents: 0 },
@@ -435,6 +435,22 @@ async function snapshotTrack(dir: string, candidate: string, path?: string) {
   return digest(bytes);
 }
 
+async function validateConformOutput(
+  source: FileHandle,
+  candidate: string,
+  conform: NonNullable<Manifest["conform"]>,
+) {
+  await using plate = await checked(candidate, "plate.mov");
+  await using mapping = await checked(candidate, artifact);
+  if (!plate || !mapping) throw new Error("Conform did not produce a plate and frame map.");
+  await validateConformPlate(
+    fdPath(source, process.pid),
+    fdPath(plate, process.pid),
+    fdPath(mapping, process.pid),
+    conform,
+  );
+}
+
 async function writeConformOutput(
   root: FileHandle,
   staging: FileHandle,
@@ -459,11 +475,12 @@ async function writeConformOutput(
     );
   }
   await conformPlate(fdPath(source, process.pid), fdPath(staging, process.pid), conform);
+  const expected = await outputHash(candidate, files, true);
+  if (!expected) throw new Error("Conform did not produce all plate artifacts.");
+  await validateConformOutput(source, candidate, conform);
   if ((await fileHash(source)) !== sourceHash) {
     throw new SourceUnavailable("Source changed during conform. Restore it or start a new shot.");
   }
-  const expected = await outputHash(candidate, files, true);
-  if (!expected) throw new Error("Conform did not produce all plate artifacts.");
   return expected;
 }
 

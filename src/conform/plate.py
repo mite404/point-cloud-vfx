@@ -30,6 +30,19 @@ def probe(source, video):
             "color_transfer,color_primaries,color_range:stream_side_data=side_data_type,rotation,"
             "displaymatrix:frame=pts,duration,pkt_duration,width,height"
         )
+    return probe_media(
+        source,
+        [
+            "-select_streams",
+            "V:0" if video else "a:0",
+            *(["-show_frames"] if video else []),
+            "-show_entries",
+            entries,
+        ],
+    )
+
+
+def probe_media(source, args):
     with open(source, "rb") as media:
         result = subprocess.run(
             [
@@ -39,11 +52,7 @@ def probe(source, video):
                 *INPUT,
                 "-i",
                 "fd:",
-                "-select_streams",
-                "V:0" if video else "a:0",
-                *(["-show_frames"] if video else []),
-                "-show_entries",
-                entries,
+                *args,
                 "-of",
                 "json",
             ],
@@ -51,6 +60,8 @@ def probe(source, video):
             capture_output=True,
             check=True,
         )
+    if result.stderr:
+        raise ValueError(result.stderr.decode().strip())
     return json.loads(result.stdout)
 
 
@@ -69,7 +80,9 @@ def frame_map(probed, options):
     end = start + Fraction(options["frameCount"], FPS)
     last_duration = frames[-1].get("duration", frames[-1].get("pkt_duration", 0))
     source_end = pts[-1] + last_duration if last_duration else pts[0] + stream.get("duration_ts", 0)
-    if end > source_end * time_base:
+    # The container can round the last PTS and packet duration down to whole source ticks.
+    # Allow a tick at the exclusive end, but never sample at or beyond the unadjusted end.
+    if end > (source_end + 1) * time_base or end - Fraction(1, FPS) >= source_end * time_base:
         raise ValueError("Trim extends beyond the last source frame.")
     mapping = []
     for output_index in range(options["frameCount"]):
@@ -92,10 +105,16 @@ def geometry(stream, crop):
             for row in matrix["displaymatrix"].strip().splitlines()
             for value in row.split(":")[1].split()
         ]
+        origin = (
+            -min(0, xx * width) - min(0, yx * height),
+            -min(0, xy * width) - min(0, yy * height),
+        )
         if (
             rotation % 90
             or xx * yy - xy * yx != 65536**2
-            or any((px, py, tx, ty))
+            or px
+            or py
+            or (tx, ty) not in ((0, 0), origin)
             or scale != 1 << 30
             or sorted(map(abs, [xx, xy, yx, yy])) != [0, 0, 65536, 65536]
         ):
@@ -351,7 +370,7 @@ def write_plate(source, destination, mapping, stream, audio, start, end, picture
         artifact.write(jpeg)
 
 
-def conform(source, destination, options):
+def conform_plan(source, options):
     video = probe(source, video=True)
     if not video.get("streams"):
         raise ValueError("Source has no playable video stream.")
@@ -359,11 +378,7 @@ def conform(source, destination, options):
     frames, start, end = frame_map(video, options)
     picture = geometry(stream, options.get("crop"))
     source_size, square_width, rotation, upright, crop, pixel_aspect = picture
-    lens = (
-        lens_map(options["lens"], upright, destination / "lens.npz") if "lens" in options else None
-    )
     audio = next(iter(probe(source, video=False).get("streams", [])), None)
-    write_plate(source, destination, frames, stream, audio, start, end, picture, lens)
     report = {
         "version": 1,
         "fps": FPS,
@@ -373,11 +388,11 @@ def conform(source, destination, options):
         "sourceEnd": str(end),
         "frames": frames,
         "picture": {
-            "sourceSize": source_size,
+            "sourceSize": list(source_size),
             "pixelAspect": pixel_aspect,
             "squareWidth": square_width,
             "rotation": rotation,
-            "uprightSize": upright,
+            "uprightSize": list(upright),
             "crop": dict(zip(("x", "y", "width", "height"), crop, strict=True)),
             "width": crop[2],
             "height": crop[3],
@@ -388,14 +403,98 @@ def conform(source, destination, options):
         "lens": options.get("lens"),
         "track": options.get("track"),
     }
+    return report, stream, picture
+
+
+def conform(source, destination, options):
+    report, stream, picture = conform_plan(source, options)
+    lens = (
+        lens_map(options["lens"], picture[3], destination / "lens.npz")
+        if "lens" in options
+        else None
+    )
+    write_plate(
+        source,
+        destination,
+        report["frames"],
+        stream,
+        report["audio"],
+        Fraction(report["sourceStart"]),
+        Fraction(report["sourceEnd"]),
+        picture,
+        lens,
+    )
     with (destination / "result.json").open("x", encoding="utf-8") as artifact:
         artifact.write(json.dumps(report, indent=2) + "\n")
+
+
+def validate_video(plate, report):
+    video = [stream for stream in plate["streams"] if stream["codec_type"] == "video"]
+    frames = [frame for frame in plate.get("frames", []) if frame["media_type"] == "video"]
+    count = len(report["frames"])
+    if len(video) != 1 or len(frames) != count:
+        raise ValueError(
+            f"Plate frame count is {len(frames)}; expected {count} on one video stream."
+        )
+    stream = video[0]
+    base = Fraction(stream["time_base"])
+    if any(
+        frame.get("pts", -1) * base != Fraction(i, FPS) for i, frame in enumerate(frames)
+    ) or stream.get("duration_ts", -1) * base != Fraction(count, FPS):
+        raise ValueError("Plate cadence does not match the 24 fps trim.")
+    size = (report["picture"]["width"], report["picture"]["height"])
+    if stream.get("sample_aspect_ratio") != "1:1" or any(
+        (frame.get("width"), frame.get("height")) != size for frame in frames
+    ):
+        raise ValueError("Plate geometry does not match the requested picture transforms.")
+
+
+def validate_audio(plate, report):
+    audios = [stream for stream in plate["streams"] if stream["codec_type"] == "audio"]
+    expected = report["audio"]
+    if len(audios) != int(expected is not None):
+        raise ValueError("Plate audio range has an unexpected number of streams.")
+    if expected is None:
+        return
+    stream = audios[0]
+    rate = int(expected["sample_rate"])
+    clock = Fraction(stream["time_base"]) * rate
+    cursor = 0
+    for frame in plate.get("frames", []):
+        if frame["media_type"] == "audio":
+            if frame.get("pts", -1) * clock != cursor:
+                raise ValueError("Plate audio range has a gap or does not start at zero.")
+            cursor += frame.get("nb_samples", 0)
+    length = round(Fraction(len(report["frames"]), FPS) * rate)
+    if int(stream["sample_rate"]) != rate or cursor != length:
+        raise ValueError("Plate audio range does not match the requested trim.")
+
+
+def validate(source, plate, mapping, options):
+    report, _, _ = conform_plan(source, options)
+    with open(mapping, encoding="utf-8") as file:
+        if json.load(file) != report:
+            raise ValueError("Plate frame map does not match the source and requested trim.")
+    decoded = probe_media(
+        plate,
+        [
+            "-show_frames",
+            "-show_entries",
+            "stream=codec_type,time_base,duration_ts,sample_aspect_ratio,sample_rate:"
+            "frame=media_type,pts,width,height,nb_samples",
+        ],
+    )
+    validate_video(decoded, report)
+    validate_audio(decoded, report)
 
 
 if __name__ == "__main__":
     try:
         cv.setNumThreads(2)
-        conform(sys.argv[1], Path(sys.argv[2]), json.loads(sys.argv[3]))
+        if sys.argv[1] == "--validate":
+            validate(*sys.argv[2:5], json.loads(sys.argv[5]))
+        else:
+            conform(sys.argv[1], Path(sys.argv[2]), json.loads(sys.argv[3]))
     except subprocess.CalledProcessError as error:
         print(error.stderr.decode().strip() or "Could not probe the source.")
     except (ValueError, OSError, cv.error) as error:

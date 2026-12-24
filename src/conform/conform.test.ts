@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { runShotCommand } from "../shot/cli.ts";
 import { probeCommand } from "../subprocess.ts";
@@ -394,3 +394,109 @@ test("cancels an active prepare after its track goes offline", async () => {
     }
   });
 }, 30_000);
+
+test("a full second of Matroska accepts 24 output frames but rejects a 25th", async () => {
+  await withTake("geometry", async (dir) => {
+    await ffmpeg([
+      "-f",
+      "lavfi",
+      "-i",
+      "color=gray:s=160x96:r=24:d=1",
+      "-c:v",
+      "libx264",
+      join(dir, "second.mkv"),
+    ]);
+    const manifest = (frameCount: number) =>
+      Bun.write(
+        join(dir, "shot.json"),
+        JSON.stringify({
+          version: 1,
+          source: "second.mkv",
+          conform: { startSeconds: 0, frameCount },
+        }),
+      );
+    await manifest(24);
+    const result = await prepare(dir);
+    expect(await decode(join(dirname(result), "plate.mov"), true)).toHaveLength(24 * frameBytes);
+    await manifest(25);
+    await expect(prepare(dir)).rejects.toThrow(/trim extends beyond/i);
+  });
+}, 30_000);
+
+test("normalizes the corners of a translated MOV quarter-turn", async () => {
+  await withTake("geometry", async (dir) => {
+    const file = join(dir, "take.mov");
+    const bytes = Buffer.from(await Bun.file(file).bytes());
+    const matrix = Buffer.alloc(36);
+    [0, -65536, 0, 65536, 0, 0, 0, 0, 1 << 30].forEach((value, i) =>
+      matrix.writeInt32BE(value, 4 * i),
+    );
+    const off = bytes.indexOf(matrix);
+    expect(off).toBeGreaterThan(0);
+    const trackWidth = bytes.readInt32BE(off + 36);
+    expect(trackWidth).toBe(width * 65536);
+    bytes.writeInt32BE(trackWidth, off + 28);
+    await Bun.write(file, bytes);
+    await writeShot(dir, { startSeconds: 0, frameCount: 1 });
+    const result = await prepare(dir);
+    const plate = await decode(join(dirname(result), "plate.mov"), true);
+    expect(plate).toHaveLength(96 * 240);
+    expect(plate[220 * 96 + 10]).toBeGreaterThan(190);
+    expect(
+      [plate[20 * 96 + 10], plate[20 * 96 + 85], plate[220 * 96 + 85]].every((p) => p! < 50),
+    ).toBe(true);
+    bytes.writeInt32BE(trackWidth + 65536, off + 28);
+    await Bun.write(file, bytes);
+    await writeShot(dir, { startSeconds: 0, frameCount: 1 });
+    await expect(prepare(dir)).rejects.toThrow(/only unmirrored right-angle/i);
+  });
+}, 30_000);
+
+test.each([
+  ["count", "-frames:v 1", /frame count/i],
+  ["cadence", "-itsscale 2", /cadence/i],
+  ["geometry", "-vf crop=100:80 -c:v libx264", /geometry/i],
+  ["audio", "-af atrim=end_sample=1000 -c:a pcm_s24le", /audio range/i],
+  ["map", "", /frame map/i],
+] as const)(
+  "does not publish a staged plate with wrong %s",
+  async (kind, filter, error) => {
+    await withTake("24", async (dir) => {
+      await writeShot(dir, { startSeconds: 0, frameCount: 4 });
+      const uv = Bun.which("uv")!;
+      const wrapper = join(dir, "uv");
+      await Bun.write(
+        wrapper,
+        `#!/usr/bin/env bash
+set -euo pipefail
+"$REAL_UV" "$@"
+stage="\${@: -2:1}"
+if [[ "$stage" != /proc/*/fd/* || ! -f "$stage/result.json" ]]; then exit 0; fi
+${
+  kind === "map"
+    ? `jq '.frames[1].sourcePts += 1' "$stage/result.json" > "$stage/bad.json"
+mv "$stage/bad.json" "$stage/result.json"`
+    : `ffmpeg -v error ${kind === "cadence" ? filter : ""} -i "$stage/plate.mov" -map 0 -c copy ${kind === "cadence" ? "" : filter} "$stage/bad.mov"
+mv "$stage/bad.mov" "$stage/plate.mov"`
+}
+`,
+      );
+      await chmod(wrapper, 0o700);
+      const child = Bun.spawn(
+        [process.execPath, join(import.meta.dir, "../shot/cli.ts"), "run", dir, "prepare"],
+        {
+          env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, REAL_UV: uv },
+          stderr: "pipe",
+          stdout: "ignore",
+        },
+      );
+      const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+      expect(code).not.toBe(0);
+      expect(stderr).toMatch(error);
+      expect(await runShotCommand(["status", dir])).toMatchObject({
+        stages: { prepare: { state: "pending" } },
+      });
+    });
+  },
+  30_000,
+);
