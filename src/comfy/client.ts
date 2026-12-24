@@ -32,7 +32,10 @@ const saveOutput = z.object({
 });
 
 export type NodeSchemas = z.infer<typeof objectInfo>;
-type Graph = Record<string, { class_type: string; inputs: Record<string, unknown> }>;
+export type Graph = Record<
+  string,
+  { class_type: string; inputs: Record<string, unknown>; _meta?: { title: string } }
+>;
 
 const autogrow = z.object({
   template: z.object({
@@ -78,7 +81,13 @@ function connectionType(nodes: NodeSchemas, graph: Graph, link: unknown[]) {
   if (node) return nodes[node.class_type]?.output?.[index];
 }
 
-/** Lists missing classes and inputs and incompatible connections in a prompt graph. */
+function unsetInputs(schema: NodeSchemas[string], inputs: Graph[string]["inputs"]) {
+  return Object.entries(schema.input.required ?? {})
+    .filter(([name, [kind]]) => kind !== "COMFY_AUTOGROW_V3" && !Object.hasOwn(inputs, name))
+    .map(([name]) => name);
+}
+
+/** Lists missing classes, missing or unset inputs, and incompatible connections in a prompt graph. */
 export function graphIssues(nodes: NodeSchemas, graph: Graph) {
   const issues = new Set<string>();
   for (const { class_type: type, inputs } of Object.values(graph)) {
@@ -86,6 +95,9 @@ export function graphIssues(nodes: NodeSchemas, graph: Graph) {
     if (!Object.hasOwn(nodes, type) || !schema) {
       issues.add(`Missing node class: ${type}`);
       continue;
+    }
+    for (const name of unsetInputs(schema, inputs)) {
+      issues.add(`Missing required input ${type}.${name}`);
     }
     for (const [input, value] of Object.entries(inputs)) {
       const field = schemaInput(schema, input);

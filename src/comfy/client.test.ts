@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { comfyClient } from "./client.ts";
+import { comfyClient, graphIssues } from "./client.ts";
 
 const nodes = {
   LoadImage: {
@@ -8,6 +8,12 @@ const nodes = {
   },
   SaveImage: { input: { required: { images: ["IMAGE"], filename_prefix: ["STRING"] } } },
 };
+
+test("graph validation names an unset required input", () => {
+  expect(graphIssues(nodes, { save: { class_type: "SaveImage", inputs: {} } })).toContain(
+    "Missing required input SaveImage.images",
+  );
+});
 
 const otherOutput = {
   status: { status_str: "success", completed: true },

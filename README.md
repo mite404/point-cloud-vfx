@@ -190,9 +190,57 @@ Baku and Blender. After an upgrade, run `bun run snapshot:baku` and review the d
 
 [Baku]: https://github.com/anomalyco/baku
 
-## Check the ComfyUI graph
+## Dry-run a Meridian shot
 
-Run the static probe from the repository root.
+Save these settings as `meridian.json`. Use the shot's intended width and height. Meridian
+selects the nearest target canvas by log aspect ratio and reports the matched condition canvas
+for the two prepared clips. The dry run does not resize or retime them.
+
+```json
+{
+  "width": 1920,
+  "height": 1080,
+  "frames": 73,
+  "seed": 1234,
+  "plate": "take-a/cond_source.mp4",
+  "guide": "take-a/cond_render.mp4",
+  "inputDir": "/absolute/path/to/ComfyUI/input",
+  "assetsDir": "/absolute/path/to/Meridian/assets",
+  "outputPrefix": "take-a/native"
+}
+```
+
+Point `inputDir` and `assetsDir` at directories accessible to both the CLI and ComfyUI.
+`plate` and `guide` are distinct files relative to ComfyUI's input directory. Use 73, 90, 107,
+124, 141, 158, 175 or 243 frames and supply the matching `fixed_embed_<frames>.pt` in `assetsDir`.
+The command checks file presence and readability. It does not inspect the video or embedding
+contents. Use a relative `outputPrefix` under the ComfyUI output directory.
+
+```sh
+bun run meridian meridian.json shots/take-a/meridian-dry-run
+```
+
+The command creates a new directory with the exact API `graph.json` and a `recipe.json` listing
+inputs, sizes, frame count and outputs. Open `graph.json` directly in the ComfyUI editor. The PNG
+and MP4 branches both use the decoded images, so the PNGs do not pass through movie compression.
+The dry run never submits a job, changes the shot runner or loads weights.
+
+Without `COMFYUI_URL`, validation uses the [node schema snapshot][meridian-schema]. It verifies
+wiring against the official graph without claiming the server has the models. With a loopback
+`COMFYUI_URL` set, the command also refuses missing installed nodes and unavailable menu choices,
+including model and video filenames. Run preflight separately for permissions and VRAM. On the
+stock orb, `MeridianFrozenPrompt` is absent. The editor opens the API graph but cannot restore
+that node's two outgoing links until the node is installed. Reopen the original API JSON after
+installation rather than saving over it from the incomplete canvas.
+
+[meridian-schema]: src/comfy/meridian-object-info.json
+
+The snapshot records the input and output signatures from ComfyUI 0.50.0 `/object_info`, without
+local file inventories or display metadata. The `MeridianFrozenPrompt` entry comes from
+`comfyui/meridian_embed.py` in the pinned [Meridian] source. Set `COMFYUI_URL` when running
+`bun test src/comfy/meridian.test.ts` to compare the installed entries with the snapshot.
+
+The earlier static probe remains available as an upscale experiment:
 
 ```sh
 uv run python experiments/meridian/graph_probe.py

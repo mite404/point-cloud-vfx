@@ -1,0 +1,16 @@
+{
+  "CLIPLoader": {"input": {"required": {"clip_name": ["COMBO"], "type": ["COMBO"]}, "optional": {"device": ["COMBO"]}}, "output": ["CLIP"]},
+  "CreateVideo": {"input": {"required": {"images": ["IMAGE"], "fps": ["FLOAT"]}, "optional": {"audio": ["AUDIO"], "bit_depth": ["COMBO"], "color_space": ["COMBO"], "chroma_subsampling": ["COMBO"], "codec": ["COMBO"]}}, "output": ["VIDEO"]},
+  "GetVideoComponents": {"input": {"required": {"video": ["VIDEO"]}}, "output": ["IMAGE", "AUDIO", "FLOAT", "COMBO", "COMBO"]},
+  "KSampler": {"input": {"required": {"model": ["MODEL"], "seed": ["INT"], "steps": ["INT"], "cfg": ["FLOAT"], "sampler_name": ["COMBO"], "scheduler": ["COMBO"], "positive": ["CONDITIONING"], "negative": ["CONDITIONING"], "latent_image": ["LATENT"], "denoise": ["FLOAT"]}}, "output": ["LATENT"]},
+  "LoadVideo": {"input": {"required": {"file": ["COMBO"]}}, "output": ["VIDEO"]},
+  "LoraLoaderModelOnly": {"input": {"required": {"model": ["MODEL"], "lora_name": ["COMBO"], "strength_model": ["FLOAT"]}}, "output": ["MODEL"]},
+  "MeridianFrozenPrompt": {"input": {"required": {"conditioning": ["CONDITIONING"], "latent": ["LATENT"], "assets_dir": ["STRING"]}}, "output": ["CONDITIONING"]},
+  "MiniMaxH3ReferenceToVideo": {"input": {"required": {"clip": ["CLIP"], "prompt": ["STRING"], "width": ["INT"], "height": ["INT"], "length": ["INT"], "ref_image_size": ["COMBO"]}, "optional": {"vae": ["VAE"], "audio_vae": ["VAE"], "ref_images": ["COMFY_AUTOGROW_V3", {"template": {"prefix": "ref_image_", "min": 0, "max": 9, "input": {"required": {"ref_image": ["IMAGE"]}}}}], "ref_videos": ["COMFY_AUTOGROW_V3", {"template": {"prefix": "ref_video_", "min": 0, "max": 3, "input": {"required": {"ref_video": ["IMAGE"]}}}}], "ref_video_audios": ["COMFY_AUTOGROW_V3", {"template": {"prefix": "ref_video_audio_", "min": 0, "max": 3, "input": {"required": {"ref_video_audio": ["AUDIO"]}}}}], "ref_audios": ["COMFY_AUTOGROW_V3", {"template": {"prefix": "ref_audio_", "min": 0, "max": 3, "input": {"required": {"ref_audio": ["AUDIO"]}}}}]}}, "output": ["CONDITIONING", "LATENT"]},
+  "MiniMaxH3SigmaShift": {"input": {"required": {"model": ["MODEL"], "shift_video": ["FLOAT"], "shift_audio": ["FLOAT"]}}, "output": ["MODEL"]},
+  "SaveImage": {"input": {"required": {"images": ["IMAGE"], "filename_prefix": ["STRING"]}}, "output": ["IMAGE"]},
+  "SaveVideo": {"input": {"required": {"video": ["VIDEO"], "filename_prefix": ["STRING"], "format": ["COMFY_DYNAMICCOMBO_V3"]}, "optional": {"codec": ["COMFY_DYNAMICCOMBO_V3"]}}, "output": ["VIDEO"]},
+  "UNETLoader": {"input": {"required": {"unet_name": ["COMBO"], "weight_dtype": ["COMBO"]}}, "output": ["MODEL"]},
+  "VAEDecode": {"input": {"required": {"samples": ["LATENT"], "vae": ["VAE"]}}, "output": ["IMAGE"]},
+  "VAELoader": {"input": {"required": {"vae_name": ["COMBO"]}}, "output": ["VAE"]}
+}
