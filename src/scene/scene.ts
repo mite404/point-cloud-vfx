@@ -1,0 +1,74 @@
+import { constants } from "node:fs";
+import { copyFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import { bakuSession } from "../baku/cli.ts";
+import { probeCommand } from "../subprocess.ts";
+import { build } from "./build.ts";
+
+const vector = z.tuple([z.number(), z.number(), z.number()]);
+
+/** Optional measured distance and ground plane, expressed in the input solve's coordinates. */
+export const sceneOptions = z.strictObject({
+  distance: z
+    .strictObject({ fromPoint: vector, toPoint: vector, metres: z.number().positive() })
+    .optional(),
+  ground: z.strictObject({ origin: vector, normal: vector }).optional(),
+});
+
+/** Builds a portable Blender bundle from a private snapshot of verified inputs. @throws On invalid inputs or failed save. */
+export async function runScene(
+  root: string,
+  destination: string,
+  count: number,
+  options?: z.infer<typeof sceneOptions>,
+) {
+  const args = ["python", "-B", "-m", "src.scene.inputs", root, JSON.stringify(options ?? {})];
+  const bytes = await probeCommand(
+    ["uv", "run", "--locked", "--offline", "--directory", join(import.meta.dir, "../.."), ...args],
+    30_000,
+  );
+  const input: unknown = JSON.parse(new TextDecoder().decode(bytes));
+  const problem = z.object({ error: z.string() }).safeParse(input);
+  if (problem.success) throw new Error(`Scene: ${problem.data.error}`);
+  const description = z
+    .looseObject({
+      plate: z.object({ width: z.int().min(4), height: z.int().min(4) }),
+      frameCount: z.literal(count),
+      fps: z.literal(24),
+      scale: z.object({
+        units: z.enum(["metres", "relative"]),
+        metresPerUnit: z.number().optional(),
+      }),
+      geometry: z.string().nullable(),
+      setCount: z.int().nonnegative(),
+      subjectCounts: z.array(z.int().nonnegative()).length(count),
+    })
+    .parse(input);
+  const path = join(root, "camera.blend");
+  const call = bakuSession(`scene-${crypto.randomUUID()}`);
+  try {
+    const reply = await call("script_run", {
+      code: build,
+      root,
+      params: { ...description, clip: join(root, "plate.mov") },
+      offline_assets: true,
+      no_default_extensions: true,
+      timeout_ms: 300_000,
+      post: { save: path },
+    });
+    z.object({
+      result: z.literal(true),
+      post: z.object({ save: z.object({ path: z.literal(path) }) }),
+    }).parse(reply);
+  } finally {
+    await call("session_shutdown", {}).catch(() => {});
+  }
+  await copyFile(path, join(destination, "camera.blend"), constants.COPYFILE_EXCL);
+  await copyFile(join(root, "plate.mov"), join(destination, "plate.mov"), constants.COPYFILE_EXCL);
+  const { plate, frameCount, fps, scale, geometry, setCount, subjectCounts } = description;
+  const record = { version: 1, plate, frameCount, fps, scale, geometry, setCount, subjectCounts };
+  await writeFile(join(destination, "result.json"), `${JSON.stringify(record, null, 2)}\n`, {
+    flag: "wx",
+  });
+}
