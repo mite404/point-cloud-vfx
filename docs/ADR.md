@@ -1,0 +1,68 @@
+# Architecture decisions
+
+The first entries come from the [setup thread][setup] and the PRD it implements.
+
+## Build the pipeline in seven stages
+
+- Decision: Vista4D reconstructs, Blender directs, Meridian with H3 generates, then we finish.
+- Why: The editable cloud controls motion and the source clip supplies appearance.
+- Consequence: Each stage leaves output the editor can inspect. The PRD sets the order.
+- Status: Accepted. Nothing after the Blender scene is built for real footage.
+
+## Let scripts use only named Blender operations
+
+- Decision: Scripts reach Blender through Zod-checked Baku operations in Psychoscript.
+- Why: An agent must not change the solved camera, overwrite files or run other code.
+- Consequence: Each new script capability needs a new operation in the contract.
+- Status: Accepted and built.
+
+## Run each shot as a resumable local command
+
+- Decision: `bun run shot` runs hash-checked stages, with no new editor UI.
+- Why: A stopped or edited shot must resume without repeating valid or paid work.
+- Consequence: Paid approval binds to one input hash and a cost ceiling.
+- Status: Accepted and built. Paid dispatch is still a fixture.
+
+## Require approval for models and spending
+
+- Decision: No weights, uploads or paid compute without the owner's recorded approval.
+- Why: The H3 licence excludes the US, EU, UK and South Korea, including outputs.
+- Consequence: Preflight blocks unapproved models and the solve runs with no network.
+- Status: Accepted. Paid or client use and where H3 would run are unanswered.
+
+## Build without a GPU first
+
+- Decision: Stand in for depth, masks and generation until real model runs are approved.
+- Why: The owner wants the pieces built without renting a GPU or rendering on a MacBook.
+- Consequence: Output that uses a stand-in is a preview and cannot pass release.
+- Status: Accepted.
+
+## Keep the source frame
+
+- Decision: Plate, scene, guide and master use the source's size and shape, with square pixels.
+- Why: The owner asked every tool to match the original video's frame settings.
+- Consequence: Replaces the fixed 1920x1080 export. The point cloud is never trimmed.
+- Status: Accepted. Trimming or padding to fit Meridian's default canvases has no explicit approval.
+
+## Refuse a changing focal ratio
+
+- Decision: Reject a camera solve whose fx/fy ratio changes during the shot.
+- Why: Blender cannot animate pixel shape, and the solver keeps the ratio constant.
+- Consequence: Zoom and lens shift still animate. A changing ratio stops the scene build.
+- Status: Accepted and built.
+
+## Pin one toolchain
+
+- Decision: Bun 1.5, Node 26.15.1, Python 3.13 with uv and Ruff.
+- Why: Blender 5.3 embeds Python 3.13 and `bpy` accepts no other version.
+- Consequence: A Blender upgrade can force a Python upgrade.
+- Status: Accepted.
+
+## Deliver tickets through the software factory
+
+- Decision: One worker and a cold review build each ticket, which lands by PR after green CI.
+- Why: The owner asked for autonomous delivery of all seven stages.
+- Consequence: Factory PRs fast-forward `main`. Existing holds and ask-first warnings still apply.
+- Status: Accepted. The PR step is the owner's answer as relayed from the factory thread.
+
+[setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

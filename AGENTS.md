@@ -11,6 +11,9 @@
   `.factory-tickets.json` and its ticket files in `docs/feats/`. It runs one worker, then a cold
   review.
 - Ship by committing to `main` and pushing. No pull request is needed.
+- Log each major architectural decision in [docs/ADR.md](docs/ADR.md) as part of the change that
+  makes it. An entry is a heading and four lines: decision, why, consequence and status. When a
+  decision is replaced, mark the old entry superseded. Keep one log until it is hard to navigate.
 - Never download model weights, upload footage or start paid compute without the owner's approval.
 
 ## GitHub follow-ups in Amp
