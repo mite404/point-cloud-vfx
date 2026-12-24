@@ -403,5 +403,23 @@
       "Keep results apart",
       "Record the pass"
     ]
+  },
+  {
+    "id": "F024-vista4d-trial",
+    "brief": "Implement docs/feats/generate/F024-vista4d-trial.md. Work test first: commit no behaviour whose test you did not see fail. Read the code merged by earlier tickets before designing. Never download model weights.",
+    "after": [
+      "F012-guide-passes"
+    ],
+    "size": "medium",
+    "risky": false,
+    "outcome": "A 49-frame shot writes Vista4D's input folder and the exact command for a rented GPU",
+    "steps": [
+      "Require 49 frames",
+      "Pad without cropping",
+      "Write the input folder",
+      "Convert the camera",
+      "Refuse an edited scene",
+      "Write the recipe"
+    ]
   }
 ]
