@@ -45,7 +45,7 @@ const stages = {
   solve: { deps: ["prepare"], files: [], costCents: 0 },
   masks: { deps: ["solve"], files: [], costCents: 0 },
   cloud: { deps: ["prepare", "solve", "masks"], files: [], costCents: 0 },
-  scene: { deps: ["prepare", "solve", "cloud"], files: [], costCents: 0 },
+  scene: { deps: ["prepare", "solve", "masks", "cloud"], files: [], costCents: 0 },
   guide: { deps: ["scene"], files: ["camera.blend"], costCents: 0 },
   generation: { deps: ["guide"], files: [], costCents: 800 },
   finish: { deps: ["generation"], files: ["grade.json"], costCents: 0 },
@@ -122,7 +122,7 @@ const assessmentVersion = 4;
 const conformVersion = 1;
 const masksVersion = 1;
 const cloudVersion = 1;
-const sceneVersion = 3;
+const sceneVersion = 4;
 const matteFolder = "mattes";
 const maskShape = z.object({
   frameCount: z.int().positive(),
@@ -861,6 +861,13 @@ async function writeSceneOutput(
           [artifact, "solve.json"],
           ["cameras.npz", "cameras.npz"],
         ],
+      ],
+      [
+        "masks",
+        Array.from({ length: count }, (_, i) => {
+          const name = `subject/${String(i).padStart(5, "0")}.png`;
+          return [name, name] as const;
+        }),
       ],
       [
         "cloud",
