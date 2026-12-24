@@ -1,5 +1,6 @@
 import json
 import sys
+from os import fstat
 from pathlib import Path
 
 import cv2
@@ -12,12 +13,21 @@ PNG_HEADER = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
 def mask_at(path, name, width, height):
     if not path.is_file():
         raise ValueError(f"Missing mask: {name}")
-    data = path.read_bytes()
-    # IMREAD_UNCHANGED alone accepts palette PNGs and non-PNG formats.
-    if not data.startswith(PNG_HEADER) or data[24:26] != b"\x08\x00":
-        raise ValueError(f"{name}: expected an 8-bit grayscale PNG")
-    if data[16:24] != width.to_bytes(4, "big") + height.to_bytes(4, "big"):
-        raise ValueError(f"{name}: expected {width}x{height} pixels")
+    with path.open("rb") as source:
+        size = fstat(source.fileno()).st_size
+        if size > byte_limit:
+            raise ValueError(f"{name}: exceeds the encoded size limit of {byte_limit} bytes")
+        header = source.read(33)
+        # IMREAD_UNCHANGED alone accepts palette PNGs and non-PNG formats.
+        if len(header) != 33 or not header.startswith(PNG_HEADER) or header[24:26] != b"\x08\x00":
+            raise ValueError(f"{name}: expected an 8-bit grayscale PNG")
+        if header[16:24] != width.to_bytes(4, "big") + height.to_bytes(4, "big"):
+            raise ValueError(f"{name}: expected {width}x{height} pixels")
+        if size < len(header):
+            raise ValueError(f"{name}: changed while reading")
+        data = header + source.read(size - len(header) + 1)
+        if len(data) != size:
+            raise ValueError(f"{name}: changed while reading")
     image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
     if image is None or image.shape != (height, width) or image.dtype != np.uint8:
         raise ValueError(f"{name}: expected a readable 8-bit grayscale PNG")
@@ -98,9 +108,9 @@ def compose(stage, plate, count, width, height, generation):
     (stage / "result.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
-mode, directory, plate, count, width, height, metadata = sys.argv[1:]
+mode, directory, plate, count, width, height, limit, metadata = sys.argv[1:]
 stage = Path(directory)
-width, height = int(width), int(height)
+width, height, byte_limit = int(width), int(height), int(limit)
 try:
     if mode == "validate":
         for kind in KINDS:

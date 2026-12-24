@@ -25,6 +25,11 @@ export function matteNames(count: number) {
 
 type Shape = { count: number; width: number; height: number };
 
+/** Caps encoded grayscale PNG bytes with room for PNG filters and metadata. */
+export function matteByteLimit({ width, height }: Pick<Shape, "width" | "height">) {
+  return 2 * width * height + 64 * 1024;
+}
+
 /** Validates artist snapshots or composites the final masks and overlays. @throws On invalid input or output failure. */
 export async function processMasks(
   mode: "validate" | "compose",
@@ -49,6 +54,7 @@ export async function processMasks(
       String(count),
       String(width),
       String(height),
+      String(matteByteLimit({ width, height })),
       JSON.stringify(generation),
     ],
     300_000,

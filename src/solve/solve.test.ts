@@ -285,6 +285,16 @@ test(
         frames: [{ subject: "artist", sky: "artist" }, {}, {}],
       });
       const out = dirname(reportPath);
+      for (const layer of ["subject", "sky", "overlays"]) {
+        const extra = join(out, layer, "00003.png");
+        await copyFile(join(out, layer, "00000.png"), extra);
+        const extraFrame = (await shot(dir, {}, "status")).stages;
+        expect(extraFrame.masks.state).toBe("stale");
+        expect(extraFrame.guide.state).toBe("stale");
+        expect(extraFrame.solve).toEqual(solve.stages.solve);
+        await rm(extra);
+        expect((await shot(dir, {}, "status")).stages.masks.state).toBe("verified");
+      }
       const pixels = Bun.spawnSync([
         python,
         "-c",
@@ -422,6 +432,18 @@ test(
       await artistMattes(dir);
       const folder = join(dir, "mattes/subject");
       const original = await Bun.file(join(folder, "00001.png")).bytes();
+      const oversized = join(folder, "00001.png");
+      const padded = new Uint8Array(100_000);
+      padded.set(original);
+      await writeFile(oversized, padded);
+      const [oversizedCode, , oversizedError] = await start(dir, {}, "run", "masks").result;
+      expect(oversizedCode).toBe(1);
+      expect(oversizedError).toMatch(/mattes\/subject\/00001\.png.*encoded size limit/i);
+      const rejected = await shot(dir, {}, "status");
+      expect(rejected.stages.masks).toMatchObject({ state: "pending" });
+      expect(rejected.stages.masks.output).toBeUndefined();
+      expect(await Bun.file(oversized).bytes()).toEqual(padded);
+      await writeFile(oversized, original);
       const invalid = [
         ["00003.png", original, /unknown.*mattes\/subject\/00003\.png/i],
         ["00001.png", "broken image", /mattes\/subject\/00001\.png.*8-bit grayscale PNG/i],

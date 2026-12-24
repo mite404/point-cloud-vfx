@@ -287,7 +287,8 @@ With a verified solve, put artist mattes in `mattes/subject/` and `mattes/sky/` 
 directory. Name them after the zero-based output frame, such as `00000.png`. Use 8-bit grayscale
 PNG at the prepared plate's exact size. Values from 0 to 127 leave a pixel unselected; 128 to 255
 select it. A black matte explicitly selects nothing. Each file replaces one layer on one frame.
-The runner never writes to `mattes/`.
+Each encoded PNG may use at most two bytes per plate pixel plus 64 KiB. If a file exceeds the
+limit, re-export it without extra metadata. The runner never writes to `mattes/`.
 
 ```sh
 bun run shot run shots/take-a masks

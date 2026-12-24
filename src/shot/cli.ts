@@ -14,7 +14,14 @@ import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
 import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
-import { isMatteName, maskOptions, matteKinds, matteNames, processMasks } from "../masks/masks.ts";
+import {
+  isMatteName,
+  maskOptions,
+  matteByteLimit,
+  matteKinds,
+  matteNames,
+  processMasks,
+} from "../masks/masks.ts";
 import {
   hashCheckpoint,
   runSam3,
@@ -130,6 +137,7 @@ const message = (error: unknown) =>
 const fdPath = (file: FileHandle, pid: number | "self" = "self") => `/proc/${pid}/fd/${file.fd}`;
 const outputDir = (stage: Stage, id: string) => `${stage}-${id}`;
 const outputPath = (stage: Stage, id: string) => `${managed}/${outputDir(stage, id)}/${artifact}`;
+const matteOutputs = [...matteKinds, "overlays"];
 function artifactNames(stage: Stage, conform: Manifest["conform"]) {
   if (stage === "assess") return [artifact, contactSheet];
   if (!conform) return [artifact];
@@ -137,7 +145,7 @@ function artifactNames(stage: Stage, conform: Manifest["conform"]) {
   if (stage === "masks")
     return [
       artifact,
-      ...[...matteKinds, "overlays"].flatMap((kind) =>
+      ...matteOutputs.flatMap((kind) =>
         matteNames(conform.frameCount).map((name) => `${kind}/${name}`),
       ),
     ];
@@ -238,10 +246,7 @@ async function verifiedFile(dir: string, stage: Stage, manifest: Manifest) {
     if (!depths || (await readdir(fdPath(depths))).length !== manifest.conform.frameCount)
       return false;
   }
-  return (
-    (await outputHash(fdPath(output), artifactNames(stage, manifest.conform))) ===
-    verified.outputHash
-  );
+  return (await stageOutputHash(fdPath(output), stage, manifest.conform)) === verified.outputHash;
 }
 
 async function inspectSource(dir: string, manifest: Manifest) {
@@ -289,11 +294,29 @@ async function inspectConformInputs(
   };
 }
 
-async function matteLayer(dir: string, folder: string, count: number, snapshot?: string) {
+type MatteSnapshot = { dir: string; byteLimit: number };
+
+async function snapshotMatte(file: FileHandle, path: string, { dir, byteLimit }: MatteSnapshot) {
+  const tooLarge = () => new Error(`${path}: exceeds the encoded size limit of ${byteLimit} bytes`);
+  if ((await file.stat()).size > byteLimit) throw tooLarge();
+  await using output = await open(join(dir, path), "wx", 0o600);
+  const hash = new Bun.CryptoHasher("sha256");
+  let size = 0;
+  for await (const bytes of file.createReadStream({ autoClose: false, start: 0 })) {
+    size += bytes.length;
+    if (size > byteLimit) throw tooLarge();
+    await output.writeFile(bytes);
+    hash.update(bytes);
+  }
+  await output.sync();
+  return hash.digest("hex");
+}
+
+async function matteLayer(dir: string, folder: string, count: number, snapshot?: MatteSnapshot) {
   await using opened = await checked(dir, folder, true);
   const inputs: [string, string][] = [];
   if (!opened) return inputs;
-  if (snapshot) await mkdir(join(snapshot, folder), { recursive: true, mode: 0o700 });
+  if (snapshot) await mkdir(join(snapshot.dir, folder), { recursive: true, mode: 0o700 });
   for (const name of (await readdir(fdPath(opened))).sort()) {
     const path = `${folder}/${name}`;
     if (!isMatteName(name, count)) throw new Error(`Unknown mask filename or frame: ${path}`);
@@ -301,18 +324,15 @@ async function matteLayer(dir: string, folder: string, count: number, snapshot?:
       throw new Error(`${path}: ${message(error)}`, { cause: error });
     });
     if (!file) throw new Error(`Missing mask: ${path}`);
-    if (!snapshot) {
-      inputs.push([name, await fileHash(file)]);
-      continue;
-    }
-    const bytes = await file.readFile();
-    await writeNew(join(snapshot, path), bytes);
-    inputs.push([name, digest(bytes)]);
+    inputs.push([
+      name,
+      snapshot ? await snapshotMatte(file, path, snapshot) : await fileHash(file),
+    ]);
   }
   return inputs;
 }
 
-async function matteInputs(dir: string, count: number, snapshot?: string) {
+async function matteInputs(dir: string, count: number, snapshot?: MatteSnapshot) {
   const layers = [];
   for (const kind of matteKinds) {
     layers.push({
@@ -527,8 +547,25 @@ async function outputHash(candidate: string, files: string[], sync = false) {
   return hashes && outputDigest(hashes);
 }
 
-async function verifyOutput(candidate: string, files: string[], expected: string) {
-  if ((await outputHash(candidate, files)) !== expected)
+async function stageOutputHash(candidate: string, stage: Stage, conform: Manifest["conform"]) {
+  if (stage === "masks" && conform) {
+    // The digest requires every expected file. The count rules out additional entries.
+    for (const kind of matteOutputs) {
+      await using sequence = await checked(candidate, kind, true);
+      if (!sequence || (await readdir(fdPath(sequence))).length !== conform.frameCount)
+        return undefined;
+    }
+  }
+  return outputHash(candidate, artifactNames(stage, conform));
+}
+
+async function verifyOutput(
+  candidate: string,
+  stage: Stage,
+  conform: Manifest["conform"],
+  expected: string,
+) {
+  if ((await stageOutputHash(candidate, stage, conform)) !== expected)
     throw new Error("Output validation failed.");
 }
 
@@ -722,7 +759,10 @@ async function writeMasksOutput(
   const { frameCount, plate: size } = maskShape.parse(JSON.parse(await record.readFile("utf8")));
   if (frameCount !== count) throw new Error("Solve and masks frame counts do not match.");
   const shape = { count, ...size };
-  const layers = await matteInputs(dir, count, candidate);
+  const layers = await matteInputs(dir, count, {
+    dir: candidate,
+    byteLimit: matteByteLimit(shape),
+  });
   if (masksHash(solve.outputHash, manifest, layers) !== inputHash) {
     throw new ShotStop(
       "blocked",
@@ -803,7 +843,7 @@ async function publishStage(
   );
   if (process.env.SHOT_FIXTURE_DELAY === stage) await Bun.sleep(1000);
   await checkCancellation(work, id);
-  await verifyOutput(candidate, files, expected);
+  await verifyOutput(candidate, stage, manifest.conform, expected);
   if ((await realpath(work)) !== join(await realpath(fdPath(root)), managed)) {
     throw new Error("Shot output directory moved during the run.");
   }
@@ -819,7 +859,7 @@ async function publishStage(
   await staging.sync();
   await rename(temp, destination);
   await checkDirectoryEntry(destination, staging);
-  await verifyOutput(candidate, files, expected);
+  await verifyOutput(candidate, stage, manifest.conform, expected);
   await outputs.sync();
   manifest.verified[stage] = { id, inputHash, outputHash: expected, verifiedAt: now() };
   if (attempt) attempt.state = "succeeded";
