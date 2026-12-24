@@ -37,6 +37,8 @@ export const meridianSettings = z
     message: "Guide must be distinct from plate",
   });
 
+export type MeridianSettings = z.infer<typeof meridianSettings>;
+
 /** Projects the shared shot settings without interpreting runner-managed state. */
 export const shotConfig = z.object({
   version: z.literal(1),

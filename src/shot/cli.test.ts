@@ -156,6 +156,41 @@ test("authoring from shot.json binds a seed change to generation without dispatc
     expect((await shot(dir, "status")).attempts).toEqual([]);
   }));
 
+test.each(["input/plate.mov", "input/guide.mov", "assets/fixed_embed_73.pt"])(
+  "replacing %s under the same name needs a new approval, and a missing file cannot run",
+  (name) =>
+    withShot(async (dir) => {
+      const files = ["input/plate.mov", "input/guide.mov", "assets/fixed_embed_73.pt"];
+      for (const file of files) await Bun.write(join(dir, file), `first ${file}`);
+      const meridian = {
+        width: 1920,
+        height: 1080,
+        frames: 73,
+        seed: 42,
+        plate: "plate.mov",
+        guide: "guide.mov",
+        inputDir: join(dir, "input"),
+        assetsDir: join(dir, "assets"),
+        outputPrefix: "test/native",
+      };
+      await Bun.write(
+        join(dir, "shot.json"),
+        JSON.stringify({ version: 1, source: "take.mov", meridian }),
+      );
+      await approve(dir, 1600);
+      expect((await shot(dir, "run", "generation")).stages.generation.state).toBe("verified");
+      await Bun.write(join(dir, name), "other bytes");
+      expect((await shot(dir, "status")).stages.generation.state).toBe("stale");
+      await refused(dir, ["run", "generation"], /Stale approval/);
+      await rm(join(dir, name));
+      await approve(dir, 1600);
+      const { generation } = (await shot(dir, "plan", "generation")).stages;
+      expect(generation.inputError).toContain(name);
+      await refused(dir, ["run", "generation"], new RegExp(name));
+      expect((await shot(dir, "status")).attempts).toHaveLength(1);
+    }),
+);
+
 test("bare plan and run agree after a partial run, including approved generation", () =>
   withShot(async (dir) => {
     await shot(dir, "run", "guide");

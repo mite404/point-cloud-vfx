@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import official from "../../experiments/meridian/graph.json";
@@ -321,6 +321,35 @@ test("dry runs publish both files together without clobbering another output", a
     const retry = Bun.spawnSync([processExec, "src/comfy/meridian.ts", path, output], options);
     expect(retry.exitCode, retry.stderr.toString()).toBe(0);
     expect(await readdir(output)).toEqual(["graph.json", "recipe.json"]);
+  });
+});
+
+test("a dry run writes only inside its own shot", async () => {
+  await withShot(async (root, settings) => {
+    const take = join(root, "take-a");
+    const other = join(root, "take-b");
+    await mkdir(take);
+    await mkdir(other);
+    await symlink(other, join(take, "linked"));
+    const path = join(take, "shot.json");
+    await Bun.write(path, JSON.stringify({ version: 1, source: "take.mov", meridian: settings }));
+    await symlink(path, join(other, "shot.json"));
+    const dryRun = (manifest: string, output: string) =>
+      Bun.spawnSync([processExec, "src/comfy/meridian.ts", manifest, output], {
+        env: { ...Bun.env, COMFYUI_URL: "" },
+      });
+    for (const [manifest, output] of [
+      [path, join(other, "dry-run")],
+      [path, join(take, "linked/dry-run")],
+      [join(other, "shot.json"), join(other, "dry-run")],
+    ] as const) {
+      const refused = dryRun(manifest, output);
+      expect(refused.exitCode, output).toBe(1);
+      expect(refused.stderr.toString()).toContain("inside the shot directory");
+      expect(await readdir(other)).toEqual(["shot.json"]);
+    }
+    expect(dryRun(path, join(take, "dry-run")).exitCode).toBe(0);
+    expect(await readdir(join(take, "dry-run"))).toEqual(["graph.json", "recipe.json"]);
   });
 });
 

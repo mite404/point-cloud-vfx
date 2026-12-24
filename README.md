@@ -469,9 +469,13 @@ On glibc Linux and macOS, the command publishes a new directory only after writi
 API `graph.json` and a `recipe.json`. It refuses to replace an existing destination. The recipe lists
 inputs, sizes, frame count and outputs. Open `graph.json` directly in the ComfyUI editor. The PNG
 and MP4 branches both use the decoded images, so the PNGs do not pass through movie compression.
-The dry run never submits a job, edits `shot.json` or loads weights. The fixture runner includes
-the `meridian` settings in the generation input hash. Changing them invalidates generation and
-downstream results and requires a new spend approval. It leaves the guide and earlier stages intact.
+The output directory must be inside the shot's own directory. The dry run never submits a job, edits
+`shot.json` or loads weights.
+
+The generation input hash covers the `meridian` settings and the contents of the plate, guide and
+embedding files. Changing a setting, or replacing a file under the same name, invalidates generation
+and downstream results and requires a new spend approval. Generation cannot run while one of the
+files is missing. The guide and earlier stages stay intact.
 
 If you have an estimate from an approved route, add `generationEstimate` inside `meridian` with
 `route`, `amountMinor`, and a three-letter `currency` code. For example,

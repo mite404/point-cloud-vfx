@@ -16,6 +16,7 @@ import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
 import { cloudFiles, cloudOptions, cloudSettings, runCloud } from "../cloud/cloud.ts";
+import { checkMeridianInputs } from "../comfy/meridian.ts";
 import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
 import {
   isMatteName,
@@ -405,6 +406,21 @@ async function stageInputHash(
   return fixtureInputHash(dir, manifest, sourceHash, name, plan);
 }
 
+async function inspectMeridianInputs(settings: Manifest["meridian"]) {
+  if (!settings) return { inputs: [] };
+  try {
+    const hashes = [];
+    for (const path of await checkMeridianInputs(settings)) {
+      await using file = await open(path);
+      hashes.push(await fileHash(file));
+    }
+    return { inputs: [settings, hashes] };
+  } catch (error) {
+    const inputError = message(error);
+    return { inputs: [settings, inputError], inputError };
+  }
+}
+
 async function fixtureInputHash(
   dir: string,
   manifest: Manifest,
@@ -420,6 +436,9 @@ async function fixtureInputHash(
       return input ? await fileHash(input) : null;
     }),
   );
+  const { inputs: meridian, inputError } = await inspectMeridianInputs(
+    name === "generation" ? manifest.meridian : undefined,
+  );
   const inputHash = digest(
     JSON.stringify([
       name === "assess" ? assessmentVersion : fixtureVersion,
@@ -427,10 +446,10 @@ async function fixtureInputHash(
       deps.map((dep) => dependencyHash(dep, plan[dep])),
       inputs,
       ...(name === "assess" ? [manifest.assessmentOverrides ?? []] : []),
-      ...(name === "generation" && manifest.meridian ? [manifest.meridian] : []),
+      ...meridian,
     ]),
   );
-  return { inputHash };
+  return { inputHash, inputError };
 }
 
 async function inspect(dir: string, manifest: Manifest) {
@@ -508,7 +527,9 @@ async function checkStageInputs(
       "Stage dependencies lost verification. Use resume to rebuild them.",
     );
   }
-  if (latest[stage].inputError || latest[stage].inputHash !== inputHash) {
+  const { inputError } = latest[stage];
+  if (inputError) throw new ShotStop("blocked", inputError);
+  if (latest[stage].inputHash !== inputHash) {
     throw new ShotStop(
       "blocked",
       "Stage inputs changed during the run. Use resume with the current inputs.",

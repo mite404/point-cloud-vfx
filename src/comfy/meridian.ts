@@ -1,11 +1,11 @@
 import { dlopen } from "bun:ffi";
 import { constants } from "node:fs";
 import { access, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import official from "../../experiments/meridian/graph.json";
-import { meridianSettings, shotConfig } from "../shot/config.ts";
+import { meridianSettings, shotConfig, type MeridianSettings } from "../shot/config.ts";
 import { comfyClient, graphIssues, type Graph, type NodeSchemas } from "./client.ts";
 import snapshot from "./meridian-object-info.json";
 
@@ -39,18 +39,25 @@ const menu = z.union([
     .transform(([, { options }]) => options.map(({ key }) => key)),
 ]);
 
+const embeddingFile = (frames: number) => `fixed_embed_${frames}.pt`;
+
 function chooseCanvas(width: number, height: number) {
   const distance = ([w, h]: (typeof canvases)[number]) =>
     Math.abs(Math.log((w / h) * (height / width)));
   return canvases.reduce((best, row) => (distance(row) < distance(best) ? row : best));
 }
 
+function isInside(root: string, path: string) {
+  const location = relative(root, path);
+  return location !== ".." && !location.startsWith("../");
+}
+
 async function checkFile(root: string, filename: string) {
   const path = join(root, filename);
   try {
     const file = await stat(path);
-    const location = relative(await realpath(root), await realpath(path));
-    if (location === ".." || location.startsWith("../")) throw new Error("Outside input root");
+    if (!isInside(await realpath(root), await realpath(path)))
+      throw new Error("Outside input root");
     if (file.isFile() && file.size > 0) {
       await access(path, constants.R_OK);
       return file;
@@ -133,7 +140,7 @@ export function meridianGraph(settings: unknown) {
       inputDir: shot.inputDir,
       plate: shot.plate,
       guide: shot.guide,
-      embedding: join(shot.assetsDir, `fixed_embed_${shot.frames}.pt`),
+      embedding: join(shot.assetsDir, embeddingFile(shot.frames)),
       models: [
         graph.unet.inputs.unet_name,
         graph.teach.inputs.lora_name,
@@ -156,6 +163,23 @@ export function meridianGraph(settings: unknown) {
   return { graph, recipe };
 }
 
+/** Returns the plate, guide and embedding paths that the graph will read.
+ * @throws If one is missing or unreadable, or the guide is the plate's own file.
+ */
+export async function checkMeridianInputs(settings: MeridianSettings) {
+  const { inputDir, assetsDir, plate, guide } = settings;
+  const embedding = embeddingFile(settings.frames);
+  const [source, render] = await Promise.all([
+    checkFile(inputDir, plate),
+    checkFile(inputDir, guide),
+    checkFile(assetsDir, embedding),
+  ]);
+  if (source.dev === render.dev && source.ino === render.ino) {
+    throw new Error(`Guide points to the same file as plate: ${guide}`);
+  }
+  return [join(inputDir, plate), join(inputDir, guide), join(assetsDir, embedding)];
+}
+
 /** Checks exact wiring, node schemas and local inputs without executing the graph.
  * @throws If the graph, settings, schemas or local inputs do not match the shot.
  */
@@ -168,15 +192,7 @@ export async function checkMeridianGraph(settings: unknown, graph: Graph, nodes?
   ];
   if (issues.length) throw new Error(issues.join("; "));
 
-  const { inputDir, plate, guide } = recipe.inputs;
-  const [source, render] = await Promise.all([
-    checkFile(inputDir, plate),
-    checkFile(inputDir, guide),
-    checkFile(expected.froz.inputs.assets_dir, `fixed_embed_${recipe.frames}.pt`),
-  ]);
-  if (source.dev === render.dev && source.ino === render.ino) {
-    throw new Error(`Guide points to the same file as plate: ${guide}`);
-  }
+  await checkMeridianInputs(meridianSettings.parse(settings));
   return { ...recipe, checks: { schemas: nodes ? "live" : "snapshot" } };
 }
 
@@ -216,6 +232,11 @@ async function dryRun(args: string[]) {
   if (args.length !== 2 || !manifestPath || !destination) {
     throw new Error("Usage: bun run meridian <shot.json> <new-output-directory>");
   }
+  const requested = resolve(destination);
+  const parent = await realpath(dirname(requested));
+  if (!isInside(dirname(await realpath(manifestPath)), parent)) {
+    throw new Error(`Output must be inside the shot directory: ${destination}`);
+  }
   const { meridian: settings } = shotConfig.parse(await Bun.file(manifestPath).json());
   if (!settings) throw new Error("Missing meridian settings in the shot manifest.");
   const { graph } = meridianGraph(settings);
@@ -225,8 +246,8 @@ async function dryRun(args: string[]) {
     graph,
     url ? await comfyClient(url).nodes() : undefined,
   );
-  const target = resolve(destination);
-  const staging = await mkdtemp(join(dirname(target), ".meridian-"));
+  const target = join(parent, basename(requested));
+  const staging = await mkdtemp(join(parent, ".meridian-"));
   try {
     for (const [name, data] of Object.entries({ graph, recipe })) {
       await writeFile(join(staging, `${name}.json`), `${JSON.stringify(data, null, 2)}\n`, {
