@@ -136,12 +136,13 @@ def check_pictures(plate, solved, count):
                 ok, frame = capture.read()
                 if not ok:
                     raise ValueError(f"Solve video frame {index}: could not compare plate pixels")
-                small = cv2.resize(frame, (96, 64), interpolation=cv2.INTER_AREA)
-                pictures.append(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.int16))
-            # Area sampling tolerates codec noise; tile means still detect local shifts.
-            difference = np.abs(pictures[0] - pictures[1])
-            tile_errors = difference.reshape(8, 8, 12, 8).mean(axis=(1, 3))
-            if difference.mean() > 4 or tile_errors.max() > 12:
+                pictures.append(cv2.blur(frame, (5, 5)))
+            # Blur hides codec noise. Small blocks in colour still show a frame one step late.
+            error = cv2.absdiff(*pictures)
+            height, width = error.shape[:2]
+            blocks = ((width + 15) // 16, (height + 15) // 16)
+            local = cv2.resize(error, blocks, interpolation=cv2.INTER_AREA)
+            if max(cv2.mean(error)[:3]) > 4 or local.max() > 16:
                 raise ValueError(f"Solve video frame {index}: pictures differ from plate pixels")
     finally:
         original.release()

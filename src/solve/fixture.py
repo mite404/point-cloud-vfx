@@ -55,6 +55,10 @@ elif mode == "crop":
     command += ["-vf", f"crop={w - 16}:{h - 8},scale={w}:{h}"]
 elif mode == "duplicate":
     command += ["-vf", "shuffleframes=0 0 2"]
+elif mode == "late":
+    command += ["-vf", f"tpad=start_mode=clone:start=1,trim=end_frame={n}"]
+elif mode == "colour":
+    command += ["-vf", "format=yuv420p,lutyuv=u=val+40:v=val-20"]
 subprocess.run([*command, "-c:v", "libx264", "-threads", "1", str(video)], check=True)
 
 (dest / "depths").mkdir()

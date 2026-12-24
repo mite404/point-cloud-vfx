@@ -557,6 +557,58 @@ test.each([
   30_000,
 );
 
+test.each([
+  ["late", /video.*frame 1.*plate pixels/i],
+  ["colour", /video.*frame 0.*plate pixels/i],
+] as const)(
+  "solve rejects a small moving subject with a %s fault, then accepts the right video",
+  (mode, reason) =>
+    fixture(async (dir, env) => {
+      await approve(dir);
+      const source = Bun.spawnSync([
+        "ffmpeg",
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=gray:s=640x360:r=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=white:s=20x20:r=24",
+        "-filter_complex",
+        "overlay=x=100+4*n:y=96",
+        "-frames:v",
+        "5",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        "-c:v",
+        "libx264",
+        join(dir, "take.mp4"),
+      ]);
+      expect(source.stderr.toString()).toBe("");
+      await Bun.write(
+        join(dir, "shot.json"),
+        JSON.stringify({
+          version: 1,
+          source: "take.mp4",
+          conform: { startSeconds: 0, frameCount: 3 },
+        }),
+      );
+      const [code, , error] = await start(dir, { ...env, TEST_SOLVE_MODE: mode }).result;
+      expect(code).not.toBe(0);
+      expect(error).toMatch(reason);
+      expect((await shot(dir, env, "resume")).stages.solve.state).toBe("verified");
+    }),
+  30_000,
+);
+
 test(
   "guide reuses a verified solve without any runtime",
   () =>
