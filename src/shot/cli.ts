@@ -1,9 +1,18 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, realpath, rename, type FileHandle } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
 import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
+import {
+  runSolve,
+  solveEnvironmentKey,
+  solveFiles,
+  solveOptions,
+  solvePlate,
+  solvePreflight,
+  solveRecord,
+} from "../solve/solve.ts";
 
 const stages = {
   assess: { deps: [], files: ["source"], costCents: 0 },
@@ -37,6 +46,7 @@ const manifestSchema = z.strictObject({
   sourceHash: hash.optional(),
   assessmentOverrides: assessmentOverrides.optional(),
   conform: conformOptions.optional(),
+  solve: solveOptions.optional(),
   approval: z.strictObject({ inputHash: hash, ceilingCents: z.int().nonnegative() }).optional(),
   verified: z
     .partialRecord(
@@ -79,6 +89,7 @@ const defaultTarget: Stage = "finish";
 const fixtureVersion = 2;
 const assessmentVersion = 4;
 const conformVersion = 1;
+const solveVersion = 1;
 const managedPath = /^(?:\.shot(?:\/|[-]|$)|shot\.json(?:\/|$))/;
 const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -100,6 +111,8 @@ const outputDir = (stage: Stage, id: string) => `${stage}-${id}`;
 const outputPath = (stage: Stage, id: string) => `${managed}/${outputDir(stage, id)}/${artifact}`;
 function artifactNames(stage: Stage, conform: Manifest["conform"]) {
   if (stage === "assess") return [artifact, contactSheet];
+  if (stage === "solve" && conform)
+    return [artifact, "solve.log", ...solveFiles(conform.frameCount)];
   if (stage !== "prepare" || !conform) return [artifact];
   return [
     artifact,
@@ -110,7 +123,7 @@ function artifactNames(stage: Stage, conform: Manifest["conform"]) {
   ];
 }
 const outputDigest = (hashes: string[]) =>
-  hashes.length === 1 ? hashes[0] : digest(JSON.stringify(hashes));
+  hashes.length === 1 ? hashes[0]! : digest(JSON.stringify(hashes));
 const cancelFile = (id: string) => `cancel-${id}`;
 
 class SourceUnavailable extends Error {}
@@ -254,6 +267,19 @@ async function stageInputHash(
   if (name === "prepare" && conform) {
     return inspectConformInputs(dir, sourceHash, conform);
   }
+  if (name === "solve" && conform) {
+    return {
+      inputHash: digest(
+        JSON.stringify([
+          "solve",
+          solveVersion,
+          dependencyHash("prepare", plan.prepare),
+          manifest.solve,
+          await solveEnvironmentKey(),
+        ]),
+      ),
+    };
+  }
   const { deps, files } = stages[name];
   const inputs = await Promise.all(
     files.map(async (file) => {
@@ -395,7 +421,7 @@ function fixtureResult(attempt: Manifest["attempts"][number]) {
   }
 }
 
-async function outputHash(candidate: string, files: string[], sync = false) {
+async function artifactHashes(candidate: string, files: string[], sync: boolean) {
   const hashes = [];
   for (const name of files) {
     await using file = await checked(candidate, name);
@@ -403,7 +429,12 @@ async function outputHash(candidate: string, files: string[], sync = false) {
     if (sync) await file.sync();
     hashes.push(await fileHash(file));
   }
-  return outputDigest(hashes);
+  return hashes;
+}
+
+async function outputHash(candidate: string, files: string[], sync = false) {
+  const hashes = await artifactHashes(candidate, files, sync);
+  return hashes && outputDigest(hashes);
 }
 
 async function verifyOutput(candidate: string, files: string[], expected: string) {
@@ -484,6 +515,43 @@ async function writeConformOutput(
   return expected;
 }
 
+async function writeSolveOutput(
+  root: FileHandle,
+  staging: FileHandle,
+  manifest: Manifest,
+  files: string[],
+) {
+  const { runtime, report } = await solvePreflight();
+  if (!runtime) {
+    const reasons = report.checks.flatMap((check) =>
+      check.status === "blocked" ? [check.detail] : [],
+    );
+    throw new ShotStop("blocked", reasons.join(" "));
+  }
+  const prepared = manifest.verified.prepare;
+  if (!prepared || !(await verifiedFile(fdPath(root), "prepare", manifest))) {
+    throw new ShotStop(
+      "blocked",
+      "Solve requires a verified prepared plate. Use resume to rebuild it.",
+    );
+  }
+  const directory = `${managed}/${outputDir("prepare", prepared.id)}`;
+  await using plate = await checked(fdPath(root), `${directory}/plate.mov`);
+  await using map = await checked(fdPath(root), `${directory}/${artifact}`);
+  if (!plate || !map) throw new Error("The prepared plate or its frame map is missing.");
+  const input = fdPath(plate, process.pid);
+  const destination = fdPath(staging, process.pid);
+  const shape = await solvePlate(input, await map.readFile("utf8"));
+  const scale = manifest.solve?.metersPerUnit;
+  await runSolve(runtime, input, destination, shape, scale);
+  const hashes = await artifactHashes(fdPath(staging), files.slice(1), true);
+  const record = await solveRecord(runtime, destination, shape, scale);
+  if (!hashes) throw new Error("Solve did not produce all expected artifacts.");
+  const bytes = `${JSON.stringify(record, null, 2)}\n`;
+  await writeNew(join(fdPath(staging), artifact), bytes);
+  return outputDigest([digest(bytes), ...hashes]);
+}
+
 async function writeStageOutput(
   root: FileHandle,
   staging: FileHandle,
@@ -495,6 +563,8 @@ async function writeStageOutput(
   if (stage === "prepare" && manifest.conform) {
     return writeConformOutput(root, staging, manifest, manifest.conform, inputHash, files);
   }
+  if (stage === "solve" && manifest.conform)
+    return writeSolveOutput(root, staging, manifest, files);
   const bytes =
     stage === "assess" ? await assessSource(root, manifest) : [fixtureBytes(stage, inputHash)];
   for (const [index, name] of files.entries()) {
@@ -525,7 +595,14 @@ async function publishStage(
   await using staging = await open(temp, directoryFlags);
   const candidate = fdPath(staging);
   const files = artifactNames(stage, manifest.conform);
-  const expected = await writeStageOutput(root, staging, manifest, stage, inputHash, files);
+  const expected = await writeStageOutput(root, staging, manifest, stage, inputHash, files).catch(
+    (error: unknown) => {
+      if (stage !== "solve" || !manifest.conform || error instanceof ShotStop) throw error;
+      throw new Error(`${message(error)} Evidence: ${managed}/${basename(temp)}/`, {
+        cause: error,
+      });
+    },
+  );
   if (process.env.SHOT_FIXTURE_DELAY === stage) await Bun.sleep(1000);
   await checkCancellation(work, id);
   await verifyOutput(candidate, files, expected);
@@ -572,7 +649,7 @@ async function runStages(
     await save(root, manifest);
     await checkCancellation(fdPath(outputs), active.id);
     await publishStage(root, outputs, manifest, active, inputHash);
-    if (stage === "prepare" && manifest.conform && queue.length > 1) {
+    if ((stage === "prepare" || stage === "solve") && manifest.conform && stage !== queue.at(-1)) {
       plan = (await inspect(fdPath(root), manifest)).stages;
     }
   }

@@ -1,24 +1,14 @@
 import { constants } from "node:fs";
-import { access, realpath, stat } from "node:fs/promises";
+import { access, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import meridian from "../experiments/meridian/graph.json";
 import { comfyClient, graphIssues, type NodeSchemas } from "../src/comfy/client.ts";
+import { permissions } from "../src/preflight/permissions.ts";
 import { readinessReport, type Facts, type Frames } from "../src/preflight/report.ts";
+import { solvePreflight } from "../src/solve/solve.ts";
 import { probeCommand } from "../src/subprocess.ts";
 
-const approvalPath = ".amp/in/preflight-approvals.json";
-const approval = z.object({
-  licenseBasis: z.string().trim().min(1),
-  intendedUse: z.string().trim().min(1),
-});
-const approvalFile = z.record(z.string(), z.unknown());
-const models = {
-  vistaApproval: "vista4d",
-  pi3xApproval: "pi3x",
-  sam3Approval: "sam3",
-  h3Approval: "minimax-h3",
-} as const;
 const modelInputs = new Set(["unet_name", "clip_name", "vae_name", "lora_name"]);
 const generationLoaderInputs = Object.values(meridian)
   .filter(({ inputs }) => Object.keys(inputs).some((input) => modelInputs.has(input)))
@@ -70,29 +60,6 @@ async function outcome(run: () => Promise<unknown>): Promise<true | string> {
   } catch (error) {
     return reason(error);
   }
-}
-
-async function permissions() {
-  let approvals: Record<string, unknown> = {};
-  try {
-    await probeCommand(["git", "check-ignore", "--quiet", "--", approvalPath], 2000);
-    if ((await realpath(approvalPath)) === resolve(approvalPath)) {
-      approvals = approvalFile.parse(await Bun.file(approvalPath).json());
-    }
-  } catch {
-    // A missing, tracked or unreadable file grants no permission.
-  }
-  const sam = approval.extend({ checkpointAccess: z.literal(true) });
-  return {
-    vistaApproval:
-      approval.safeParse(approvals[models.vistaApproval]).success || "No Vista4D approval.",
-    pi3xApproval: approval.safeParse(approvals[models.pi3xApproval]).success || "No Pi3X approval.",
-    sam3Approval:
-      sam.safeParse(approvals[models.sam3Approval]).success ||
-      "No SAM3 approval with checkpoint access.",
-    h3Approval:
-      approval.safeParse(approvals[models.h3Approval]).success || "No MiniMax H3 approval.",
-  };
 }
 
 async function blender() {
@@ -241,6 +208,7 @@ const args = process.argv.slice(2);
 const flags = new Set(args);
 const generationOnly = flags.has("--stage=generation");
 const finishingOnly = flags.has("--stage=finishing");
+const solveOnly = flags.has("--stage=solve");
 if (
   args.some(
     (arg) =>
@@ -248,22 +216,31 @@ if (
         "--json",
         "--frames=73",
         "--frames=243",
+        "--stage=solve",
         "--stage=generation",
         "--stage=finishing",
       ].includes(arg),
   ) ||
   (flags.has("--frames=73") && flags.has("--frames=243")) ||
-  (generationOnly && finishingOnly)
+  Number(generationOnly) + Number(finishingOnly) + Number(solveOnly) > 1
 ) {
   console.error(
-    "Usage: bun run preflight [--json] [--frames=73|--frames=243] [--stage=generation|--stage=finishing]",
+    "Usage: bun run preflight [--json] [--frames=73|--frames=243] [--stage=solve|--stage=generation|--stage=finishing]",
   );
   process.exitCode = 2;
 } else {
-  const report = await preflight(
-    flags.has("--frames=243") ? 243 : 73,
-    generationOnly ? "generation" : finishingOnly ? "finishing" : undefined,
-  );
+  const frames = flags.has("--frames=243") ? 243 : 73;
+  const report = solveOnly
+    ? {
+        version: 1,
+        timestamp: new Date().toISOString(),
+        frames,
+        stages: { solve: (await solvePreflight()).report },
+      }
+    : await preflight(
+        frames,
+        generationOnly ? "generation" : finishingOnly ? "finishing" : undefined,
+      );
   if (flags.has("--json")) {
     console.log(JSON.stringify(report, null, 2));
   } else {
@@ -273,9 +250,9 @@ if (
     for (const [name, stage] of Object.entries(report.stages)) {
       console.log(`${name}: ${stage.status}`);
       for (const check of stage.checks) {
-        console.log(
-          `  ${check.label}: ${check.status === "ready" ? "ready" : `${check.detail} ${check.nextAction}`}`,
-        );
+        const action = "nextAction" in check ? check.nextAction : undefined;
+        const detail = check.status === "ready" ? "ready" : check.detail;
+        console.log(`  ${check.label}: ${detail}${typeof action === "string" ? ` ${action}` : ""}`);
       }
     }
   }

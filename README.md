@@ -106,7 +106,7 @@ CPU orb report, version 1, recorded at `2026-12-23T07:14:14.005Z` for 73 frames:
 The shot runner requires Linux with `/proc` and util-linux `flock`. Without a `conform` trim, the
 pipeline stages write small JSON fixtures without running Blender, contacting a provider or spending
 money. The `assess` target and an explicit `prepare` trim read video locally using FFmpeg, FFprobe
-and OpenCV. Run preflight separately to check the tools for future pipeline stages.
+and OpenCV. With an explicit trim, `solve` runs the local depth and camera job described below.
 
 Put a source clip and this `shot.json` in a shot directory, for example `shots/take-a/`:
 
@@ -220,14 +220,54 @@ source.
 
 Set `track` inside `conform` to a shot-relative file path to preserve a supplied track. Conform
 copies the track byte for byte as `track`. It does not solve, retime or convert camera data.
-If you exercise fixture generation on a real plate, run `prepare` before taking the approval hash
-from `plan`. The final hash depends on the published plate and its maps.
+If you exercise fixture generation on a real plate, run `guide` before taking the approval hash
+from `plan`. The final hash depends on the published plate, solve and guide.
 
 To rerun the Take A acceptance check, run `bash scripts/verify-take-a.sh` with `jq` installed.
 The script uses the checksum-pinned `shots/source/mixkit-43213.mp4` by default. Pass a local path
 if you keep the master elsewhere. The script decodes and counts the plate frames, checks the first
 and last mappings, and compares the source hashes before and after conform. It saves the numbered
 contact sheet, frame map and verification report under `.amp/in/artifacts/`.
+
+## Solve depth and cameras from a prepared plate
+
+Use a shot with a `conform` trim. Before running a real solve, get approval to run inference on
+the selected footage and CUDA device. From the repository root, use the Git-ignored approvals
+file described above to record approved Vista4D and Pi3X use. Point `VISTA4D_ROOT` at a clean
+checkout at `0aebdee6384af74868c1ce392719bbe619a405ef`, `VISTA4D_PYTHON` at its CUDA interpreter,
+and `PI3X_CHECKPOINT` at the existing `model.safetensors` file in a folder ending in `Pi3X`.
+The solve-only gate needs neither SAM3 nor ComfyUI. It probes the local environment without
+loading weights. The job runs with model downloads disabled and passes an empty keyword list.
+
+```sh
+bun run preflight --stage=solve
+bun run shot run shots/take-a solve
+```
+
+Read `stages.solve.output` for `result.json`. Its directory contains `video.mp4`, `cameras.npz`,
+zero-indexed `depths/*.exr` and `solve.log`. The runner decodes the video and checks its frame
+count, dimensions and 24 fps timing. Each frame needs a rigid camera pose, positive focal
+lengths, and a half-float Y depth map with finite values and at least 95% positive pixels. The
+record gives Pi3X's internal dimensions and both directions of the saved pixel transform. The
+saved solve uses the prepared plate's pixels without another crop or resize. Vista4D may write
+empty mask folders or empty masks as placeholders; the solve does not verify masks.
+
+Depth and camera translation use relative units. If a measurement establishes metres per solve
+unit, set `solve: { "metersPerUnit": 2.5 }` in `shot.json` with that measured factor. Vista4D then
+scales depth and camera translation, and the record names the factor. A preserved track alone
+does not set the scale. Failed jobs keep their log and rejected outputs under `.shot/tmp-*` and
+leave the last verified solve intact. Use `bun run shot resume shots/take-a` to retry.
+
+To repeat the local acceptance check with the checksum-pinned Mixkit master, run:
+
+```sh
+TEST_SOLVE_TAKE_A=shots/source/mixkit-43213.mp4 bun test src/solve/solve.test.ts -t 'Take A'
+```
+
+On 2026-12-24, the checksum-pinned Take A passed with 73 frames at 1920 × 1080 and 24 fps, with
+zero crop and unit scale in the plate-to-solve pixel transform. The stand-in test checks the
+media and artifact handling without CUDA or model weights. A GPU run is still needed to validate
+Pi3X's depth and camera quality.
 
 ## Script Blender through the contract
 

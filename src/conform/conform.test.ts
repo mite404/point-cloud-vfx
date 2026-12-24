@@ -228,14 +228,20 @@ for first, second in ((forward, inverse), (inverse, forward)):
   });
 }, 30_000);
 
-test("downstream stages use the published plate, and an overlong trim cannot replace it", async () => {
+test("the published plate changes the solve input, and an overlong trim cannot replace it", async () => {
   await withTake("24", async (dir) => {
     await writeShot(dir, { startSeconds: "1/24", frameCount: 2 });
-    const first = await runShotCommand(["run", dir, "guide"]);
+    const pending = await runShotCommand(["plan", dir, "solve"]);
+    const first = await runShotCommand(["run", dir, "prepare"]);
     expect(first).toMatchObject({
-      stages: { prepare: { state: "verified" }, guide: { state: "verified" } },
+      stages: { prepare: { state: "verified" }, solve: { state: "pending" } },
     });
-    if (!("stages" in first) || !first.stages.prepare.output) throw new Error("No prepared output");
+    if (!("stages" in pending) || !("stages" in first) || !first.stages.prepare.output) {
+      throw new Error("No prepared output");
+    }
+    expect(first.stages.solve).toHaveProperty("inputHash");
+    expect(pending.stages.solve).toHaveProperty("inputHash");
+    expect(first.stages.solve).not.toEqual(pending.stages.solve);
     const report = await Bun.file(join(dir, first.stages.prepare.output)).json();
     expect(report.frames[0]).toEqual({ outputIndex: 0, sourceIndex: 1, sourcePts: 1000 });
     const path = join(dir, "shot.json");
