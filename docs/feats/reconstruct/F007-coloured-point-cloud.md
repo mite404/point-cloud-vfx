@@ -73,7 +73,9 @@ once per source frame, as NumPy files that Blender's own Python can read.
 - Prove the test can fail. Swap fx and fy, drop the half-pixel shift, invert the camera matrix and
   use ray distance. Each must break it.
 - Check that no set point falls inside the box's path. Remove the mask margin and prove it fails.
-- Run 73 frames at 1280 x 720 at full density on this orb and record peak memory.
+- Run take A's real 73-frame plate at 1280 x 720 and full density on this orb, with made-up depth
+  and cameras. Check point colours against the plate and record peak memory. Label the output as
+  made-up geometry, never as a reconstruction.
 
 ## Why this approach?
 
@@ -92,16 +94,20 @@ once per source frame, as NumPy files that Blender's own Python can read.
 
 ## Initial state / preflight
 
-| Command         | Expected result              |
-| --------------- | ---------------------------- |
-| `bun run check` | Passes before the first edit |
+| Command                  | Expected result              |
+| ------------------------ | ---------------------------- |
+| `bun run check`          | Passes before the first edit |
+| `scripts/fetch-clips.sh` | Take A passes its checksum   |
+
+Take A is not in Git or CI. Fetch it in the worktree, run its checks locally and record the results
+in the README. Committed tests must pass without it.
 
 ## Done when
 
 - Every saved fixture point lands within 0.5 pixel in its source view and in a second view, and each
   listed mistake breaks the test.
 - The set holds no sky, NaN or subject point, and each subject file matches its plate index.
-- Point colours match the plate at their source pixels.
+- Point colours match take A's plate at their source pixels.
 - The full-density 73-frame run finishes on a 3 GB orb, with memory, disk and time in the README.
 - A changed mask rebuilds the cloud without repeating the solve.
 - `bun run check` and the cold review pass.
