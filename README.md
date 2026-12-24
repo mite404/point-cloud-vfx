@@ -379,8 +379,9 @@ whose horizontal-to-vertical focal ratio differs from frame 1 beyond float32 rou
 
 The `Set` and `Subject` objects share the **Cloud Points** Geometry Nodes group. The set stays
 visible and the subject selects one source mesh at a time. Both use an emission material that
-reads the stored `color` in linear light without scene lighting. Preview meshes and full-density
-files both retain the zero-based `source_frame` attribute.
+reads the stored `color` in linear light without scene lighting. The scene saves Blender's
+Standard view transform so the display does not apply AgX tone mapping to the point colours.
+Preview meshes and full-density files both retain the zero-based `source_frame` attribute.
 
 Select `Set` or `Subject` and open the **Cloud Points** modifier:
 

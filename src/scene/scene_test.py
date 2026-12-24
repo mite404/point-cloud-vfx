@@ -69,10 +69,7 @@ for (const obj of [set, subject]) {
   if (params.filter !== undefined) setting(obj, 'Edge Filter', params.filter);
 }
 if (params.frame) setting(subject, 'Frame', params.frame);
-if (params.render) {
-  C.scene.view_settings.view_transform = 'Standard';
-  return true;
-}
+if (params.render) return true;
 
 // Baku does not expose evaluated point clouds directly; convert only for inspection.
 const link = group.links.values().find(l => l.to_node.type === 'GROUP_OUTPUT');
@@ -458,13 +455,14 @@ def check_nodes(root, session):
     ba(session, "session.open", path=str(scene))
 
     def evaluate(**settings):
-        return ba(
+        result = ba(
             session,
             "script.run",
             code=EVALUATE,
-            rollback=True,
             params=dict(frames=[1, 73, 37, 1], filter=True) | settings,
         )["result"]
+        ba(session, "session.open", path=str(scene))
+        return result
 
     def check_markers(result):
         for frame, (static, subject) in zip([1, 73, 37, 1], result["frames"], strict=True):
@@ -479,6 +477,7 @@ def check_nodes(root, session):
 
     result = evaluate()
     check_markers(result)
+    check_markers(evaluate(density="Full"))
     assert (result["groups"], result["materials"], result["objects"]) == (1, 1, 76)
     assert all(subject[0] == 2 for _, subject in evaluate(filter=False)["frames"])
     assert all(subject == result["frames"][1][1] for _, subject in evaluate(frame=73)["frames"])
@@ -540,13 +539,15 @@ def check_nodes(root, session):
         blue, green, red = image.astype(np.int16).transpose(2, 0, 1)
         return (red - np.maximum(green, blue)) > 30
 
-    red = red_marker(full)
-    assert red.sum() > 10, "the red marker did not render"
-    assert 145 <= full[red, 2].max() <= 160, "the marker did not render at its stored color"
     np.testing.assert_array_equal(preview, full)
     ba(session, "session.shutdown")
     ba(session, "session.open", path=str(saved))
-    np.testing.assert_array_equal(full, render("reopened"))
+    reopened = render("reopened")
+    red = red_marker(reopened)
+    assert red.sum() > 10, "the red marker did not render"
+    peak = reopened[red, 2].max()
+    assert 145 <= peak <= 160, f"the marker did not render at its stored color (red={peak})"
+    np.testing.assert_array_equal(full, reopened)
     ba(session, "script.run", code=EVALUATE, params=render_settings | dict(radius=0.05))
     assert 0 < red_marker(render("smaller")).sum() < red.sum()
 

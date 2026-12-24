@@ -17,6 +17,7 @@ r.pixel_aspect_x = aspect[0];
 r.pixel_aspect_y = aspect[1];
 scene.frame_start = 1;
 scene.frame_end = frames.length;
+scene.view_settings.view_transform = 'Standard';
 scene.unit_settings.system = scale.units === 'metres' ? 'METRIC' : 'NONE';
 scene['Scale'] = scale.units;
 if (params.geometry) scene['Geometry'] = params.geometry;

@@ -122,7 +122,7 @@ const assessmentVersion = 4;
 const conformVersion = 1;
 const masksVersion = 1;
 const cloudVersion = 1;
-const sceneVersion = 5;
+const sceneVersion = 6;
 const matteFolder = "mattes";
 const maskShape = z.object({
   frameCount: z.int().positive(),
