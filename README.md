@@ -127,7 +127,8 @@ bun run shot cancel shots/take-a
 bun run shot resume shots/take-a
 ```
 
-Stages run in dependency order: `prepare`, `solve`, `masks`, `cloud`, `guide`, `generation`, `finish`.
+Stages run in dependency order: `prepare`, `solve`, `masks`, `cloud`, `scene`, `guide`,
+`generation`, `finish`.
 `plan` and `run` target `finish` unless you name a stage. `resume` defaults to the last run's
 target. Use `cancel` from another terminal to request a stop at the next safe boundary. The runner
 accepts cancellation through final verification and refuses it once it starts saving completion.
@@ -221,7 +222,7 @@ source.
 Set `track` inside `conform` to a shot-relative file path to preserve a supplied track. Conform
 copies the track byte for byte as `track`. It does not solve, retime or convert camera data.
 If you exercise fixture generation on a real plate, run `guide` before taking the approval hash
-from `plan`. The final hash depends on the published plate, solve, masks, cloud and guide.
+from `plan`. The final hash depends on the published plate, solve, masks, cloud, scene and guide.
 
 To rerun the Take A acceptance check, run `bash scripts/verify-take-a.sh` with `jq` installed.
 The script uses the checksum-pinned `shots/source/mixkit-43213.mp4` by default. Pass a local path
@@ -365,6 +366,59 @@ One run per density on 2026-12-24 in the orb's 3 GiB memory cgroup:
 Every RGB triple matched in both runs. GNU `time` measured the cloud worker only; the figures
 exclude plate preparation and colour verification. Output bytes exclude the temporary on-disk
 voxel index. The run checks memory and disk on this fixture and does not predict real solve costs.
+
+## Build the Blender scene
+
+Run `bun run shot run shots/take-a scene` after the cloud verifies. Open `camera.blend` beside
+`stages.scene.output`. Keep the sibling `plate.mov` with it when you move the bundle. The scene uses
+that relative path for the **Source Camera** background in camera view. Blender frame 1 is prepared
+plate index 0. The camera is transform-locked and keyed at 24 fps. The render uses the plate's
+dimensions at 100%. Blender uses one pixel aspect for the entire scene and leaves the movie file
+square-pixel. Focal length and principal point can change, but the scene refuses the first frame
+whose horizontal-to-vertical focal ratio differs from frame 1 beyond float32 rounding tolerance.
+
+The `Set` mesh holds the static cloud. Only the current frame's `Subject` mesh is visible. Both
+store point-domain `color` (BT.709 decoded to linear light and stored by Blender as sRGB bytes) and
+`source_frame` (zero-based prepared plate index).
+The scene caps the set and all subject meshes combined at 1,000,000 preview points. Larger clouds
+are sampled in proportion to their sizes, with at least one point per nonempty mesh. The full
+cloud files stay unchanged. The scene report lists the loaded counts under `preview` and the
+original counts at the top level.
+
+Point display nodes are a separate stage of work. Rebuilds publish a new bundle when inputs or the
+previous output change, preserving the previous bundle and any artist-owned `camera.blend`.
+
+The scene inherits the solve's scale. Without a measurement, `result.json` labels it `relative`.
+Use the optional `scene` settings in `shot.json` to set a measured distance, a ground plane, or
+both. All coordinates are in the solve's basis: x right, y down, z forward. `metres` is the measured
+distance between the two points. The ground `origin` becomes the Blender origin and `normal` points
+toward Blender +Z.
+
+```json
+{
+  "scene": {
+    "distance": { "fromPoint": [0, 0, 0], "toPoint": [0, 0, 2], "metres": 3 },
+    "ground": { "origin": [0, 1, 0], "normal": [0, -1, 0] }
+  }
+}
+```
+
+`bun test src/scene/scene.test.ts` reopens the synthetic scenes in Baku and reports the median,
+95th percentile and worst landmark error by plate size. The limit is 0.5 px. It checks every frame
+of the 73-frame calibration with varying intrinsics and seeks from frame 73 back to 37 and 1. It
+also checks the combined preview cap and compares Blender's linear point colours with the plate.
+An axis flip and a one-frame camera offset both exceed the error limit. Real-solve landmarks still
+need an approved GPU run.
+
+On 2026-12-24, before preview sampling, the checksum-pinned Take A plate reopened from a moved
+bundle with 214,215 set points and 6,186,312 subject points. This used **made-up geometry**, not a
+reconstruction. The overlay projected 431 subject samples per frame and compared them with their
+recorded plate pixels.
+
+| Blender frame | Prepared plate index | Median error (px) | P95 error (px) | Worst error (px) |
+| ------------: | -------------------: | ----------------: | -------------: | ---------------: |
+|             1 |                    0 |          0.000150 |       0.000164 |         0.000169 |
+|            73 |                   72 |          0.000151 |       0.000165 |         0.000174 |
 
 ## Script Blender through the contract
 

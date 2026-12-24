@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
 import {
+  copyFile,
   lstat,
   mkdir,
   mkdtemp,
@@ -10,6 +11,7 @@ import {
   rm,
   type FileHandle,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
@@ -23,6 +25,7 @@ import {
   matteNames,
   processMasks,
 } from "../masks/masks.ts";
+import { runScene, sceneOptions } from "../scene/scene.ts";
 import {
   hashCheckpoint,
   runSam3,
@@ -42,7 +45,8 @@ const stages = {
   solve: { deps: ["prepare"], files: [], costCents: 0 },
   masks: { deps: ["solve"], files: [], costCents: 0 },
   cloud: { deps: ["prepare", "solve", "masks"], files: [], costCents: 0 },
-  guide: { deps: ["cloud"], files: ["camera.blend"], costCents: 0 },
+  scene: { deps: ["prepare", "solve", "cloud"], files: [], costCents: 0 },
+  guide: { deps: ["scene"], files: ["camera.blend"], costCents: 0 },
   generation: { deps: ["guide"], files: [], costCents: 800 },
   finish: { deps: ["generation"], files: ["grade.json"], costCents: 0 },
 } as const;
@@ -73,6 +77,7 @@ const manifestSchema = z.strictObject({
   solve: solveOptions.optional(),
   masks: maskOptions.optional(),
   cloud: cloudOptions.optional(),
+  scene: sceneOptions.optional(),
   approval: z.strictObject({ inputHash: hash, ceilingCents: z.int().nonnegative() }).optional(),
   verified: z
     .partialRecord(
@@ -117,6 +122,7 @@ const assessmentVersion = 4;
 const conformVersion = 1;
 const masksVersion = 1;
 const cloudVersion = 1;
+const sceneVersion = 3;
 const matteFolder = "mattes";
 const maskShape = z.object({
   frameCount: z.int().positive(),
@@ -142,26 +148,24 @@ const fdPath = (file: FileHandle, pid: number | "self" = "self") => `/proc/${pid
 const outputDir = (stage: Stage, id: string) => `${stage}-${id}`;
 const outputPath = (stage: Stage, id: string) => `${managed}/${outputDir(stage, id)}/${artifact}`;
 const matteOutputs = [...matteKinds, "overlays"];
-function artifactNames(stage: Stage, conform: Manifest["conform"]) {
-  if (stage === "assess") return [artifact, contactSheet];
-  if (!conform) return [artifact];
-  if (stage === "solve") return [artifact, "solve.log", ...solveFiles(conform.frameCount)];
-  if (stage === "cloud") return [artifact, ...cloudFiles(conform.frameCount)];
-  if (stage === "masks")
-    return [
-      artifact,
-      ...matteOutputs.flatMap((kind) =>
-        matteNames(conform.frameCount).map((name) => `${kind}/${name}`),
-      ),
-    ];
-  if (stage !== "prepare") return [artifact];
-  return [
-    artifact,
+const conformArtifacts: Partial<
+  Record<Stage, (conform: NonNullable<Manifest["conform"]>) => string[]>
+> = {
+  prepare: (conform) => [
     "plate.mov",
     contactSheet,
     ...(conform.lens ? ["lens.npz"] : []),
     ...(conform.track ? ["track"] : []),
-  ];
+  ],
+  solve: ({ frameCount }) => ["solve.log", ...solveFiles(frameCount)],
+  masks: ({ frameCount }) =>
+    matteOutputs.flatMap((kind) => matteNames(frameCount).map((name) => `${kind}/${name}`)),
+  cloud: ({ frameCount }) => cloudFiles(frameCount),
+  scene: () => ["camera.blend", "plate.mov"],
+};
+function artifactNames(stage: Stage, conform: Manifest["conform"]) {
+  if (stage === "assess") return [artifact, contactSheet];
+  return [artifact, ...(conform ? (conformArtifacts[stage]?.(conform) ?? []) : [])];
 }
 const outputDigest = (hashes: string[]) =>
   hashes.length === 1 ? hashes[0]! : digest(JSON.stringify(hashes));
@@ -365,10 +369,11 @@ async function stageInputHash(
   plan: Record<Stage, Entry>,
 ): Promise<Pick<Entry, "inputHash" | "inputError">> {
   const { conform } = manifest;
-  if (name === "prepare" && conform) {
+  if (!conform) return fixtureInputHash(dir, manifest, sourceHash, name, plan);
+  if (name === "prepare") {
     return inspectConformInputs(dir, sourceHash, conform);
   }
-  if (name === "solve" && conform) {
+  if (name === "solve") {
     return {
       inputHash: digest(
         JSON.stringify([
@@ -380,16 +385,19 @@ async function stageInputHash(
       ),
     };
   }
-  if (name === "masks" && conform)
-    return inspectMatteInputs(dir, conform.frameCount, manifest, plan.solve);
-  if (name === "cloud" && conform) {
+  if (name === "masks") return inspectMatteInputs(dir, conform.frameCount, manifest, plan.solve);
+  if (name === "cloud" || name === "scene") {
+    const [version, settings] = {
+      cloud: [cloudVersion, cloudSettings(manifest.cloud)],
+      scene: [sceneVersion, manifest.scene ?? {}],
+    }[name];
     return {
       inputHash: digest(
         JSON.stringify([
-          "cloud",
-          cloudVersion,
-          stages.cloud.deps.map((dep) => dependencyHash(dep, plan[dep])),
-          cloudSettings(manifest.cloud),
+          name,
+          version,
+          stages[name].deps.map((dep) => dependencyHash(dep, plan[dep])),
+          settings,
         ]),
       ),
     };
@@ -835,6 +843,48 @@ async function writeCloudOutput(
   return expected;
 }
 
+async function writeSceneOutput(
+  root: FileHandle,
+  staging: FileHandle,
+  manifest: Manifest,
+  count: number,
+  files: string[],
+) {
+  const scratch = await mkdtemp(join(tmpdir(), "shot-scene-"));
+  try {
+    await mkdir(join(scratch, "subject"));
+    for (const [stage, inputs] of [
+      ["prepare", [["plate.mov", "plate.mov"]]],
+      [
+        "solve",
+        [
+          [artifact, "solve.json"],
+          ["cameras.npz", "cameras.npz"],
+        ],
+      ],
+      [
+        "cloud",
+        [[artifact, "cloud.json"], ...cloudFiles(count).map((name) => [name, name] as const)],
+      ],
+    ] as const) {
+      const verified = manifest.verified[stage];
+      if (!verified) throw new Error(`Scene requires a verified ${stage}.`);
+      const directory = `${managed}/${outputDir(stage, verified.id)}`;
+      for (const [name, target] of inputs) {
+        await using input = await checked(fdPath(root), `${directory}/${name}`);
+        if (!input) throw new Error(`Missing scene input: ${stage}/${name}`);
+        await copyFile(fdPath(input), join(scratch, target), constants.COPYFILE_EXCL);
+      }
+    }
+    await runScene(scratch, fdPath(staging), count, manifest.scene);
+    const expected = await outputHash(fdPath(staging), files, true);
+    if (!expected) throw new Error("Scene did not produce a Blender bundle.");
+    return expected;
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 async function writeStageOutput(
   root: FileHandle,
   staging: FileHandle,
@@ -854,6 +904,8 @@ async function writeStageOutput(
         return writeMasksOutput(root, staging, manifest, conform.frameCount, inputHash, files);
       case "cloud":
         return writeCloudOutput(root, staging, manifest, files);
+      case "scene":
+        return writeSceneOutput(root, staging, manifest, conform.frameCount, files);
     }
   }
   const bytes =
@@ -941,7 +993,7 @@ async function runStages(
     await checkCancellation(fdPath(outputs), active.id);
     await publishStage(root, outputs, manifest, active, inputHash);
     if (
-      ["prepare", "solve", "masks", "cloud"].includes(stage) &&
+      ["prepare", "solve", "masks", "cloud", "scene"].includes(stage) &&
       manifest.conform &&
       stage !== queue.at(-1)
     ) {
