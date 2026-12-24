@@ -31,6 +31,10 @@ export async function runScene(
   const input: unknown = JSON.parse(new TextDecoder().decode(bytes));
   const problem = z.object({ error: z.string() }).safeParse(input);
   if (problem.success) throw new Error(`Scene: ${problem.data.error}`);
+  const counts = z.object({
+    setCount: z.int().nonnegative(),
+    subjectCounts: z.array(z.int().nonnegative()).length(count),
+  });
   const description = z
     .looseObject({
       plate: z.object({ width: z.int().min(4), height: z.int().min(4) }),
@@ -41,8 +45,8 @@ export async function runScene(
         metresPerUnit: z.number().optional(),
       }),
       geometry: z.string().nullable(),
-      setCount: z.int().nonnegative(),
-      subjectCounts: z.array(z.int().nonnegative()).length(count),
+      ...counts.shape,
+      preview: counts,
     })
     .parse(input);
   const path = join(root, "camera.blend");
@@ -66,8 +70,18 @@ export async function runScene(
   }
   await copyFile(path, join(destination, "camera.blend"), constants.COPYFILE_EXCL);
   await copyFile(join(root, "plate.mov"), join(destination, "plate.mov"), constants.COPYFILE_EXCL);
-  const { plate, frameCount, fps, scale, geometry, setCount, subjectCounts } = description;
-  const record = { version: 1, plate, frameCount, fps, scale, geometry, setCount, subjectCounts };
+  const { plate, frameCount, fps, scale, geometry, setCount, subjectCounts, preview } = description;
+  const record = {
+    version: 2,
+    plate,
+    frameCount,
+    fps,
+    scale,
+    geometry,
+    setCount,
+    subjectCounts,
+    preview,
+  };
   await writeFile(join(destination, "result.json"), `${JSON.stringify(record, null, 2)}\n`, {
     flag: "wx",
   });

@@ -3,7 +3,7 @@ export const build = `
 const { Matrix } = await import('mathutils');
 const scene = C.scene;
 for (const obj of D.objects.values()) D.objects.remove(obj, {do_unlink:true});
-const {plate, fps, scale, frames, transform, setCount, subjectCounts} = params;
+const {plate, fps, scale, frames, transform, preview: {setCount, subjectCounts}} = params;
 const r = scene.render;
 r.resolution_x = plate.width;
 r.resolution_y = plate.height;

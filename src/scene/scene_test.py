@@ -13,6 +13,7 @@ import numpy as np
 from src.cloud import scene_test as fixture
 
 SIZES = [(160, 90), (90, 160), (120, 90), (90, 90), (140, 60), (60, 140)]
+PREVIEW_CAP = 1_000_000
 LANDMARKS = np.array([[x, y, z] for x in (-0.8, 0.4) for y in (-0.5, 0.2) for z in (2.8, 6.5)])
 ANCHOR = dict(
     distance=dict(fromPoint=[0, 0, 0], toPoint=[0, 0, 2], metres=3),
@@ -33,6 +34,8 @@ const subjects = D.objects.values().filter(o => o.name.startsWith('Subject '));
 const frames = params.frames.map((f) => {
   s.frame_set(f);
   const visible = subjects.filter(o => !o.hide_render && !o.hide_viewport);
+  if (subjects.some(o => o.hide_render !== o.hide_viewport))
+    throw new Error('Subject visibility disagrees at frame ' + f);
   return {
     origin: [...camera.location], aspect: r.pixel_aspect_y / r.pixel_aspect_x,
     active: visible.map(cloud),
@@ -48,7 +51,8 @@ return {size:[r.resolution_x, r.resolution_y, r.resolution_percentage],
         plate:[camera.data.show_background_images, bg.source, bg.frame_method,
                bg.clip.filepath, [...bg.clip.size], bg.clip.frame_duration, bg.clip.frame_start,
                bg.clip.frame_offset],
-        set:cloud(D.objects.get('Set')), frames, units:s.unit_settings.system};
+        set:cloud(D.objects.get('Set')), frames, units:s.unit_settings.system,
+        resident:D.meshes.values().reduce((total, mesh) => total + mesh.vertices.length, 0)};
 """
 
 
@@ -90,13 +94,26 @@ def seed(root, stage, names):
     return out
 
 
-def inputs(root, width, height, count, anchor):
+def inputs(root, width, height, count, anchor, oversized):
     root.mkdir()
     views = [fixture.VIEWS[i % 2] for i in range(count)]
     with patch.multiple(fixture, PW=width, PH=height, VIEWS=views):
         fixture.write_inputs(root, [fixture.scene(i % 2) for i in range(count)])
         (root / "cloud").mkdir()
-        fixture.run_worker(root, root / "cloud", "full")
+        assert not fixture.run_worker(root, root / "cloud", "full").strip()
+    if oversized:
+        # The set and each subject fit alone, but together they exceed the budget.
+        for prefix in ("set", "subject/00000", "subject/00001"):
+            for kind in ("xyz", "rgb", "source"):
+                path = root / "cloud" / f"{prefix}-{kind}.npy"
+                np.save(path, np.resize(np.load(path), (400_000, 3)))
+        path = root / "cloud/result.json"
+        path.write_text(
+            json.dumps(
+                json.loads(path.read_text())
+                | dict(setCount=400_000, subjectCounts=[400_000, 400_000])
+            )
+        )
     (root / "prepare").mkdir()
     shutil.copyfile(root / "plate.mov", root / "take.mov")
     (root / "plate.mov").rename(root / "prepare/plate.mov")
@@ -145,10 +162,12 @@ def world(points, anchor):
 
 def check_scene(work, session, width, height, count, anchor):
     root = work / f"{width}x{height}"
-    views, cloud, cloud_name = inputs(root, width, height, count, anchor)
+    oversized = (width, height) == (140, 60)
+    views, _, cloud_name = inputs(root, width, height, count, anchor, oversized)
     before = shot(root, "plan", "guide")["stages"]["guide"]["inputHash"]
     built = shot(root, "run", "scene")["stages"]["scene"]
     assert built["state"] == "verified"
+    assert shot(root, "plan", "cloud")["stages"]["cloud"]["state"] == "verified"
     assert shot(root, "plan", "guide")["stages"]["guide"]["inputHash"] != before
     report = root / built["output"]
     result = json.loads(report.read_text())
@@ -168,9 +187,27 @@ def check_scene(work, session, width, height, count, anchor):
     scene = moved / report.relative_to(root).with_name("camera.blend")
     cloud = moved / ".shot" / cloud_name
     ba(session, "session.open", path=str(scene))
-    indices = sorted({0, 1, count - 1})
-    params = dict(frames=[i + 1 for i in indices], landmarks=world(LANDMARKS, anchor).tolist())
-    result = ba(session, "script.run", code=INSPECT, params=params)["result"]
+    indices = list(range(count))
+    visits = indices + ([36] if count == 73 else [])
+    params = dict(landmarks=world(LANDMARKS, anchor).tolist())
+
+    def inspect(indices, **overrides):
+        return ba(
+            session,
+            "script.run",
+            code=INSPECT,
+            params=params
+            | overrides
+            | {
+                "frames": [i + 1 for i in indices],
+            },
+        )["result"]
+
+    # Keep each reply below the Baku inline result limit, without reopening between visits.
+    batches = [inspect(visits[start : start + 16]) for start in range(0, len(visits), 16)]
+    result = batches[0]
+    assert result["resident"] <= PREVIEW_CAP, f"resident preview has {result['resident']} vertices"
+    saved_frames = [frame for batch in batches for frame in batch["frames"]]
     assert result["size"] == [width, height, 100]
     assert result["range"] == [1, count] and result["rate"] == 24
     assert all(result["locked"])
@@ -188,14 +225,19 @@ def check_scene(work, session, width, height, count, anchor):
 
     def points(data, prefix):
         xyz, rgb, source = fixture.read_cloud(cloud / prefix)
-        assert data[0] == len(xyz)
+        if oversized:
+            assert 0 < data[0] < len(xyz) == 400_000
+        else:
+            assert data[0] == len(xyz)
         np.testing.assert_allclose(data[1], world(xyz[0], anchor), atol=2e-6)
         np.testing.assert_allclose(data[2], [*(rgb[0] / 255), 1], atol=1 / 255)
         assert data[3] == source[0, 0]
 
     points(result["set"], "set")
     expected = [fixture.project(LANDMARKS, views[i]) + [fixture.DX, fixture.DY] for i in indices]
-    errors = np.linalg.norm(np.asarray([f["pixels"] for f in result["frames"]]) - expected, axis=2)
+    errors = np.linalg.norm(
+        np.asarray([f["pixels"] for f in saved_frames[:count]]) - expected, axis=2
+    )
     assert errors.max() <= 0.5, errors
     print(
         f"{width}x{height}: median {np.median(errors):.6f} px, "
@@ -203,22 +245,27 @@ def check_scene(work, session, width, height, count, anchor):
         f"worst {errors.max():.6f} px (frame {indices[np.argmax(errors) // len(LANDMARKS)] + 1})",
         flush=True,
     )
-    for i, saved in zip(indices, result["frames"], strict=True):
+    subjects = [sum(subject[0] for subject in frame["active"]) for frame in saved_frames[:count]]
+    assert result["resident"] == result["set"][0] + sum(subjects)
+    record = json.loads(scene.with_name("result.json").read_text())
+    assert record["preview"] == dict(setCount=result["set"][0], subjectCounts=subjects)
+    for i, saved in zip(visits, saved_frames, strict=True):
+        assert np.linalg.norm(saved["pixels"] - expected[i], axis=1).max() <= 0.5
         np.testing.assert_allclose(saved["origin"], world(views[i][1], anchor), atol=2e-6)
         assert abs(saved["aspect"] - fixture.K[0] / fixture.K[1]) < 1e-6
         (subject,) = saved["active"]
         points(subject, f"subject/{i:05}")
 
     if count == 73:
-        wrong = params | {"landmarks": (world(LANDMARKS, anchor) * [-1, 1, 1]).tolist()}
-        flipped = ba(session, "script.run", code=INSPECT, params=wrong)["result"]["frames"]
+        wrong = (world(LANDMARKS, anchor) * [-1, 1, 1]).tolist()
+        sample = [0, 1, 72]
+        expected = np.asarray(expected)[sample]
+        flipped = inspect(sample, landmarks=wrong)["frames"]
         assert (
             np.linalg.norm(np.asarray([f["pixels"] for f in flipped]) - expected, axis=2).max()
             > 0.5
         )
-        late = ba(session, "script.run", code=INSPECT, params=params | {"frames": [2, 3, 72]})[
-            "result"
-        ]["frames"]
+        late = inspect([1, 2, 71])["frames"]
         assert (
             np.linalg.norm(np.asarray([f["pixels"] for f in late]) - expected, axis=2).max() > 0.5
         )

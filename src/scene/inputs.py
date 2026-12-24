@@ -1,10 +1,50 @@
 import json
 import sys
+from itertools import accumulate, pairwise
 from pathlib import Path
 
 import numpy as np
 
 from src.solve.validate import cameras
+
+PREVIEW_LIMIT = 1_000_000
+
+
+def sample_preview(root, counts):
+    if any(type(count) is not int or count < 0 for count in counts):
+        raise ValueError("Cloud point counts must be nonnegative integers")
+    total = sum(counts)
+    if total <= PREVIEW_LIMIT:
+        return counts
+
+    # Reserve a sample per nonempty mesh, then apportion the rest without rounding over budget.
+    nonempty = sum(count > 0 for count in counts)
+    if nonempty > PREVIEW_LIMIT:
+        raise ValueError("The scene has more nonempty clouds than the preview point limit")
+    spare = PREVIEW_LIMIT - nonempty
+    extras = accumulate((max(0, count - 1) for count in counts), initial=0)
+    shares = (extra * spare // (total - nonempty) for extra in extras)
+    kept = [
+        int(count > 0) + end - start
+        for count, (start, end) in zip(counts, pairwise(shares), strict=True)
+    ]
+    for i, (count, keep) in enumerate(zip(counts, kept, strict=True)):
+        if keep == count:
+            continue
+        prefix = "set" if i == 0 else f"subject/{i - 1:05}"
+        # ponytail: sample rows; switch to spatial voxels if row ordering causes aliasing.
+        indices = np.arange(keep, dtype=np.int64) * count // keep
+        for column, dtype in (("xyz", "<f4"), ("rgb", "|u1"), ("source", "<u4")):
+            path = root / f"{prefix}-{column}.npy"
+            rows = np.load(path, mmap_mode="r", allow_pickle=False)
+            if rows.shape != (count, 3) or rows.dtype != np.dtype(dtype):
+                raise ValueError(f"Unexpected point layout: {path.name}")
+            # The caller supplied a private snapshot, so replacing its arrays leaves F007 intact.
+            sampled = path.with_suffix(".preview.npy")
+            np.save(sampled, rows[indices], allow_pickle=False)
+            del rows
+            sampled.replace(path)
+    return kept
 
 
 def describe(root, settings):
@@ -83,6 +123,7 @@ def describe(root, settings):
                 aspect=[max(1, 1 / aspect), max(1, aspect)],
             )
         )
+    set_count, *subjects = sample_preview(root, [cloud["setCount"], *cloud["subjectCounts"]])
     return dict(
         plate=solve["plate"],
         fps=24,
@@ -91,6 +132,7 @@ def describe(root, settings):
         geometry=solve.get("geometry"),
         setCount=cloud["setCount"],
         subjectCounts=cloud["subjectCounts"],
+        preview=dict(setCount=set_count, subjectCounts=subjects),
         transform=affine.tolist(),
         frames=frames,
     )
