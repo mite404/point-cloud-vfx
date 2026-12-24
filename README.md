@@ -3,9 +3,19 @@
 The goal is to turn a moving shot into an editable Blender point cloud and film it again from
 a new angle. The original video guides appearance. The point render guides motion and layout.
 
-This repository contains the [seven-stage PRD](docs/point-cloud-prd.md),
-[source tutorial](docs/claude-point-cloud-mirror.md) and
-[Blender notes](docs/blender-automation.md). The full video pipeline is not implemented.
+**An editor must be able to finish a new camera move without wiring nodes.** A prettier point
+cloud alone does not pass. The full video pipeline is not implemented.
+
+- [What counts as a successful reshoot][success]
+- [What the artist approves before paid inference][approval]
+- [How to test the premise before paying for a render][premise]
+
+For reference, see the [source tutorial](docs/claude-point-cloud-mirror.md) and
+[Blender notes](docs/blender-automation.md).
+
+[success]: docs/point-cloud-prd.md#release-requires-a-moving-shot
+[approval]: docs/point-cloud-prd.md#who-controls-the-shot
+[premise]: docs/point-cloud-prd.md#test-the-premise-before-paying-for-a-final-render
 
 ## Video references
 
