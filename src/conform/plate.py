@@ -23,10 +23,11 @@ LENS_ERROR = 0.25
 
 
 def probe(source, video):
-    entries = "stream=index,sample_rate"
+    entries = "stream=index,sample_rate,time_base"
     if video:
         entries = (
-            "stream=width,height,time_base,duration_ts,sample_aspect_ratio,color_space,"
+            "stream=width,height,time_base,start_pts,duration_ts,avg_frame_rate,sample_aspect_ratio,"
+            "color_space,"
             "color_transfer,color_primaries,color_range:stream_side_data=side_data_type,rotation,"
             "displaymatrix:frame=pts,duration,pkt_duration,width,height"
         )
@@ -65,6 +66,23 @@ def probe_media(source, args):
     return json.loads(result.stdout)
 
 
+def exclusive_end(stream, pts, last_duration, time_base):
+    if "duration_ts" in stream:
+        return (stream.get("start_pts", pts[0]) + stream["duration_ts"]) * time_base
+    packet_end = (pts[-1] + last_duration) * time_base
+    rate = stream.get("avg_frame_rate", "0/0")
+    if rate in {"0/0", "0/1"}:
+        return packet_end
+    period = 1 / (Fraction(rate) * time_base)
+    # A fractional constant cadence can lose part of its last packet on a coarse clock.
+    if last_duration < period < last_duration + 1 and all(
+        abs(tick - pts[0] - i * period) <= Fraction(1, 2) for i, tick in enumerate(pts)
+    ):
+        rounded_end = (pts[0] + len(pts) * period) * time_base
+        return max(packet_end, min(rounded_end, packet_end + time_base))
+    return packet_end
+
+
 def frame_map(probed, options):
     stream = probed["streams"][0]
     frames = probed.get("frames", [])
@@ -79,10 +97,8 @@ def frame_map(probed, options):
     start = pts[0] * time_base + Fraction(str(options["startSeconds"]))
     end = start + Fraction(options["frameCount"], FPS)
     last_duration = frames[-1].get("duration", frames[-1].get("pkt_duration", 0))
-    source_end = pts[-1] + last_duration if last_duration else pts[0] + stream.get("duration_ts", 0)
-    # The container can round the last PTS and packet duration down to whole source ticks.
-    # Allow a tick at the exclusive end, but never sample at or beyond the unadjusted end.
-    if end > (source_end + 1) * time_base or end - Fraction(1, FPS) >= source_end * time_base:
+    source_end = exclusive_end(stream, pts, last_duration, time_base)
+    if end > source_end:
         raise ValueError("Trim extends beyond the last source frame.")
     mapping = []
     for output_index in range(options["frameCount"]):
@@ -209,9 +225,12 @@ def audio_options(media, audio, start, end):
     # Floor/ceil errors in decimal timestamps are avoided by trimming on the sample clock.
     begin = round(start * rate)
     length = round((end - start) * rate)
+    # Ignore packet timestamp rounding, but fill gaps larger than a source tick without stretching.
+    tolerance = float(max(Fraction(audio["time_base"]), Fraction(1, rate)))
     filters = (
         f"asettb=1/{rate},atrim=start_pts={begin}:end_pts={begin + length},"
-        f"asetpts=PTS-({begin}),aresample=async=1:first_pts=0,"
+        f"asetpts=PTS-({begin}),aresample=async=1:first_pts=0:"
+        f"min_comp={tolerance}:min_hard_comp={tolerance},"
         f"apad=whole_len={length},atrim=end_sample={length}"
     )
     return [*INPUT, "-fd", str(media.fileno()), "-i", "fd:"], [
@@ -447,6 +466,8 @@ def validate_video(plate, report):
         (frame.get("width"), frame.get("height")) != size for frame in frames
     ):
         raise ValueError("Plate geometry does not match the requested picture transforms.")
+    if any(stream.get(key) != value for key, value in report["picture"]["plateColour"].items()):
+        raise ValueError("Plate colour tags do not match limited-range Rec.709.")
 
 
 def validate_audio(plate, report):
@@ -480,7 +501,8 @@ def validate(source, plate, mapping, options):
         [
             "-show_frames",
             "-show_entries",
-            "stream=codec_type,time_base,duration_ts,sample_aspect_ratio,sample_rate:"
+            "stream=codec_type,time_base,duration_ts,sample_aspect_ratio,sample_rate,"
+            "color_space,color_primaries,color_transfer,color_range:"
             "frame=media_type,pts,width,height,nb_samples",
         ],
     )

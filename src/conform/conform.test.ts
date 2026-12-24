@@ -423,6 +423,66 @@ test("a full second of Matroska accepts 24 output frames but rejects a 25th", as
   });
 }, 30_000);
 
+test("a fractional start cannot extend an exact-clock MOV past its end", async () => {
+  await withTake("geometry", async (dir) => {
+    await ffmpeg([
+      "-f",
+      "lavfi",
+      "-i",
+      "color=gray:s=160x96:r=24:d=1",
+      "-c:v",
+      "libx264",
+      "-video_track_timescale",
+      "24",
+      join(dir, "exact.mov"),
+    ]);
+    await Bun.write(
+      join(dir, "shot.json"),
+      JSON.stringify({
+        version: 1,
+        source: "exact.mov",
+        conform: { startSeconds: "1/48", frameCount: 24 },
+      }),
+    );
+    await expect(prepare(dir)).rejects.toThrow(/trim extends beyond/i);
+  });
+}, 30_000);
+
+test("a click after a 50 ms internal audio gap keeps its source presentation time", async () => {
+  await withTake("geometry", async (dir) => {
+    await ffmpeg([
+      "-f",
+      "lavfi",
+      "-i",
+      "color=gray:s=160x96:r=24:d=0.5",
+      "-f",
+      "lavfi",
+      "-i",
+      "aevalsrc=eq(n\\,4096):s=48000:d=0.5",
+      "-af",
+      "asetpts=PTS+2400*gte(N\\,4096)",
+      "-c:v",
+      "libx264",
+      "-c:a",
+      "pcm_s16le",
+      join(dir, "gap.mkv"),
+    ]);
+    await Bun.write(
+      join(dir, "shot.json"),
+      JSON.stringify({
+        version: 1,
+        source: "gap.mkv",
+        conform: { startSeconds: 0, frameCount: 9 },
+      }),
+    );
+    const result = await prepare(dir);
+    const pcm = await decode(join(dirname(result), "plate.mov"), false);
+    const samples = new Int16Array(pcm.slice().buffer);
+    expect(samples).toHaveLength(18_000);
+    expect(Array.from(samples.keys()).filter((i) => Math.abs(samples[i]!) > 1000)).toEqual([6480]);
+  });
+}, 30_000);
+
 test("normalizes the corners of a translated MOV quarter-turn", async () => {
   await withTake("geometry", async (dir) => {
     const file = join(dir, "take.mov");
@@ -457,6 +517,11 @@ test.each([
   ["cadence", "-itsscale 2", /cadence/i],
   ["geometry", "-vf crop=100:80 -c:v libx264", /geometry/i],
   ["audio", "-af atrim=end_sample=1000 -c:a pcm_s24le", /audio range/i],
+  [
+    "colour",
+    "-bsf:v h264_metadata=colour_primaries=6 -color_primaries smpte170m -movflags +write_colr",
+    /colour/i,
+  ],
   ["map", "", /frame map/i],
 ] as const)(
   "does not publish a staged plate with wrong %s",
