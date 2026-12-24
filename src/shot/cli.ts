@@ -2,8 +2,10 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, realpath, rename, type FileHandle } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
 
 const stages = {
+  assess: { deps: [], files: ["source"], costCents: 0 },
   prepare: { deps: [], files: ["source"], costCents: 0 },
   solve: { deps: ["prepare"], files: [], costCents: 0 },
   guide: { deps: ["solve"], files: ["camera.blend"], costCents: 0 },
@@ -32,6 +34,7 @@ const manifestSchema = z.strictObject({
   version: z.literal(1),
   source: z.string().min(1),
   sourceHash: hash.optional(),
+  assessmentOverrides: assessmentOverrides.optional(),
   approval: z.strictObject({ inputHash: hash, ceilingCents: z.int().nonnegative() }).optional(),
   verified: z
     .partialRecord(
@@ -66,10 +69,12 @@ const managed = ".shot";
 const artifact = "result.json";
 const defaultTarget: Stage = "finish";
 const fixtureVersion = 2;
+const assessmentVersion = 4;
 const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const now = () => new Date().toISOString();
-const digest = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+const digest = (bytes: string | Uint8Array) =>
+  new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 const fixtureBytes = (stage: Stage, inputHash: string) =>
   `${JSON.stringify({ stage, inputHash })}\n`;
 const message = (error: unknown) =>
@@ -83,6 +88,10 @@ const message = (error: unknown) =>
 const fdPath = (file: FileHandle) => `/proc/self/fd/${file.fd}`;
 const outputDir = (stage: Stage, id: string) => `${stage}-${id}`;
 const outputPath = (stage: Stage, id: string) => `${managed}/${outputDir(stage, id)}/${artifact}`;
+const artifactNames = (stage: Stage) =>
+  stage === "assess" ? [artifact, contactSheet] : [artifact];
+const outputDigest = (hashes: string[]) =>
+  hashes.length === 1 ? hashes[0] : digest(JSON.stringify(hashes));
 const cancelFile = (id: string) => `cancel-${id}`;
 
 class SourceUnavailable extends Error {}
@@ -134,7 +143,8 @@ async function regularFile(file: FileHandle, path: string) {
 
 async function fileHash(file: FileHandle) {
   const hasher = new Bun.CryptoHasher("sha256");
-  for await (const bytes of file.createReadStream({ autoClose: false })) hasher.update(bytes);
+  for await (const bytes of file.createReadStream({ autoClose: false, start: 0 }))
+    hasher.update(bytes);
   return hasher.digest("hex");
 }
 
@@ -144,9 +154,9 @@ async function readManifest(dir: string) {
   return manifestSchema.parse(JSON.parse(await file.readFile("utf8")));
 }
 
-async function writeNew(path: string, text: string) {
+async function writeNew(path: string, bytes: string | Uint8Array) {
   await using file = await open(path, "wx", 0o600);
-  await file.writeFile(text);
+  await file.writeFile(bytes);
   await file.sync();
 }
 
@@ -161,8 +171,8 @@ async function save(root: FileHandle, manifest: Manifest) {
 async function verifiedFile(dir: string, stage: Stage, manifest: Manifest) {
   const verified = manifest.verified[stage];
   if (!verified) return false;
-  await using file = await checked(dir, outputPath(stage, verified.id));
-  return !!file && (await fileHash(file)) === verified.outputHash;
+  await using output = await checked(dir, `${managed}/${outputDir(stage, verified.id)}`, true);
+  return !!output && (await outputHash(fdPath(output), stage)) === verified.outputHash;
 }
 
 async function inspectSource(dir: string, manifest: Manifest) {
@@ -200,10 +210,11 @@ async function inspect(dir: string, manifest: Manifest) {
     );
     const inputHash = digest(
       JSON.stringify([
-        fixtureVersion,
+        name === "assess" ? assessmentVersion : fixtureVersion,
         name,
         deps.map((dep) => dependencyHash(dep, plan[dep])),
         inputs,
+        ...(name === "assess" ? [manifest.assessmentOverrides ?? []] : []),
       ]),
     );
     const verified = manifest.verified[name];
@@ -320,11 +331,49 @@ function fixtureResult(attempt: Manifest["attempts"][number]) {
   }
 }
 
-async function validateArtifact(candidate: string, bytes: string) {
-  await using file = await checked(candidate, artifact);
-  const hash = digest(bytes);
-  if (!file || (await fileHash(file)) !== hash) throw new Error("Output validation failed.");
-  return hash;
+async function outputHash(candidate: string, stage: Stage) {
+  const hashes = [];
+  for (const name of artifactNames(stage)) {
+    await using file = await checked(candidate, name);
+    if (!file) return undefined;
+    hashes.push(await fileHash(file));
+  }
+  return outputDigest(hashes);
+}
+
+async function verifyOutput(candidate: string, stage: Stage, expected: string) {
+  if ((await outputHash(candidate, stage)) !== expected)
+    throw new Error("Output validation failed.");
+}
+
+async function assessSource(root: FileHandle, manifest: Manifest) {
+  await using source = await checked(fdPath(root), manifest.source);
+  if (!source || (await fileHash(source)) !== manifest.sourceHash) {
+    throw new SourceUnavailable("Source changed. Start a new shot for a replacement take.");
+  }
+  const { report, jpeg } = await assessCapture(`/proc/${process.pid}/fd/${source.fd}`);
+  if ((await fileHash(source)) !== manifest.sourceHash) {
+    throw new SourceUnavailable(
+      "Source changed during assessment. Restore it or start a new shot.",
+    );
+  }
+  const bytes = `${JSON.stringify({ ...report, overrides: manifest.assessmentOverrides ?? [] }, null, 2)}\n`;
+  return [bytes, jpeg];
+}
+
+async function writeStageOutput(
+  root: FileHandle,
+  candidate: string,
+  manifest: Manifest,
+  stage: Stage,
+  inputHash: string,
+) {
+  const bytes =
+    stage === "assess" ? await assessSource(root, manifest) : [fixtureBytes(stage, inputHash)];
+  for (const [index, name] of artifactNames(stage).entries()) {
+    await writeNew(join(candidate, name), bytes[index]!);
+  }
+  return outputDigest(bytes.map(digest))!;
 }
 
 async function checkDirectoryEntry(path: string, opened: FileHandle) {
@@ -344,15 +393,14 @@ async function publishStage(
 ) {
   const { stage, id } = active;
   const work = fdPath(outputs);
-  const bytes = fixtureBytes(stage, inputHash);
   const temp = await mkdtemp(join(work, "tmp-"));
   // ponytail: failed staging entries stay untracked; safe reclamation needs an ownership protocol.
   await using staging = await open(temp, directoryFlags);
   const candidate = fdPath(staging);
-  await writeNew(join(candidate, artifact), bytes);
+  const expected = await writeStageOutput(root, candidate, manifest, stage, inputHash);
   if (process.env.SHOT_FIXTURE_DELAY === stage) await Bun.sleep(1000);
   await checkCancellation(work, id);
-  await validateArtifact(candidate, bytes);
+  await verifyOutput(candidate, stage, expected);
   if ((await realpath(work)) !== join(await realpath(fdPath(root)), managed)) {
     throw new Error("Shot output directory moved during the run.");
   }
@@ -368,9 +416,9 @@ async function publishStage(
   await staging.sync();
   await rename(temp, destination);
   await checkDirectoryEntry(destination, staging);
-  const outputHash = await validateArtifact(candidate, bytes);
+  await verifyOutput(candidate, stage, expected);
   await outputs.sync();
-  manifest.verified[stage] = { id, inputHash, outputHash, verifiedAt: now() };
+  manifest.verified[stage] = { id, inputHash, outputHash: expected, verifiedAt: now() };
   if (attempt) attempt.state = "succeeded";
   await save(root, manifest);
 }
