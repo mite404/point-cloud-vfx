@@ -294,7 +294,7 @@ test.each(["escape", "symlink", "script", "stage", "output symlink"])(
 test("a swapped output directory cannot redirect cleanup outside the shot", () =>
   withShot(async (dir) => {
     const outside = await mkdtemp(join(scratch, "outside-shot-"));
-    await shot(dir, "run", "solve");
+    await shot(dir, "run", "cloud");
     const run = start(dir, ["run", "guide"], { SHOT_FIXTURE_DELAY: "guide" });
     try {
       const managed = join(dir, ".shot");
@@ -396,7 +396,7 @@ test.each([false, true])(
   "a replacement at the staging name survives (original damaged: %s)",
   (damage) =>
     withShot(async (dir) => {
-      await shot(dir, "run", "masks");
+      await shot(dir, "run", "cloud");
       const work = join(dir, ".shot");
       const run = start(dir, ["run", "guide"], { SHOT_FIXTURE_DELAY: "guide" });
       try {
