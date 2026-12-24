@@ -123,13 +123,14 @@ if (params.mirror) {
     C.scene.render.pixel_aspect_x = C.scene.render.pixel_aspect_y = 1;
     const mesh = set.data;
     mesh.vertices.add(1);
-    for (const [i, co] of [[0, [-1.5, 2.5, 0]], [1, [1.6, 8, 0]]]) {
+    for (const [i, co] of [[0, [-1.5, 4, 0]], [1, [-0.8, 8, 0]]]) {
       mesh.vertices[i].co = co;
       mesh.color_attributes.get('color').data[i].color_srgb = i === 0 ? [0,0,1,1] : [0,1,0,1];
     }
     mesh.update();
     const performer = D.objects.get('Subject 00000').data;
-    performer.vertices[0].co = [-0.7, 3, 0.55];
+    // At frame 2 the reflection sits just above and behind the reflected rail.
+    performer.vertices[0].co = [-1.76, 4.026, 0.18];
     performer.color_attributes.get('color').data[0].color_srgb = [1,0,0,1];
     performer.update();
     plane.rotation_euler = [0, Math.PI/2, Math.PI/4];
@@ -743,11 +744,16 @@ def check_mirror(root, session, render=False):
                 blue, green, red = image.astype(np.int16).transpose(2, 0, 1)
                 performers = (red - np.maximum(green, blue) > 80).astype(np.uint8)
                 assert cv2.connectedComponents(performers)[0] == 3, (mode, frame)
+                if frame == 2:
+                    overlap = image[42, 64]
+                    front_color = [255, 0, 0] if mode == "both" else [0, 0, 255]
+                    np.testing.assert_allclose(overlap, front_color, atol=35, err_msg=mode)
+                    assert performers[39, 64], f"{mode}: reflected performer hidden beside the rail"
                 front = 0 if mode == "both" and frame == 2 else 1
-                assert image[45, 112, front] > 150 and image[45, 112, 1 - front] < 40, (
+                assert image[45, 64, front] > 150 and image[45, 64, 1 - front] < 40, (
                     mode,
                     frame,
-                    image[45, 112],
+                    image[45, 64],
                 )
             ba(session, "session.shutdown")
         return
