@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, open, realpath, rename, type FileHandle } from "
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
+import { conformOptions, conformPlate } from "../conform/conform.ts";
 
 const stages = {
   assess: { deps: [], files: ["source"], costCents: 0 },
@@ -35,6 +36,7 @@ const manifestSchema = z.strictObject({
   source: z.string().min(1),
   sourceHash: hash.optional(),
   assessmentOverrides: assessmentOverrides.optional(),
+  conform: conformOptions.optional(),
   approval: z.strictObject({ inputHash: hash, ceilingCents: z.int().nonnegative() }).optional(),
   verified: z
     .partialRecord(
@@ -70,6 +72,8 @@ const artifact = "result.json";
 const defaultTarget: Stage = "finish";
 const fixtureVersion = 2;
 const assessmentVersion = 4;
+const conformVersion = 1;
+const managedPath = /^(?:\.shot(?:\/|[-]|$)|shot\.json(?:\/|$))/;
 const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const now = () => new Date().toISOString();
@@ -85,11 +89,20 @@ const message = (error: unknown) =>
     : error instanceof Error
       ? error.message
       : String(error);
-const fdPath = (file: FileHandle) => `/proc/self/fd/${file.fd}`;
+const fdPath = (file: FileHandle, pid: number | "self" = "self") => `/proc/${pid}/fd/${file.fd}`;
 const outputDir = (stage: Stage, id: string) => `${stage}-${id}`;
 const outputPath = (stage: Stage, id: string) => `${managed}/${outputDir(stage, id)}/${artifact}`;
-const artifactNames = (stage: Stage) =>
-  stage === "assess" ? [artifact, contactSheet] : [artifact];
+function artifactNames(stage: Stage, conform: Manifest["conform"]) {
+  if (stage === "assess") return [artifact, contactSheet];
+  if (stage !== "prepare" || !conform) return [artifact];
+  return [
+    artifact,
+    "plate.mov",
+    contactSheet,
+    ...(conform.lens ? ["lens.npz"] : []),
+    ...(conform.track ? ["track"] : []),
+  ];
+}
 const outputDigest = (hashes: string[]) =>
   hashes.length === 1 ? hashes[0] : digest(JSON.stringify(hashes));
 const cancelFile = (id: string) => `cancel-${id}`;
@@ -172,11 +185,15 @@ async function verifiedFile(dir: string, stage: Stage, manifest: Manifest) {
   const verified = manifest.verified[stage];
   if (!verified) return false;
   await using output = await checked(dir, `${managed}/${outputDir(stage, verified.id)}`, true);
-  return !!output && (await outputHash(fdPath(output), stage)) === verified.outputHash;
+  return (
+    !!output &&
+    (await outputHash(fdPath(output), artifactNames(stage, manifest.conform))) ===
+      verified.outputHash
+  );
 }
 
 async function inspectSource(dir: string, manifest: Manifest) {
-  if (/^(?:\.shot(?:\/|[-]|$)|shot\.json(?:\/|$))/.test(manifest.source)) {
+  if (managedPath.test(manifest.source)) {
     throw new Error("Source cannot be a managed shot path.");
   }
   await using source = await checked(dir, manifest.source);
@@ -189,10 +206,56 @@ async function inspectSource(dir: string, manifest: Manifest) {
 }
 
 function dependencyHash(stage: Stage, entry: Entry) {
-  // Plans can predict the exact bytes of a fixture that has not run yet.
+  // A pending fixture is predictable. An actual plate replaces this prediction after publication.
   return entry.state === "verified"
     ? entry.outputHash
     : digest(fixtureBytes(stage, entry.inputHash));
+}
+
+async function openTrack(dir: string, path: string) {
+  if (managedPath.test(path)) throw new Error("Track cannot be a managed shot path.");
+  const track = await checked(dir, path);
+  if (!track) throw new Error(`Track not found: ${path}`);
+  return track;
+}
+
+function prepareHash(
+  sourceHash: string,
+  conform: NonNullable<Manifest["conform"]>,
+  trackHash?: string,
+) {
+  return digest(JSON.stringify(["conform", conformVersion, sourceHash, conform, trackHash]));
+}
+
+async function stageInputHash(
+  dir: string,
+  manifest: Manifest,
+  sourceHash: string,
+  name: Stage,
+  plan: Record<Stage, Entry>,
+) {
+  const { conform } = manifest;
+  if (name === "prepare" && conform) {
+    await using track = conform.track ? await openTrack(dir, conform.track) : undefined;
+    return prepareHash(sourceHash, conform, track ? await fileHash(track) : undefined);
+  }
+  const { deps, files } = stages[name];
+  const inputs = await Promise.all(
+    files.map(async (file) => {
+      if (file === "source") return sourceHash;
+      await using input = await checked(dir, file);
+      return input ? await fileHash(input) : null;
+    }),
+  );
+  return digest(
+    JSON.stringify([
+      name === "assess" ? assessmentVersion : fixtureVersion,
+      name,
+      deps.map((dep) => dependencyHash(dep, plan[dep])),
+      inputs,
+      ...(name === "assess" ? [manifest.assessmentOverrides ?? []] : []),
+    ]),
+  );
 }
 
 async function inspect(dir: string, manifest: Manifest) {
@@ -200,23 +263,7 @@ async function inspect(dir: string, manifest: Manifest) {
   const sourceHash = await inspectSource(dir, manifest);
   const plan = {} as Record<Stage, Entry>;
   for (const name of names) {
-    const { deps, files } = stages[name];
-    const inputs = await Promise.all(
-      files.map(async (file) => {
-        if (file === "source") return sourceHash;
-        await using input = await checked(dir, file);
-        return input ? await fileHash(input) : null;
-      }),
-    );
-    const inputHash = digest(
-      JSON.stringify([
-        name === "assess" ? assessmentVersion : fixtureVersion,
-        name,
-        deps.map((dep) => dependencyHash(dep, plan[dep])),
-        inputs,
-        ...(name === "assess" ? [manifest.assessmentOverrides ?? []] : []),
-      ]),
-    );
+    const inputHash = await stageInputHash(dir, manifest, sourceHash, name, plan);
     const verified = manifest.verified[name];
     if (!verified) {
       plan[name] = { inputHash, state: "pending" };
@@ -226,7 +273,7 @@ async function inspect(dir: string, manifest: Manifest) {
     const ready = [
       valid,
       verified.inputHash === inputHash,
-      deps.every((dep) => plan[dep].state === "verified"),
+      stages[name].deps.every((dep) => plan[dep].state === "verified"),
     ];
     plan[name] = {
       inputHash,
@@ -331,18 +378,19 @@ function fixtureResult(attempt: Manifest["attempts"][number]) {
   }
 }
 
-async function outputHash(candidate: string, stage: Stage) {
+async function outputHash(candidate: string, files: string[], sync = false) {
   const hashes = [];
-  for (const name of artifactNames(stage)) {
+  for (const name of files) {
     await using file = await checked(candidate, name);
     if (!file) return undefined;
+    if (sync) await file.sync();
     hashes.push(await fileHash(file));
   }
   return outputDigest(hashes);
 }
 
-async function verifyOutput(candidate: string, stage: Stage, expected: string) {
-  if ((await outputHash(candidate, stage)) !== expected)
+async function verifyOutput(candidate: string, files: string[], expected: string) {
+  if ((await outputHash(candidate, files)) !== expected)
     throw new Error("Output validation failed.");
 }
 
@@ -351,7 +399,7 @@ async function assessSource(root: FileHandle, manifest: Manifest) {
   if (!source || (await fileHash(source)) !== manifest.sourceHash) {
     throw new SourceUnavailable("Source changed. Start a new shot for a replacement take.");
   }
-  const { report, jpeg } = await assessCapture(`/proc/${process.pid}/fd/${source.fd}`);
+  const { report, jpeg } = await assessCapture(fdPath(source, process.pid));
   if ((await fileHash(source)) !== manifest.sourceHash) {
     throw new SourceUnavailable(
       "Source changed during assessment. Restore it or start a new shot.",
@@ -361,17 +409,55 @@ async function assessSource(root: FileHandle, manifest: Manifest) {
   return [bytes, jpeg];
 }
 
+async function writeConformOutput(
+  root: FileHandle,
+  staging: FileHandle,
+  manifest: Manifest,
+  conform: NonNullable<Manifest["conform"]>,
+  inputHash: string,
+  files: string[],
+) {
+  const candidate = fdPath(staging);
+  const dir = fdPath(root);
+  await using source = await checked(dir, manifest.source);
+  if (!source) throw new SourceUnavailable(`Source not found: ${manifest.source}`);
+  const sourceHash = await fileHash(source);
+  if (sourceHash !== manifest.sourceHash) {
+    throw new SourceUnavailable("Source changed. Start a new shot for a replacement take.");
+  }
+  await using track = conform.track ? await openTrack(dir, conform.track) : undefined;
+  const trackBytes = await track?.readFile();
+  if (prepareHash(sourceHash, conform, trackBytes && digest(trackBytes)) !== inputHash) {
+    throw new ShotStop(
+      "blocked",
+      "Track changed during the run. Use resume with the current inputs.",
+    );
+  }
+  if (trackBytes) await writeNew(join(candidate, "track"), trackBytes);
+  await conformPlate(fdPath(source, process.pid), fdPath(staging, process.pid), conform);
+  if ((await fileHash(source)) !== sourceHash) {
+    throw new SourceUnavailable("Source changed during conform. Restore it or start a new shot.");
+  }
+  const expected = await outputHash(candidate, files, true);
+  if (!expected) throw new Error("Conform did not produce all plate artifacts.");
+  return expected;
+}
+
 async function writeStageOutput(
   root: FileHandle,
-  candidate: string,
+  staging: FileHandle,
   manifest: Manifest,
   stage: Stage,
   inputHash: string,
+  files: string[],
 ) {
+  if (stage === "prepare" && manifest.conform) {
+    return writeConformOutput(root, staging, manifest, manifest.conform, inputHash, files);
+  }
   const bytes =
     stage === "assess" ? await assessSource(root, manifest) : [fixtureBytes(stage, inputHash)];
-  for (const [index, name] of artifactNames(stage).entries()) {
-    await writeNew(join(candidate, name), bytes[index]!);
+  for (const [index, name] of files.entries()) {
+    await writeNew(join(fdPath(staging), name), bytes[index]!);
   }
   return outputDigest(bytes.map(digest))!;
 }
@@ -397,10 +483,11 @@ async function publishStage(
   // ponytail: failed staging entries stay untracked; safe reclamation needs an ownership protocol.
   await using staging = await open(temp, directoryFlags);
   const candidate = fdPath(staging);
-  const expected = await writeStageOutput(root, candidate, manifest, stage, inputHash);
+  const files = artifactNames(stage, manifest.conform);
+  const expected = await writeStageOutput(root, staging, manifest, stage, inputHash, files);
   if (process.env.SHOT_FIXTURE_DELAY === stage) await Bun.sleep(1000);
   await checkCancellation(work, id);
-  await verifyOutput(candidate, stage, expected);
+  await verifyOutput(candidate, files, expected);
   if ((await realpath(work)) !== join(await realpath(fdPath(root)), managed)) {
     throw new Error("Shot output directory moved during the run.");
   }
@@ -416,7 +503,7 @@ async function publishStage(
   await staging.sync();
   await rename(temp, destination);
   await checkDirectoryEntry(destination, staging);
-  await verifyOutput(candidate, stage, expected);
+  await verifyOutput(candidate, files, expected);
   await outputs.sync();
   manifest.verified[stage] = { id, inputHash, outputHash: expected, verifiedAt: now() };
   if (attempt) attempt.state = "succeeded";
@@ -444,6 +531,9 @@ async function runStages(
     await save(root, manifest);
     await checkCancellation(fdPath(outputs), active.id);
     await publishStage(root, outputs, manifest, active, inputHash);
+    if (stage === "prepare" && manifest.conform && queue.length > 1) {
+      plan = (await inspect(fdPath(root), manifest)).stages;
+    }
   }
   await checkCancellation(fdPath(outputs), active.id);
 }

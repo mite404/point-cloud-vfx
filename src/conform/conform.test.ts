@@ -1,0 +1,269 @@
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { runShotCommand } from "../shot/cli.ts";
+import { probeCommand } from "../subprocess.ts";
+
+const scratch = join(import.meta.dir, "../../.amp/in");
+const width = 160;
+const height = 96;
+const frameBytes = width * height;
+const ffmpeg = (args: string[], input?: Blob) =>
+  probeCommand(["ffmpeg", "-v", "error", "-filter_threads", "1", ...args], 20_000, input);
+
+async function withTake(rate: string, check: (dir: string) => Promise<void>) {
+  await mkdir(scratch, { recursive: true });
+  const dir = await mkdtemp(join(scratch, "conform-test-"));
+  try {
+    const frames = Array.from({ length: 16 }, (_, index) => {
+      const pixels = new Uint8Array(frameBytes).fill(24 + index * 12);
+      for (let y = 4; y < 20; y++) pixels.fill(220, y * width + 4, y * width + 24);
+      return pixels;
+    });
+    const filter =
+      rate === "vfr"
+        ? ",settb=1/24000,setpts=N*1000+200*eq(N\\,2)+1200*eq(N\\,4)+1000*gte(N\\,5)"
+        : "";
+    await ffmpeg(
+      [
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "gray",
+        "-video_size",
+        `${width}x${height}`,
+        "-framerate",
+        ["vfr", "geometry", "offset"].includes(rate) ? "24" : rate,
+        "-i",
+        "pipe:0",
+        ...(rate === "offset" ? ["-itsoffset", "0.25"] : []),
+        ...(rate === "geometry"
+          ? []
+          : ["-f", "lavfi", "-i", "aevalsrc=eq(n\\,8000):s=48000:d=0.5"]),
+        "-vf",
+        `drawtext=text=%{n}:x=40:y=30:fontsize=20:fontcolor=white${filter}${rate === "geometry" ? ",setsar=3/2" : ""}`,
+        "-fps_mode",
+        "passthrough",
+        "-enc_time_base",
+        "1/24000",
+        "-c:v",
+        "libx264",
+        "-qp",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
+        "-c:a",
+        "pcm_s16le",
+        ...(rate === "offset" ? ["-output_ts_offset", "0.125"] : []),
+        join(dir, "base.mov"),
+      ],
+      new Blob(frames),
+    );
+    await ffmpeg([
+      ...(rate === "geometry" ? ["-display_rotation", "90"] : []),
+      "-copyts",
+      "-i",
+      join(dir, "base.mov"),
+      "-map",
+      "0",
+      "-c",
+      "copy",
+      join(dir, "take.mov"),
+    ]);
+    await check(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function writeShot(dir: string, conform: object) {
+  await Bun.write(
+    join(dir, "shot.json"),
+    JSON.stringify({ version: 1, source: "take.mov", conform }),
+  );
+}
+
+async function prepare(dir: string) {
+  const result = await runShotCommand(["run", dir, "prepare"]);
+  if (!("stages" in result) || !result.stages.prepare.output) throw new Error("No prepared output");
+  return join(dir, result.stages.prepare.output);
+}
+
+async function decode(path: string, video: boolean) {
+  return ffmpeg([
+    "-i",
+    path,
+    "-map",
+    video ? "0:v:0" : "0:a:0",
+    ...(video
+      ? ["-fps_mode", "passthrough", "-pix_fmt", "gray", "-threads", "1", "-f", "rawvideo"]
+      : ["-f", "s16le"]),
+    "pipe:1",
+  ]);
+}
+
+test.each([
+  ["24", 0.05, [1, 2, 3, 4, 5, 6], [1000, 2000, 3000, 4000, 5000, 6000]],
+  ["24000/1001", 0, [0, 0, 1, 2, 3, 4], [0, 0, 1001, 2002, 3003, 4004]],
+  ["30", 0.05, [1, 2, 4, 5, 6, 7], [800, 1600, 3200, 4000, 4800, 5600]],
+  ["vfr", 0.05, [1, 2, 3, 3, 4, 5], [1000, 2200, 3000, 3000, 5200, 6000]],
+] as const)(
+  "conforms %s by presentation time with sample-locked audio",
+  async (rate, start, indexes, pts) => {
+    await withTake(rate, async (dir) => {
+      const master = Bun.file(join(dir, "take.mov"));
+      const hash = async () =>
+        new Bun.CryptoHasher("sha256").update(await master.bytes()).digest("hex");
+      const original = await hash();
+      await writeShot(dir, { startSeconds: start, frameCount: 6 });
+      const result = await prepare(dir);
+      const plate = join(dirname(result), "plate.mov");
+      const [pixels, pcm] = await Promise.all([decode(plate, true), decode(plate, false)]);
+      expect(pixels.length).toBe(frameBytes * 6);
+      const decoded = indexes.map(
+        (_, i) => Math.round((pixels[i * frameBytes + frameBytes - 1]! - 24) / 12) + 0,
+      );
+      expect(decoded).toEqual([...indexes]);
+      const samples = new Int16Array(pcm.slice().buffer);
+      expect(samples.length).toBe(12_000);
+      const clicks = Array.from(samples.keys()).filter((i) => Math.abs(samples[i]!) > 1000);
+      expect(clicks).toEqual([start === 0 ? 8000 : 5600]);
+      const report = await Bun.file(result).json();
+      expect(report.sourceTimeBase).toBe("1/24000");
+      expect(report.frames).toEqual(
+        indexes.map((sourceIndex, outputIndex) => ({
+          outputIndex,
+          sourceIndex,
+          sourcePts: pts[outputIndex],
+        })),
+      );
+      expect(await hash()).toBe(original);
+      expect(await Bun.file(join(dirname(result), "contact-sheet.jpg")).exists()).toBe(true);
+    });
+  },
+  30_000,
+);
+
+test("applies rotation and pixel aspect once, retains both lens directions and pins a supplied track", async () => {
+  await withTake("geometry", async (dir) => {
+    const track = join(dir, "camera.json");
+    await Bun.write(track, '{"scale":2}');
+    const lens = { fx: 90, fy: 160, cx: 45, cy: 116, distortion: [-0.12, 0.015, 0.003, -0.002, 0] };
+    await writeShot(dir, {
+      startSeconds: 0,
+      frameCount: 1,
+      track: "camera.json",
+      lens,
+      crop: { x: 2, y: 4, width: 90, height: 230 },
+    });
+    const result = await prepare(dir);
+    const out = dirname(result);
+    const report = await Bun.file(result).json();
+    expect(report.picture).toMatchObject({
+      rotation: 90,
+      pixelAspect: "3:2",
+      width: 90,
+      height: 230,
+      crop: { x: 2, y: 4, width: 90, height: 230 },
+    });
+    const metadata = await probeCommand(
+      ["ffprobe", "-v", "error", "-show_streams", "-of", "json", join(out, "plate.mov")],
+      5000,
+    );
+    const streams = JSON.parse(new TextDecoder().decode(metadata)).streams;
+    expect(streams).toMatchObject([
+      {
+        width: 90,
+        height: 230,
+        sample_aspect_ratio: "1:1",
+        color_space: "bt709",
+        color_primaries: "bt709",
+        color_transfer: "bt709",
+        color_range: "tv",
+      },
+    ]);
+    const pixels = await decode(join(out, "plate.mov"), true);
+    expect(pixels).toHaveLength(90 * 230);
+    expect(pixels[207 * 90 + 10]).toBeGreaterThan(170);
+    expect(pixels[201 * 90 + 10]).toBeLessThan(80);
+    expect(pixels[12 * 90 + 10]).toBeLessThan(80);
+    await probeCommand(
+      [
+        "uv",
+        "run",
+        "--locked",
+        "python",
+        "-c",
+        `import sys, cv2 as cv, numpy as np
+with np.load(sys.argv[1]) as maps:
+    forward = maps['distorted_to_undistorted']
+    inverse = maps['undistorted_to_distorted']
+assert forward.shape == inverse.shape == (240, 96, 2)
+y, x = np.mgrid[20:221:10, 12:85:8].astype(np.float32)
+grid = np.stack([x, y], axis=-1)
+assert np.max(np.abs(inverse[20:221:10, 12:85:8] - grid)) > 2
+for first, second in ((forward, inverse), (inverse, forward)):
+    sampled = first[20:221:10, 12:85:8]
+    recovered = cv.remap(second, sampled, None, cv.INTER_LINEAR)
+    assert np.linalg.norm(grid - recovered, axis=-1).max() <= 0.25`,
+        join(out, "lens.npz"),
+      ],
+      5000,
+    );
+    expect(await Bun.file(join(out, "track")).text()).toBe('{"scale":2}');
+    expect(await prepare(dir)).toBe(result);
+    await Bun.write(track, '{"scale":4}');
+    const updated = await prepare(dir);
+    expect(updated).not.toBe(result);
+    expect(await Bun.file(join(dirname(updated), "track")).text()).toBe('{"scale":4}');
+  });
+}, 30_000);
+
+test("downstream stages use the published plate, and an overlong trim cannot replace it", async () => {
+  await withTake("24", async (dir) => {
+    await writeShot(dir, { startSeconds: "1/24", frameCount: 2 });
+    const first = await runShotCommand(["run", dir, "guide"]);
+    expect(first).toMatchObject({
+      stages: { prepare: { state: "verified" }, guide: { state: "verified" } },
+    });
+    if (!("stages" in first) || !first.stages.prepare.output) throw new Error("No prepared output");
+    const report = await Bun.file(join(dir, first.stages.prepare.output)).json();
+    expect(report.frames[0]).toEqual({ outputIndex: 0, sourceIndex: 1, sourcePts: 1000 });
+    const path = join(dir, "shot.json");
+    const manifest = await Bun.file(path).json();
+    await Bun.write(
+      path,
+      JSON.stringify({ ...manifest, conform: { startSeconds: 0.5, frameCount: 10 } }),
+    );
+    await expect(prepare(dir)).rejects.toThrow(/trim extends beyond/i);
+    expect((await Bun.file(path).json()).verified).toEqual(manifest.verified);
+  });
+}, 30_000);
+
+test("uses the video clock when audio starts late or outside the trim", async () => {
+  await withTake("offset", async (dir) => {
+    for (const [startSeconds, frameCount, clicks] of [
+      [0.2, 7, [10400]],
+      [0, 3, []],
+    ] as const) {
+      await writeShot(dir, { startSeconds, frameCount });
+      const result = await prepare(dir);
+      const report = await Bun.file(result).json();
+      expect(report.sourceStart).toBe(startSeconds ? "13/40" : "1/8");
+      const pcm = await decode(join(dirname(result), "plate.mov"), false);
+      const samples = new Int16Array(pcm.slice().buffer);
+      expect(samples).toHaveLength(frameCount * 2000);
+      expect(Array.from(samples.keys()).filter((i) => Math.abs(samples[i]!) > 1000)).toEqual([
+        ...clicks,
+      ]);
+    }
+  });
+}, 30_000);

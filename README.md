@@ -103,10 +103,10 @@ CPU orb report, version 1, recorded at `2026-12-23T07:14:14.005Z` for 73 frames:
 
 ## Plan and resume a local fixture shot
 
-The shot runner requires Linux with `/proc` and util-linux `flock`. The pipeline stages write
-small JSON fixtures without running Blender, contacting a provider or spending money. The optional
-`assess` target reads video locally using FFmpeg, FFprobe and OpenCV. Run preflight separately to
-check the tools for future pipeline stages.
+The shot runner requires Linux with `/proc` and util-linux `flock`. Without a `conform` trim, the
+pipeline stages write small JSON fixtures without running Blender, contacting a provider or spending
+money. The `assess` target and an explicit `prepare` trim read video locally using FFmpeg, FFprobe
+and OpenCV. Run preflight separately to check the tools for future pipeline stages.
 
 Put a source clip and this `shot.json` in a shot directory, for example `shots/take-a/`:
 
@@ -178,6 +178,46 @@ the decision alongside the findings. A detected cut cannot be overridden.
 ```
 
 Use the [shooting checklist](docs/shooting-checklist.md) when planning a replacement take.
+
+## Conform a working plate to 24 fps
+
+Add `conform` to `shot.json` to select a trim from a self-contained SDR MP4, MOV or Matroska video.
+Use a decimal number of seconds or an exact fraction such as `"1/24"` for `startSeconds`. The offset
+starts at the first video presentation timestamp. `frameCount` sets the duration at 24 fps.
+
+```json
+{
+  "version": 1,
+  "source": "take.mp4",
+  "conform": { "startSeconds": 0, "frameCount": 73 }
+}
+```
+
+```sh
+bun run shot run shots/take-a prepare
+```
+
+Open `stages.prepare.output` for `result.json`. The same directory contains `plate.mov` and the
+numbered `contact-sheet.jpg`. Each map row records the zero-based output index and source index,
+plus the integer `sourcePts` in `sourceTimeBase` units. At each 24 fps instant, the plate holds the
+last source picture presented at or before that instant. A source picture can repeat or be skipped.
+The first audio stream, if present, uses the same time range and keeps its sample rate.
+`sourceStart` and `sourceEnd` record the exact half-open range in seconds. The runner leaves the
+master unchanged.
+
+The plate uses square pixels and limited-range Rec.709. Conform records the input colour tags and
+assumes Rec.709 limited range for missing tags. HDR conversion is out of scope. Conform corrects
+pixel aspect first, then applies an unmirrored right-angle rotation. If you have calibration, add
+`lens` with `fx`, `fy`, `cx`, `cy` and `distortion: [k1, k2, p1, p2, k3]` in upright square-pixel
+coordinates. `lens.npz` stores `distorted_to_undistorted` and `undistorted_to_distorted` as float
+arrays indexed by `[y, x]`, with `(x, y)` values. The maps must round-trip within 0.25 px wherever
+both sides are in bounds. Conform applies optional `crop: { x, y, width, height }` after the lens
+correction. Add the crop origin back to a plate coordinate before using the inverse map.
+
+Set `track` inside `conform` to a shot-relative file path to preserve a supplied track. Conform
+copies the track byte for byte as `track`. It does not solve, retime or convert camera data.
+If you exercise fixture generation on a real plate, run `prepare` before taking the approval hash
+from `plan`. The final hash depends on the published plate and its maps.
 
 ## Script Blender through the contract
 
