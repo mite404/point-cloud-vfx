@@ -161,6 +161,14 @@ async function shot(dir: string, env: Record<string, string>, action?: string, s
   return JSON.parse(stdout);
 }
 
+async function reviewGuide(dir: string, env: Record<string, string>) {
+  const { stages } = await shot(dir, env, "run", "coverage");
+  const path = join(dir, "shot.json");
+  const manifest = await Bun.file(path).json();
+  manifest.sceneApproval = { inputHash: stages.guide.inputHash, approvedBy: "fixture artist" };
+  await Bun.write(path, JSON.stringify(manifest));
+}
+
 async function rejected(dir: string) {
   const dirs = (await readdir(join(dir, ".shot"))).filter((name) => name.startsWith("tmp-"));
   return dirs.map((name) => join(dir, ".shot", name));
@@ -274,6 +282,7 @@ test(
       await artistMattes(dir);
       const artist = join(dir, "mattes/subject/00002.png");
       const previous = await Bun.file(artist).bytes();
+      await reviewGuide(dir, {});
       const before = await shot(dir, {}, "run", "guide");
       expect(before.stages.masks.state).toBe("verified");
       expect(before.stages.cloud.state).toBe("verified");
@@ -504,6 +513,7 @@ test(
     fixture(async (dir, env) => {
       await approve(dir);
       await artistMattes(dir);
+      await reviewGuide(dir, env);
       const folder = await verified(dir, env, 3, 72, 48, "guide");
       expect((await shot(dir, env)).stages.solve.output).toBe(
         `${folder.slice(dir.length + 1)}/result.json`,
@@ -617,6 +627,7 @@ test(
       const before = await shot(dir, env);
       await artistMattes(dir);
       const noRuntime = { VISTA4D_ROOT: "", VISTA4D_PYTHON: "", PI3X_CHECKPOINT: "" };
+      await reviewGuide(dir, noRuntime);
       const after = await shot(dir, noRuntime, "run", "guide");
       expect(after.stages.solve).toEqual(before.stages.solve);
       expect(after.stages.guide.state).toBe("verified");

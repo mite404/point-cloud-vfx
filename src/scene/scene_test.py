@@ -637,7 +637,7 @@ def check_nodes(root, session):
     result = evaluate()
     check_markers(result)
     check_markers(evaluate(density="Full"))
-    assert (result["groups"], result["materials"], result["objects"]) == (1, 1, 77)
+    assert (result["groups"], result["materials"], result["objects"]) == (1, 1, 78)
     assert all(subject[0] == 2 for _, subject in evaluate(filter=False)["frames"])
     assert all(subject == result["frames"][1][1] for _, subject in evaluate(frame=73)["frames"])
     try:

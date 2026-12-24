@@ -26,6 +26,7 @@ import {
   matteNames,
   processMasks,
 } from "../masks/masks.ts";
+import { runCoverage } from "../scene/coverage.ts";
 import { runScene, sceneCacheFiles, sceneOptions } from "../scene/scene.ts";
 import {
   hashCheckpoint,
@@ -48,7 +49,8 @@ const stages = {
   masks: { deps: ["solve"], files: [], costCents: 0 },
   cloud: { deps: ["prepare", "solve", "masks"], files: [], costCents: 0 },
   scene: { deps: ["prepare", "solve", "masks", "cloud"], files: [], costCents: 0 },
-  guide: { deps: ["scene"], files: ["camera.blend"], costCents: 0 },
+  coverage: { deps: ["scene"], files: [], costCents: 0 },
+  guide: { deps: ["coverage"], files: ["camera.blend"], costCents: 0 },
   generation: { deps: ["guide"], files: [], costCents: 800 },
   finish: { deps: ["generation"], files: ["grade.json"], costCents: 0 },
 } as const;
@@ -79,6 +81,9 @@ const manifestSchema = z.strictObject({
   masks: maskOptions.optional(),
   cloud: cloudOptions.optional(),
   scene: sceneOptions.optional(),
+  sceneApproval: z
+    .strictObject({ inputHash: hash, approvedBy: z.string().trim().min(1) })
+    .optional(),
   approval: z.strictObject({ inputHash: hash, ceilingCents: z.int().nonnegative() }).optional(),
   verified: z
     .partialRecord(
@@ -123,7 +128,8 @@ const assessmentVersion = 4;
 const conformVersion = 1;
 const masksVersion = 1;
 const cloudVersion = 1;
-const sceneVersion = 7;
+const sceneVersion = 8;
+const coverageVersion = 1;
 const matteFolder = "mattes";
 const maskShape = z.object({
   frameCount: z.int().positive(),
@@ -163,6 +169,7 @@ const conformArtifacts: Partial<
     matteOutputs.flatMap((kind) => matteNames(frameCount).map((name) => `${kind}/${name}`)),
   cloud: ({ frameCount }) => cloudFiles(frameCount),
   scene: ({ frameCount }) => ["camera.blend", "plate.mov", ...sceneCacheFiles(frameCount)],
+  coverage: () => ["coverage.png"],
 };
 function artifactNames(stage: Stage, conform: Manifest["conform"]) {
   if (stage === "assess") return [artifact, contactSheet];
@@ -362,6 +369,33 @@ async function inspectMatteInputs(dir: string, count: number, manifest: Manifest
   }
 }
 
+function coverageHash(sceneHash: string | undefined, cameraHash: string | undefined) {
+  return digest(JSON.stringify(["coverage", coverageVersion, sceneHash, cameraHash]));
+}
+
+function sceneBlock(manifest: Manifest, inputHash: string) {
+  if (!manifest.conform) return;
+  if (!manifest.sceneApproval)
+    return "Scene approval required. Review coverage before running guide.";
+  if (manifest.sceneApproval.inputHash !== inputHash)
+    return "Stale scene approval. Review coverage and approve the current guide input hash.";
+}
+
+async function reviewHash(dir: string, name: "coverage" | "guide", plan: Record<Stage, Entry>) {
+  if (name === "coverage") {
+    await using camera = await checked(dir, "camera.blend");
+    return coverageHash(dependencyHash("scene", plan.scene), camera && (await fileHash(camera)));
+  }
+  return digest(
+    JSON.stringify([
+      "guide",
+      fixtureVersion,
+      plan.coverage.inputHash,
+      dependencyHash("coverage", plan.coverage),
+    ]),
+  );
+}
+
 async function stageInputHash(
   dir: string,
   manifest: Manifest,
@@ -387,11 +421,15 @@ async function stageInputHash(
     };
   }
   if (name === "masks") return inspectMatteInputs(dir, conform.frameCount, manifest, plan.solve);
-  if (name === "cloud" || name === "scene") {
-    const [version, settings] = {
-      cloud: [cloudVersion, cloudSettings(manifest.cloud)],
-      scene: [sceneVersion, manifest.scene ?? {}],
-    }[name];
+  if (name === "coverage" || name === "guide")
+    return { inputHash: await reviewHash(dir, name, plan) };
+  const bundles: Partial<Record<Stage, [number, unknown]>> = {
+    cloud: [cloudVersion, cloudSettings(manifest.cloud)],
+    scene: [sceneVersion, manifest.scene ?? {}],
+  };
+  const bundle = bundles[name];
+  if (bundle) {
+    const [version, settings] = bundle;
     return {
       inputHash: digest(
         JSON.stringify([
@@ -466,6 +504,7 @@ async function inspect(dir: string, manifest: Manifest) {
     const ready =
       !input.inputError &&
       verified.inputHash === input.inputHash &&
+      (name !== "guide" || !sceneBlock(manifest, input.inputHash)) &&
       stages[name].deps.every((dep) => plan[dep].state === "verified") &&
       (await verifiedFile(dir, name, manifest));
     plan[name] = {
@@ -914,6 +953,47 @@ async function writeSceneOutput(
   }
 }
 
+async function writeCoverageOutput(
+  root: FileHandle,
+  staging: FileHandle,
+  manifest: Manifest,
+  count: number,
+  inputHash: string,
+  files: string[],
+) {
+  const scene = manifest.verified.scene;
+  if (!scene) throw new Error("Coverage requires a verified scene.");
+  const dir = fdPath(root);
+  const bundle = `${managed}/${outputDir("scene", scene.id)}`;
+  const scratch = await mkdtemp(join(tmpdir(), "shot-coverage-"));
+  try {
+    await mkdir(join(scratch, "cloud-full"));
+    for (const name of artifactNames("scene", manifest.conform)) {
+      await using source = await checked(dir, `${bundle}/${name}`);
+      if (!source) throw new Error(`Missing coverage input: ${name}`);
+      await copyFile(fdPath(source), join(scratch, name), constants.COPYFILE_EXCL);
+    }
+    if ((await stageOutputHash(scratch, "scene", manifest.conform)) !== scene.outputHash)
+      throw new ShotStop("blocked", "Scene changed during coverage. Rebuild the verified scene.");
+    await using artist = await checked(dir, "camera.blend");
+    let cameraHash: string | undefined;
+    if (artist) {
+      const path = join(scratch, "camera.blend");
+      await copyFile(fdPath(artist), path);
+      await using copy = await checked(scratch, "camera.blend");
+      cameraHash = await fileHash(copy!);
+    }
+    if (coverageHash(scene.outputHash, cameraHash) !== inputHash)
+      throw new ShotStop("blocked", "Working scene changed during coverage. Run coverage again.");
+    await runCoverage(scratch, fdPath(staging, process.pid), count);
+    const expected = await outputHash(fdPath(staging), files, true);
+    if (!expected) throw new Error("Coverage did not produce a report and contact sheet.");
+    return expected;
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 async function writeStageOutput(
   root: FileHandle,
   staging: FileHandle,
@@ -924,18 +1004,17 @@ async function writeStageOutput(
 ) {
   const { conform } = manifest;
   if (conform) {
-    switch (stage) {
-      case "prepare":
-        return writeConformOutput(root, staging, manifest, conform, inputHash, files);
-      case "solve":
-        return writeSolveOutput(root, staging, manifest, files);
-      case "masks":
-        return writeMasksOutput(root, staging, manifest, conform.frameCount, inputHash, files);
-      case "cloud":
-        return writeCloudOutput(root, staging, manifest, files);
-      case "scene":
-        return writeSceneOutput(root, staging, manifest, conform.frameCount, files);
-    }
+    const writers: Partial<Record<Stage, () => Promise<string>>> = {
+      prepare: () => writeConformOutput(root, staging, manifest, conform, inputHash, files),
+      solve: () => writeSolveOutput(root, staging, manifest, files),
+      masks: () => writeMasksOutput(root, staging, manifest, conform.frameCount, inputHash, files),
+      cloud: () => writeCloudOutput(root, staging, manifest, files),
+      scene: () => writeSceneOutput(root, staging, manifest, conform.frameCount, files),
+      coverage: () =>
+        writeCoverageOutput(root, staging, manifest, conform.frameCount, inputHash, files),
+    };
+    const write = writers[stage];
+    if (write) return write();
   }
   const bytes =
     stage === "assess" ? await assessSource(root, manifest) : [fixtureBytes(stage, inputHash)];
@@ -1000,6 +1079,15 @@ async function publishStage(
   await save(root, manifest);
 }
 
+function checkReviewGate(manifest: Manifest, target: Stage, stage: Stage, inputHash: string) {
+  if (stage === "coverage" && manifest.conform && target !== "coverage")
+    throw new ShotStop("blocked", "Coverage is stale or missing. Run coverage before guide.");
+  if (stage === "guide") {
+    const reason = sceneBlock(manifest, inputHash);
+    if (reason) throw new ShotStop("blocked", reason);
+  }
+}
+
 async function runStages(
   root: FileHandle,
   outputs: FileHandle,
@@ -1010,6 +1098,7 @@ async function runStages(
 ) {
   for (const stage of queue) {
     const { inputHash } = plan[stage];
+    checkReviewGate(manifest, active.target, stage, inputHash);
     // Earlier stages may have repaired their artifacts without changing this input hash.
     if (
       manifest.verified[stage]?.inputHash === inputHash &&
@@ -1022,7 +1111,7 @@ async function runStages(
     await checkCancellation(fdPath(outputs), active.id);
     await publishStage(root, outputs, manifest, active, inputHash);
     if (
-      ["prepare", "solve", "masks", "cloud", "scene"].includes(stage) &&
+      ["prepare", "solve", "masks", "cloud", "scene", "coverage"].includes(stage) &&
       manifest.conform &&
       stage !== queue.at(-1)
     ) {

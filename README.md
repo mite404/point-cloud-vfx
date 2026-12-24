@@ -137,7 +137,7 @@ bun run shot cancel shots/take-a
 bun run shot resume shots/take-a
 ```
 
-Stages run in dependency order: `prepare`, `solve`, `masks`, `cloud`, `scene`, `guide`,
+Stages run in dependency order: `prepare`, `solve`, `masks`, `cloud`, `scene`, `coverage`, `guide`,
 `generation`, `finish`.
 `plan` and `run` target `finish` unless you name a stage. `resume` defaults to the last run's
 target. Use `cancel` from another terminal to request a stop at the next safe boundary. The runner
@@ -231,8 +231,9 @@ source.
 
 Set `track` inside `conform` to a shot-relative file path to preserve a supplied track. Conform
 copies the track byte for byte as `track`. It does not solve, retime or convert camera data.
-If you exercise fixture generation on a real plate, run `guide` before taking the approval hash
-from `plan`. The final hash depends on the published plate, solve, masks, cloud, scene and guide.
+If you exercise fixture generation on a real plate, [review coverage](#review-a-camera-move)
+and run `guide` before taking the spend approval hash from `plan`. Scene approval and spend
+approval are separate.
 
 To rerun the Take A acceptance check, run `bash scripts/verify-take-a.sh` with `jq` installed.
 The script uses the checksum-pinned `shots/source/mixkit-43213.mp4` by default. Pass a local path
@@ -463,6 +464,53 @@ at **405,136 KiB RSS** during build and save. Reopening and scrubbing frames 1, 
 Auto kept 1,000,000 resident vertices and peaked at **323,460 KiB RSS**. An Auto Cycles render of
 frame 37 at 832 × 468 and eight samples peaked at **751,936 KiB RSS**. Each figure is one fresh
 Blender host process's Linux `VmHWM`. They exclude input preparation and cloud generation.
+
+### Review a camera move
+
+Open the verified Blender bundle and select **Working Camera**. It starts with its own copy of
+the source camera's lens data and animation. To view through it, choose **Set Active Object as
+Camera** in Blender. Key its Location and Rotation, including local Z roll, and key Focal Length
+in Camera Data. To aim at a target, add a **Track To** constraint to the working camera with
+Track Axis `-Z`, Up `Y`, and an Empty as the target. For roll while tracking, key roll on a camera
+parented to a tracking rig, or key Rotation directly without the constraint. Leave the locked
+**Source Camera** alone. Both cameras use the scene's plate dimensions.
+
+To start from a preset, set `scene.move` in `shot.json` before running `scene`. Use
+`{"kind":"slide","amount":0.15}` to slide along camera-right in Blender units, or use
+`{"kind":"orbit","amount":30,"target":[0,4,0]}` to turn around a world-space target in degrees,
+looking at it as the angle increases. Positions are in the Blender scene's basis, with Z up.
+The amount ramps from zero over the shot. Replace the example target with one in your scene.
+
+Save edits as `camera.blend` beside `shot.json`. Turn off **Remap Relative Paths** when saving
+there so the file retains `//plate.mov` and `//cloud-full/`. The runner reads the edited file
+with the verified bundle's plate and cache. Keep other scene assets embedded and leave the bundled
+cache references intact. To review the unedited move or a generated preset, leave the shot-root
+`camera.blend` absent.
+
+```sh
+bun run shot run shots/take-a coverage
+```
+
+Open `stages.coverage.output` for one row per frame and `coverage.png` beside it for the three
+worst frames by each metric, with duplicates shown once. The CPU check renders both the full
+scene's cloud points and the subject points alone at up to 192 pixels on the long edge, using
+four samples. Magenta shows pixels with no point hit. Orange shows gaps within the projected
+subject points' convex hull, even if the set fills those pixels. The hull can include intentional
+gaps and cannot locate a wholly missing subject or missing silhouette edges. A frame with no
+subject hits reports `null` for the subject share. Off-screen points do not count. The preview
+can miss small gaps; it is neither a final pass nor an automatic quality threshold.
+
+If you accept the gaps, copy `stages.guide.inputHash` from that coverage run into `shot.json` as
+`"sceneApproval": {"inputHash": "<hash>", "approvedBy": "<name>"}`, then run `guide`. A change to
+the scene bundle, working file, lens or motion keys needs a fresh coverage run and approval, even
+if all reported shares stay the same. The runner never saves over the artist's file.
+
+One cold CPU run of `shot run … coverage` on the checksum-pinned 73-frame Take A took
+**12.9 seconds**. The Blender daemon's sampled peak RSS was **637,224 KiB**. The run used
+Baku 0.7.5 on a two-core orb, with the working camera matching the source. It used
+6,400,527 made-up points from the same fixture as the scene benchmark and verified 73 rows and
+their contact sheet at 192 × 108. The time includes snapshotting, both renders and writing the
+report. It excludes building the scene and is no claim about real reconstruction quality.
 
 ## Script Blender through the contract
 

@@ -1,6 +1,9 @@
+import { duplicateCamera } from "../baku/contract.ts";
+
 // Executed in Baku's JavaScript VM, where D and C expose Blender RNA.
 export const build = `
-const { Matrix } = await import('mathutils');
+${duplicateCamera}
+const { Matrix, Vector } = await import('mathutils');
 const scene = C.scene;
 for (const obj of D.objects.values()) D.objects.remove(obj, {do_unlink:true});
 const sources = D.collections.get('Subject Frames') ?? D.collections.new('Subject Frames');
@@ -59,6 +62,36 @@ for (const [i, f] of frames.entries()) {
   data.shift_x = f.shift[0];
   data.shift_y = f.shift[1];
   for (const name of ['lens', 'shift_x', 'shift_y']) data.keyframe_insert(name, key);
+}
+
+const working = duplicateCamera(camera.name, 'Working Camera');
+const move = params.move;
+if (move) {
+  let previous;
+  for (const [i, f] of frames.entries()) {
+    const key = {frame: i + 1};
+    const amount = move.amount * i / Math.max(1, frames.length - 1);
+    const sourceRotation = Matrix(f.rotation);
+    let location, rotation;
+    if (move.kind === 'slide') {
+      const offset = sourceRotation.matmul(Vector([amount, 0, 0]));
+      location = Vector(f.location).add(offset);
+      rotation = sourceRotation.to_quaternion();
+    } else {
+      const target = Vector(move.target);
+      const offset = Vector(f.location).sub(target);
+      if (offset.length < 1e-6) throw new Error('Orbit target coincides with the camera');
+      const turn = Matrix.Rotation(amount * Math.PI / 180, 3, 'Z');
+      location = target.add(turn.matmul(offset));
+      rotation = target.sub(location).to_track_quat('-Z', 'Y');
+    }
+    if (previous && rotation.dot(previous) < 0) rotation.negate();
+    previous = rotation;
+    working.location = location;
+    working.rotation_quaternion = rotation;
+    working.keyframe_insert('location', key);
+    working.keyframe_insert('rotation_quaternion', key);
+  }
 }
 
 function cloud(name, prefix, count, collection) {

@@ -9,3 +9,13 @@ test("the shot runner publishes a portable scene with a pixel-aligned keyed came
   expect(error).toBe("");
   expect(exit).toBe(0);
 }, 180_000);
+
+test("working camera moves, frame coverage and guide approval survive reopening", async () => {
+  const child = Bun.spawn(
+    ["uv", "run", "--locked", "--offline", "python", "-B", "-m", "src.scene.reshoot_test"],
+    { stderr: "pipe" },
+  );
+  const [exit, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+  expect(error).toBe("");
+  expect(exit).toBe(0);
+}, 180_000);

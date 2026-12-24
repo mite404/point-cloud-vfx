@@ -33,13 +33,14 @@ const CAMERA_FIELDS = [
   "clip_end",
 ];
 
-// Fixed programs. Scripts supply only validated params, never source text.
-const DUPLICATE_CAMERA = `
-const source = D.objects.get(params.from);
-if (source?.type !== "CAMERA") throw new Error("No camera named " + params.from);
-if (D.objects.get(params.to)) throw new Error(params.to + " already exists");
+/** Baku VM helper for making an editable camera with independent object, data and actions. */
+export const duplicateCamera = `
+function duplicateCamera(from, to) {
+const source = D.objects.get(from);
+if (source?.type !== "CAMERA") throw new Error("No camera named " + from);
+if (D.objects.get(to)) throw new Error(to + " already exists");
 const copy = source.copy();
-copy.name = params.to;
+copy.name = to;
 copy.data = source.data.copy();
 // ID copies still share actions, so an edit to the copy's curves would reach the solve.
 for (const id of [copy, copy.data]) {
@@ -47,8 +48,11 @@ for (const id of [copy, copy.data]) {
   if (action) id.animation_data.action = action.copy();
 }
 C.scene.collection.objects.link(copy);
-return { camera: copy.name };
+copy.lock_location = copy.lock_rotation = copy.lock_scale = [false, false, false];
+return copy;
+}
 `;
+const DUPLICATE_CAMERA = `${duplicateCamera}\nreturn {camera: duplicateCamera(params.from, params.to).name};`;
 const SET_CAMERA = `
 const target = D.objects.get(params.camera), solved = D.objects.get(params.solved);
 if (target?.type !== "CAMERA") throw new Error("No camera named " + params.camera);

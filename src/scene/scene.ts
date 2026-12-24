@@ -8,12 +8,22 @@ import { build } from "./build.ts";
 
 const vector = z.tuple([z.number(), z.number(), z.number()]);
 
-/** Optional measured distance and ground plane, expressed in the input solve's coordinates. */
+/** Scene calibration in solve coordinates and an optional example move in Blender coordinates. */
 export const sceneOptions = z.strictObject({
   distance: z
     .strictObject({ fromPoint: vector, toPoint: vector, metres: z.number().positive() })
     .optional(),
   ground: z.strictObject({ origin: vector, normal: vector }).optional(),
+  move: z
+    .discriminatedUnion("kind", [
+      z.strictObject({ kind: z.literal("slide"), amount: z.number() }),
+      z.strictObject({
+        kind: z.literal("orbit"),
+        amount: z.number().min(-180).max(180),
+        target: vector,
+      }),
+    ])
+    .optional(),
 });
 
 /** Relative paths of the static and frame-addressable render geometry in a scene bundle. */
@@ -63,7 +73,7 @@ export async function runScene(
     const reply = await call("script_run", {
       code: build,
       root,
-      params: { ...description, clip: join(root, "plate.mov") },
+      params: { ...description, clip: join(root, "plate.mov"), move: options?.move },
       offline_assets: true,
       no_default_extensions: true,
       timeout_ms: 300_000,
