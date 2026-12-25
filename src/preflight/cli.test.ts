@@ -219,8 +219,7 @@ test.each([
         version: 1,
         stages: { preview: { status: "ready" } },
       });
-      const reads = ["GET /object_info", "GET /system_stats"];
-      const probe = ["GET /history/fixture", "GET /view", "POST /prompt", "POST /upload/image"];
+      expect(requests.sort()).toEqual(expectedRequests(blocked));
       if (stage) {
         const other = stage === "generation" ? "finishing" : "generation";
         expect(report).toMatchObject({
@@ -232,15 +231,8 @@ test.each([
             },
           },
         });
-        expect(requests.sort()).toEqual([...reads, ...probe].sort());
         return;
       }
-      expect(requests.sort()).toEqual(
-        (unprobed.has(blocked)
-          ? reads
-          : [...reads, ...(blocked === "none" ? ["POST /upload/image"] : probe)]
-        ).sort(),
-      );
       expectBlocker(report, blocked);
     } finally {
       await server.stop(true);
@@ -249,6 +241,19 @@ test.each([
   },
   20_000,
 );
+
+function expectedRequests(blocked: string) {
+  const reads = ["GET /object_info", "GET /system_stats"];
+  if (unprobed.has(blocked)) return reads;
+  if (blocked === "none") return [...reads, "POST /upload/image"];
+  return [
+    ...reads,
+    "GET /history/fixture",
+    "GET /view",
+    "POST /prompt",
+    "POST /upload/image",
+  ].sort();
+}
 
 function encoderType(blocked: string): Record<string, unknown[]> {
   if (blocked === "missing loader input") return {};
