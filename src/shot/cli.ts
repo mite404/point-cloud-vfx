@@ -193,6 +193,9 @@ const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.jso
 const generationFrame = (frame: number) => `frames/${String(frame).padStart(5, "0")}.png`;
 const standInUploadLimit = 100 * 1024 * 1024;
 const standInPixelLimit = 96 * 1024 * 1024;
+// A checkpoint names its approval and frame, so files restored from elsewhere never match.
+const checkpointRecord = (inputHash: string, frame: number, hashes: string[]) =>
+  `${JSON.stringify({ inputHash, frame, hashes })}\n`;
 const frameRange = (count: number) => Array.from({ length: count }, (_, i) => i + 1);
 const matteFolder = "mattes";
 const maskShape = z.object({
@@ -1272,16 +1275,21 @@ async function writeCoverageOutput(
   }
 }
 
-async function guideCheckpoint(cache: string, frame: number) {
+async function guideCheckpoint(cache: string, inputHash: string, frame: number) {
   await using record = await checked(cache, checkpointName(frame));
   if (!record || (await record.stat()).size > 1024) return;
   const bytes = await record.readFile("utf8");
   const names = frameFiles(frame);
   const hashes = await artifactHashes(cache, names, false);
-  if (hashes && bytes === `${JSON.stringify(hashes)}\n`) return hashes;
+  if (hashes && bytes === checkpointRecord(inputHash, frame, hashes)) return hashes;
 }
 
-async function saveGuideFrame(scratch: string, store: FileHandle, frame: number) {
+async function saveGuideFrame(
+  scratch: string,
+  store: FileHandle,
+  inputHash: string,
+  frame: number,
+) {
   const cache = fdPath(store);
   const names = frameFiles(frame);
   const record = checkpointName(frame);
@@ -1296,15 +1304,15 @@ async function saveGuideFrame(scratch: string, store: FileHandle, frame: number)
   if (!hashes) throw new Error(`Guide frame ${frame} is incomplete.`);
   const temp = join(cache, "checkpoint.tmp");
   await rm(temp, { force: true });
-  await writeNew(temp, `${JSON.stringify(hashes)}\n`);
+  await writeNew(temp, checkpointRecord(inputHash, frame, hashes));
   await rename(temp, join(cache, record));
   await store.sync();
 }
 
-async function copyGuideFrames(cache: string, frames: string, count: number) {
+async function copyGuideFrames(cache: string, frames: string, inputHash: string, count: number) {
   await mkdir(frames);
   for (const frame of frameRange(count)) {
-    const hashes = await guideCheckpoint(cache, frame);
+    const hashes = await guideCheckpoint(cache, inputHash, frame);
     if (!hashes) throw new Error(`Guide frame ${frame} lost verification.`);
     const names = frameFiles(frame);
     for (const name of names) {
@@ -1314,7 +1322,7 @@ async function copyGuideFrames(cache: string, frames: string, count: number) {
     }
     if (JSON.stringify(await artifactHashes(frames, names, true)) !== JSON.stringify(hashes))
       throw new Error(`Guide frame ${frame} changed during publication.`);
-    await writeNew(join(frames, checkpointName(frame)), `${JSON.stringify(hashes)}\n`);
+    await writeNew(join(frames, checkpointName(frame)), checkpointRecord(inputHash, frame, hashes));
   }
 }
 
@@ -1322,6 +1330,7 @@ async function renderMissingGuideFrames(
   dir: string,
   manifest: Manifest,
   store: FileHandle,
+  inputHash: string,
   missing: number[],
   settings: Parameters<typeof renderGuide>[2],
   cancellation: () => Promise<void>,
@@ -1339,7 +1348,7 @@ async function renderMissingGuideFrames(
     await verifyOutput(scratch, "coverage", manifest, reviewed.outputHash);
     await cancellation();
     await renderGuide(await realpath(scratch), missing, settings, async (frame) => {
-      await saveGuideFrame(scratch, store, frame);
+      await saveGuideFrame(scratch, store, inputHash, frame);
       await cancellation();
     });
   } finally {
@@ -1378,19 +1387,20 @@ async function writeGuideOutput(
   const cache = fdPath(store);
   const missing = [];
   for (const frame of frameRange(count))
-    if (!(await guideCheckpoint(cache, frame))) missing.push(frame);
+    if (!(await guideCheckpoint(cache, inputHash, frame))) missing.push(frame);
   if (missing.length)
     await renderMissingGuideFrames(
       dir,
       manifest,
       store,
+      inputHash,
       missing,
       { ...settings, plate: provenance.plate },
       cancellation,
     );
   const candidate = fdPath(staging, process.pid);
   const frames = join(candidate, "frames");
-  await copyGuideFrames(cache, frames, count);
+  await copyGuideFrames(cache, frames, inputHash, count);
   await cancellation();
   await guideClips(frames, candidate, settings.percentage);
   await using image = await checked(frames, frameFiles(1)[0]!);
@@ -1535,14 +1545,29 @@ function unknownComfy(reason: string) {
   );
 }
 
+// FFmpeg's showinfo log → each decoded frame's time in seconds and size.
+async function* decodedFrames(log: Readable) {
+  let tick = NaN;
+  for await (const line of createInterface({ input: log })) {
+    const base = /^\[Parsed_showinfo_\d+ @ [^\]]+\] config in time_base: (\d+)\/(\d+)/.exec(line);
+    if (base) tick = +base[1]! / +base[2]!;
+    const frame =
+      /^\[Parsed_showinfo_\d+ @ [^\]]+\]\s+n:\s*\d+ pts:\s*(\S+) .*\bs:(\d+)x(\d+)\b/.exec(line);
+    if (frame) yield { time: +frame[1]! * tick, width: +frame[2]!, height: +frame[3]! };
+  }
+}
+
 async function countGuideFrames(log: Readable, source: Dimensions, frameCount: number) {
   let seen = 0;
-  for await (const line of createInterface({ input: log })) {
-    const size = /^\[Parsed_showinfo_\d+ @ [^\]]+\]\s+n:\s*\d+ .*\bs:(\d+)x(\d+)\b/.exec(line);
-    if (!size) continue;
+  let start = 0;
+  for await (const { time, width, height } of decodedFrames(log)) {
+    if (seen === 0) start = time;
+    // Matroska rounds each timestamp to a millisecond, so two can differ by one.
+    if (!(Math.abs(time - start - seen / 24) < 0.0015))
+      throw new ShotStop("blocked", `Guide clip must play at 24 fps; frame ${seen + 1} is off.`);
     if (++seen > frameCount)
       throw new ShotStop("blocked", `Guide clip has more than ${frameCount} frames.`);
-    if (+size[1]! !== source.width || +size[2]! !== source.height)
+    if (width !== source.width || height !== source.height)
       throw new ShotStop("blocked", "Guide clip frame dimensions change within the video.");
   }
   return seen;
@@ -1690,7 +1715,8 @@ async function recordComfyCancellation(
 
 function generationCancelled(attempt: Attempt, state: string, stopped?: "queued" | "running") {
   return (
-    attempt.cancelRequested && (state === "failed" || (state === "missing" && stopped === "queued"))
+    attempt.cancelRequested &&
+    (state === "interrupted" || (state === "missing" && stopped === "queued"))
   );
 }
 
@@ -1709,9 +1735,10 @@ function requireComfyProgress(
   }
   if (job.state === "missing")
     throw unknownComfy(`Prompt ${promptId} is absent from queue and history.`);
-  if (job.state === "failed") {
+  if (job.state === "failed" || job.state === "interrupted") {
     attempt.state = "failed";
-    throw new Error(`ComfyUI prompt ${promptId} failed: ${job.reason}`);
+    const reason = job.state === "failed" ? job.reason : "It was interrupted in ComfyUI.";
+    throw new Error(`ComfyUI prompt ${promptId} failed: ${reason}`);
   }
   return job;
 }
@@ -1784,6 +1811,13 @@ async function collectGeneration(
 const failureName = (id: string) => `generation-failure-${id}.json`;
 class GenerationEvidenceError extends Error {}
 
+function invalidOutput(id: string) {
+  return new ShotStop(
+    "blocked",
+    `ComfyUI returned invalid frames. See ${managed}/${failureName(id)}. Correct the plan and approve it again.`,
+  );
+}
+
 function recoverableAttempt(attempts: Attempt[], inputHash: string, address: string) {
   const openAttempt = attempts.find(({ state }) => state === "unknown");
   if (openAttempt && (openAttempt.inputHash !== inputHash || openAttempt.address !== address))
@@ -1793,11 +1827,7 @@ function recoverableAttempt(attempts: Attempt[], inputHash: string, address: str
   const recorded =
     openAttempt ??
     attempts.findLast((attempt) => attempt.inputHash === inputHash && attempt.address === address);
-  if (recorded?.state === "invalid-output")
-    throw new ShotStop(
-      "blocked",
-      `ComfyUI returned invalid frames. See ${managed}/${failureName(recorded.id)}. Correct the plan and approve it again.`,
-    );
+  if (recorded?.state === "invalid-output") throw invalidOutput(recorded.id);
   if (recorded && ["unknown", "completed", "succeeded"].includes(recorded.state)) return recorded;
 }
 
@@ -1868,11 +1898,12 @@ async function saveGenerationFailure(
       ),
     ...captured,
   };
+  const path = join(fdPath(workDir), failureName(attempt.id));
+  const temp = `${path}.tmp`;
   try {
-    await writeNew(
-      join(fdPath(workDir), failureName(attempt.id)),
-      `${JSON.stringify(evidence, null, 2)}\n`,
-    );
+    await rm(temp, { force: true });
+    await writeNew(temp, `${JSON.stringify(evidence, null, 2)}\n`);
+    await rename(temp, path);
     await workDir.sync();
   } catch (cause) {
     throw new GenerationEvidenceError(
@@ -1899,6 +1930,12 @@ async function writeGeneration(
   const attempt =
     recoverableAttempt(manifest.attempts, inputHash, plan.address) ??
     (await submitGeneration(root, work, staging, manifest, active, inputHash, plan, client));
+  // The evidence is saved before the attempt's state, so a crash between them leaves only the file.
+  await using failure = await checked(work, failureName(attempt.id));
+  if (failure) {
+    attempt.state = "invalid-output";
+    throw invalidOutput(attempt.id);
+  }
   const outputs = await collectGeneration(root, work, manifest, active, attempt, client);
   await checkCancellation(work, active.id);
   const candidate = fdPath(staging);
