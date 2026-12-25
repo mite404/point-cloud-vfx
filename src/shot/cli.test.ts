@@ -175,6 +175,26 @@ test(
 );
 
 test(
+  "a cut report from an older assessment version still blocks until assess runs again",
+  () =>
+    withAssessedCut(async (dir) => {
+      const path = join(dir, "shot.json");
+      const manifest = await Bun.file(path).json();
+      // Raising the assessment version changes the hash of every saved report.
+      manifest.verified.assess.inputHash = "0".repeat(64);
+      await Bun.write(path, JSON.stringify(manifest));
+      await refused(dir, ["run", "prepare"], /out of date.*run assess/i);
+      expect((await shot(dir, "status")).stages).toMatchObject({
+        assess: { state: "stale" },
+        prepare: { state: "pending" },
+      });
+      await shot(dir, "run", "assess");
+      await refused(dir, ["run", "prepare"], /cut.*frames 22.*23.*new trim/i);
+    }),
+  60_000,
+);
+
+test(
   "plain resume selects solve after an out-of-bounds trim is corrected",
   () =>
     withAssessedCut(async (dir) => {

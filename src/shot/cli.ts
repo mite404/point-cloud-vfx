@@ -3489,7 +3489,9 @@ async function captureBlock(
     "assess",
     stages,
   );
-  if (inputHash !== verified.inputHash) return;
+  if (inputHash !== verified.inputHash) {
+    return `Assessment is out of date. Run assess before resuming ${target}.`;
+  }
   const ranges = await cutsInTrim(dir, manifest, sourceHash, findings.cuts.ranges);
   if (!ranges.length) return;
   const frames = ranges.map(({ start, end }) => `${start}-${end}`).join(", ");
