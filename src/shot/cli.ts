@@ -132,7 +132,7 @@ const masksVersion = 1;
 const cloudVersion = 1;
 const sceneVersion = 9;
 const coverageVersion = 3;
-const guideVersion = 1;
+const guideVersion = 2;
 const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.json`;
 const frameRange = (count: number) => Array.from({ length: count }, (_, i) => i + 1);
 const matteFolder = "mattes";
@@ -1086,7 +1086,7 @@ async function renderMissingGuideFrames(
   manifest: Manifest,
   store: FileHandle,
   missing: number[],
-  settings: z.infer<typeof guideOptions>,
+  settings: Parameters<typeof renderGuide>[2],
   cancellation: () => Promise<void>,
 ) {
   const reviewed = manifest.verified.coverage!;
@@ -1123,6 +1123,15 @@ async function writeGuideOutput(
   const reviewed = manifest.verified.coverage;
   if (!reviewed) throw new Error("Guide requires verified coverage.");
   const settings = guideOptions.parse(manifest.guide ?? {});
+  const scene = manifest.verified.scene!;
+  await using sceneRecord = await checked(dir, outputPath("scene", scene.id));
+  const provenance = z
+    .object({
+      plate: maskShape.shape.plate,
+      geometry: z.string().nullable(),
+      scale: z.object({ units: z.enum(["relative", "metres"]) }),
+    })
+    .parse(JSON.parse(await sceneRecord!.readFile("utf8")));
   await using outputs = await checked(dir, managed, true);
   if (!outputs) throw new Error("Missing shot outputs directory.");
   const cacheName = `guide-frames-${inputHash}`;
@@ -1134,7 +1143,14 @@ async function writeGuideOutput(
   for (const frame of frameRange(count))
     if (!(await guideCheckpoint(cache, frame))) missing.push(frame);
   if (missing.length)
-    await renderMissingGuideFrames(dir, manifest, store, missing, settings, cancellation);
+    await renderMissingGuideFrames(
+      dir,
+      manifest,
+      store,
+      missing,
+      { ...settings, plate: provenance.plate },
+      cancellation,
+    );
   const candidate = fdPath(staging, process.pid);
   const frames = join(candidate, "frames");
   await copyGuideFrames(cache, frames, count);
@@ -1144,14 +1160,6 @@ async function writeGuideOutput(
   const header = Buffer.alloc(24);
   await image!.read(header);
   const radiusCheck: unknown = await Bun.file(join(frames, "00001-radius.json")).json();
-  const scene = manifest.verified.scene!;
-  await using sceneRecord = await checked(dir, outputPath("scene", scene.id));
-  const provenance = z
-    .object({
-      geometry: z.string().nullable(),
-      scale: z.object({ units: z.enum(["relative", "metres"]) }),
-    })
-    .parse(JSON.parse(await sceneRecord!.readFile("utf8")));
   await writeNew(
     join(candidate, artifact),
     `${JSON.stringify(

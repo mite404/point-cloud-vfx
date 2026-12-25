@@ -16,6 +16,7 @@ from src.scene.scene_test import ba, inputs, shot
 
 CHART = [[25, 92, 180], [200, 70, 33], [45, 177, 88]]
 HOLE = [117, 117, 117]
+SUBJECT_STEP = 0.36
 EDIT = """
 const s = C.scene, camera = s.camera;
 for (const clip of D.movieclips) clip.filepath = '//plate.mov';
@@ -26,7 +27,7 @@ camera.rotation_mode = 'XYZ';
 camera.rotation_euler = [Math.PI/2, 0, 0];
 camera.data.lens = 36;
 camera.data.shift_x = camera.data.shift_y = 0;
-s.render.pixel_aspect_x = s.render.pixel_aspect_y = 1;
+if (params.width) s.render.resolution_x = params.width;
 s.view_settings.view_transform = 'AgX';
 const set = D.objects.get('Set'), subject = D.objects.get('Subject');
 const group = set.modifiers.get('Cloud Points').node_group;
@@ -47,7 +48,8 @@ patch(mesh, 0, [-0.48, 2, 0], params.chart[0]);
 patch(mesh, 1, [1.44, 6, 0], params.chart[2]);
 mesh.update();
 for (const obj of D.objects.values().filter(o => /^Subject \\d/.test(o.name))) {
-  patch(obj.data, 0, [0, 4, 0], params.chart[1]);
+  const frame = Number(obj.name.slice('Subject '.length));
+  patch(obj.data, 0, [0, 4, params.subjectZ + frame * params.step], params.chart[1]);
   patch(obj.data, 1, [-0.96, 4, 0], params.chart[1]);
   obj.data.update();
 }
@@ -62,7 +64,7 @@ def approve(root):
     return key
 
 
-def edit(root, scene, offset=0, control=False):
+def edit(root, scene, offset=0, control=False, *, subject_z=0, width=None):
     shutil.copyfile(scene.with_name("plate.mov"), root / "plate.mov")
     session = str(uuid.uuid4())
     try:
@@ -71,7 +73,9 @@ def edit(root, scene, offset=0, control=False):
             session,
             "script.run",
             code=EDIT,
-            params=dict(offset=offset, chart=CHART),
+            params=dict(
+                offset=offset, chart=CHART, subjectZ=subject_z, step=SUBJECT_STEP, width=width
+            ),
             post=dict(save=str(root / "new-camera.blend")),
         )
         (root / "new-camera.blend").replace(root / "camera.blend")
@@ -102,20 +106,24 @@ def read(path):
     return cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
 
 
-def check_passes(directory, size, count, offset=0):
+def check_passes(directory, size, count, offset=0, *, subject_z=0, fy_over_fx=1):
     height, width = size
     for frame in range(1, count + 1):
         colour, depth, coverage, subject = frame_files(directory, frame)
         rgb, mask, matte = read(colour)[:, :, ::-1], read(coverage), read(subject)
         with OpenEXR.File(str(depth)) as image:
             z = image.channels()["Z"].pixels
+            assert image.header()["pixelAspectRatio"] == 1
         assert rgb.shape == (height, width, 3) and z.shape == mask.shape == matte.shape == size
         empty = mask == 0
         np.testing.assert_array_equal(empty, np.all(rgb == HOLE, axis=-1))
         assert not matte[empty].any() and np.isposinf(z[empty]).all()
         assert np.all((z[~empty] > 1.5) & (z[~empty] < 6.5)), "covered depth includes background"
         x = (width * (0.26 - offset / 2), width * (0.50 - offset / 4), width * (0.74 - offset / 6))
-        y, x = height // 2, np.round(np.asarray(x) - 0.5).astype(int)
+        # The fixture's 36 mm focal length and sensor make fx equal to the raster width.
+        cy = height / 2
+        subject_y = cy - width * fy_over_fx * (subject_z + (frame - 1) * SUBJECT_STEP) / 4
+        y, x = np.floor([cy, subject_y, cy]).astype(int), np.floor(x).astype(int)
         np.testing.assert_allclose(rgb[y, x].astype(int), CHART, atol=2)
         np.testing.assert_allclose(z[y, x], [2 - 0.16, 4 - 0.16, 6 - 0.16], atol=0.2)
         np.testing.assert_array_equal(matte[y, x], [0, 255, 0])
@@ -183,7 +191,7 @@ def check(root):
     assert preview_key != key and json.loads(preview.read_text())["percentage"] == 50
     check_passes(preview.parent / "frames", (48, 48), count)
 
-    edit(root, scene, offset=0.08)
+    edit(root, scene, offset=0.08, width=80)
     refused(root, "Coverage is stale or missing")
     assert approve(root) not in (key, preview_key)
     moved = root / shot(root, "run", "guide")["stages"]["guide"]["output"]
@@ -191,15 +199,15 @@ def check(root):
 
 
 def check_tall(root):
-    inputs(root, 72, 100, 1, False, False, lenses=[(50, 50, 25, 15)], markers=True)
+    inputs(root, 72, 100, 1, False, False, lenses=[(50, 100, 25, 15)], markers=True)
     scene = (root / shot(root, "run", "scene")["stages"]["scene"]["output"]).with_name(
         "camera.blend"
     )
-    edit(root, scene)
+    edit(root, scene, subject_z=0.8)
     write_manifest(root, guide=dict(holeColour=HOLE))
     approve(root)
     result = root / shot(root, "run", "guide")["stages"]["guide"]["output"]
-    check_passes(result.parent / "frames", (100, 72), 1)
+    check_passes(result.parent / "frames", (100, 72), 1, subject_z=0.8, fy_over_fx=2)
 
 
 if __name__ == "__main__":

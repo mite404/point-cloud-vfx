@@ -74,8 +74,10 @@ for (const group of D.node_groups)
   for (const node of group.nodes)
     if (node.bl_idname === 'ShaderNodeMath' && node.label === 'Guide radius scale')
       node.inputs[1].default_value = params.radius;
+r.resolution_x = params.plate.width;
+r.resolution_y = params.plate.height;
 r.resolution_percentage = params.percentage;
-r.pixel_aspect_x = r.pixel_aspect_y = 1;
+// The saved pixel aspect calibrates fx/fy; only the exported passes use square display pixels.
 r.use_multiview = r.use_border = r.use_compositing = r.use_sequencer = r.use_motion_blur = false;
 r.film_transparent = true;
 work.data.dof.use_dof = false;
@@ -114,7 +116,13 @@ export function frameFiles(frame: number) {
 export async function renderGuide(
   root: string,
   frames: number[],
-  { percentage, holeColour }: z.infer<typeof guideOptions>,
+  {
+    percentage,
+    holeColour,
+    plate,
+  }: z.infer<typeof guideOptions> & {
+    plate: { width: number; height: number };
+  },
   onFrame: (frame: number) => Promise<void>,
 ) {
   if (!frames.length) return;
@@ -125,7 +133,7 @@ export async function renderGuide(
     await call("script_run", {
       ...reviewedScriptSettings,
       code: render,
-      params: { frame: frames[0], radius: 1, percentage, path, setup: true },
+      params: { frame: frames[0], radius: 1, plate, percentage, path, setup: true },
       post: { save: configured },
     });
     await call("session_open", {
@@ -141,7 +149,7 @@ export async function renderGuide(
         const reply = await call("script_run", {
           ...reviewedScriptSettings,
           code: render,
-          params: { frame, radius, percentage, path },
+          params: { frame, radius, plate, percentage, path },
           timeout_ms: 300_000,
         });
         const { result: layer } = z.object({ result: z.string() }).parse(reply);

@@ -550,8 +550,9 @@ Open `stages.guide.output` for the approval, dimensions, depth units and radius 
 - `subject.png`: sample coverage of the visible subject, including the reflection where enabled.
   A set point in front of the subject occludes it in the matte too.
 
-The renderer keeps the scene's width and height at the requested Blender percentage and uses
-square pixels. It disables lighting, depth of field, motion blur, and display tone mapping. It
+The renderer uses the verified plate's width and height at the requested Blender percentage.
+It keeps the approved camera calibration when rendering and exports square display pixels.
+It disables lighting, depth of field, motion blur, and display tone mapping. It
 renders all four passes from the same samples in one Cycles render per frame. The first frame
 also compares 0.75×, 1× and 1.5× the approved point radii. Compare the hole share with the share of
 partially covered pixels as a measure of edge softness. The comparison does not change the radius.
