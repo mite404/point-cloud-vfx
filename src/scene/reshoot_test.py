@@ -87,7 +87,7 @@ def refused(root, reason, stage="guide"):
     return json.loads((root / "shot.json").read_text())
 
 
-def check_blocked_stage(root, _session):
+def check_blocked_stage(root):
     inputs(root, 160, 90, 3, False, False, markers=True)
     blocked = refused(root, "Coverage is stale or missing")
     assert blocked["run"]["stage"] == "coverage" and "scene" in blocked["verified"], blocked["run"]
@@ -411,18 +411,19 @@ node.inputs['Format'].default_value = '//../frame-{Frame}.ply';
 if __name__ == "__main__":
     scratch = Path(".amp/in").resolve()
     scratch.mkdir(parents=True, exist_ok=True)
-    session = f"reshoot-test-{uuid.uuid4()}"
     with TemporaryDirectory(dir=scratch, prefix="reshoot-test-") as directory:
-        try:
-            for case in (
-                check_blocked_stage,
-                check_mirror,
-                check_external,
-                check,
-                check_editable,
-                check_preset,
-                check_repair,
-            ):
+        check_blocked_stage(Path(directory) / "check_blocked_stage")
+        for case in (
+            check_mirror,
+            check_external,
+            check,
+            check_editable,
+            check_preset,
+            check_repair,
+        ):
+            # Baku 0.7.5 can retain stale geometry-node inputs across scene opens.
+            session = f"reshoot-test-{uuid.uuid4()}"
+            try:
                 case(Path(directory) / case.__name__, session)
-        finally:
-            ba(session, "session.shutdown")
+            finally:
+                ba(session, "session.shutdown")

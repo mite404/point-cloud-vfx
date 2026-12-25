@@ -273,7 +273,7 @@ async function verifiedFile(dir: string, stage: Stage, manifest: Manifest) {
   const path = fdPath(output);
   if ((await stageOutputHash(path, stage, manifest.conform)) !== verified.outputHash) return false;
   if (stage !== "guide" || !manifest.conform) return true;
-  return currentGuideReference(path, manifest.verified.coverage);
+  return await currentGuideReference(path, manifest.verified.coverage);
 }
 
 async function currentGuideReference(path: string, coverage: Manifest["verified"]["coverage"]) {
