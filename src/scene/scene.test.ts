@@ -19,3 +19,13 @@ test("working camera moves, frame coverage and guide approval survive reopening"
   expect(error).toBe("");
   expect(exit).toBe(0);
 }, 180_000);
+
+test("approved guide passes preserve colour and occlusion and resume by frame", async () => {
+  const child = Bun.spawn(
+    ["uv", "run", "--locked", "--offline", "python", "-B", "-m", "src.render.guide_test"],
+    { stderr: "pipe" },
+  );
+  const [exit, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+  expect(error).toBe("");
+  expect(exit).toBe(0);
+}, 180_000);

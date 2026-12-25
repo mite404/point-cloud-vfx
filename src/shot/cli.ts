@@ -26,6 +26,7 @@ import {
   matteNames,
   processMasks,
 } from "../masks/masks.ts";
+import { frameFiles, guideOptions, guidePreview, renderGuide } from "../render/guide.ts";
 import { runCoverage } from "../scene/coverage.ts";
 import { runScene, sceneCacheFiles, sceneOptions } from "../scene/scene.ts";
 import {
@@ -81,6 +82,7 @@ const manifestSchema = z.strictObject({
   masks: maskOptions.optional(),
   cloud: cloudOptions.optional(),
   scene: sceneOptions.optional(),
+  guide: guideOptions.optional(),
   sceneApproval: z
     .strictObject({ inputHash: hash, approvedBy: z.string().trim().min(1) })
     .optional(),
@@ -130,6 +132,9 @@ const masksVersion = 1;
 const cloudVersion = 1;
 const sceneVersion = 9;
 const coverageVersion = 3;
+const guideVersion = 1;
+const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.json`;
+const frameRange = (count: number) => Array.from({ length: count }, (_, i) => i + 1);
 const matteFolder = "mattes";
 const maskShape = z.object({
   frameCount: z.int().positive(),
@@ -171,6 +176,12 @@ const conformArtifacts: Partial<
   cloud: ({ frameCount }) => cloudFiles(frameCount),
   scene: ({ frameCount }) => sceneBundle(frameCount),
   coverage: ({ frameCount }) => ["coverage.png", ...sceneBundle(frameCount)],
+  guide: ({ frameCount }) => [
+    "preview.mp4",
+    ...frameRange(frameCount).flatMap((frame) =>
+      [...frameFiles(frame), checkpointName(frame)].map((name) => `frames/${name}`),
+    ),
+  ],
 };
 function artifactNames(stage: Stage, conform: Manifest["conform"]) {
   if (stage === "assess") return [artifact, contactSheet];
@@ -400,7 +411,12 @@ function sceneBlock(manifest: Manifest, inputHash: string) {
     return "Stale scene approval. Review coverage and approve the current guide input hash.";
 }
 
-async function reviewHash(dir: string, name: "coverage" | "guide", plan: Record<Stage, Entry>) {
+async function reviewHash(
+  dir: string,
+  name: "coverage" | "guide",
+  plan: Record<Stage, Entry>,
+  manifest: Manifest,
+) {
   if (name === "coverage") {
     await using camera = await checked(dir, "camera.blend");
     return coverageHash(dependencyHash("scene", plan.scene), camera && (await fileHash(camera)));
@@ -408,9 +424,10 @@ async function reviewHash(dir: string, name: "coverage" | "guide", plan: Record<
   return digest(
     JSON.stringify([
       "guide",
-      fixtureVersion,
+      guideVersion,
       plan.coverage.inputHash,
       dependencyHash("coverage", plan.coverage),
+      guideOptions.parse(manifest.guide ?? {}),
     ]),
   );
 }
@@ -441,7 +458,7 @@ async function stageInputHash(
   }
   if (name === "masks") return inspectMatteInputs(dir, conform.frameCount, manifest, plan.solve);
   if (name === "coverage" || name === "guide")
-    return { inputHash: await reviewHash(dir, name, plan) };
+    return { inputHash: await reviewHash(dir, name, plan, manifest) };
   const bundles: Partial<Record<Stage, [number, unknown]>> = {
     cloud: [cloudVersion, cloudSettings(manifest.cloud)],
     scene: [sceneVersion, manifest.scene ?? {}],
@@ -1018,6 +1035,153 @@ async function writeCoverageOutput(
   }
 }
 
+async function guideCheckpoint(cache: string, frame: number) {
+  await using record = await checked(cache, checkpointName(frame));
+  if (!record || (await record.stat()).size > 1024) return;
+  const bytes = await record.readFile("utf8");
+  const names = frameFiles(frame);
+  const hashes = await artifactHashes(cache, names, false);
+  if (hashes && bytes === `${JSON.stringify(hashes)}\n`) return hashes;
+}
+
+async function saveGuideFrame(scratch: string, store: FileHandle, frame: number) {
+  const cache = fdPath(store);
+  const names = frameFiles(frame);
+  const record = checkpointName(frame);
+  await rm(join(cache, record), { force: true });
+  for (const name of names) {
+    const destination = join(cache, name);
+    await rm(destination, { force: true });
+    await copyFile(join(scratch, name), destination, constants.COPYFILE_EXCL);
+    await rm(join(scratch, name));
+  }
+  const hashes = await artifactHashes(cache, names, true);
+  if (!hashes) throw new Error(`Guide frame ${frame} is incomplete.`);
+  const temp = join(cache, "checkpoint.tmp");
+  await rm(temp, { force: true });
+  await writeNew(temp, `${JSON.stringify(hashes)}\n`);
+  await rename(temp, join(cache, record));
+  await store.sync();
+}
+
+async function copyGuideFrames(cache: string, frames: string, count: number) {
+  await mkdir(frames);
+  for (const frame of frameRange(count)) {
+    const hashes = await guideCheckpoint(cache, frame);
+    if (!hashes) throw new Error(`Guide frame ${frame} lost verification.`);
+    const names = frameFiles(frame);
+    for (const name of names) {
+      await using input = await checked(cache, name);
+      if (!input) throw new Error(`Missing guide frame file: ${name}`);
+      await copyFile(fdPath(input), join(frames, name), constants.COPYFILE_EXCL);
+    }
+    if (JSON.stringify(await artifactHashes(frames, names, true)) !== JSON.stringify(hashes))
+      throw new Error(`Guide frame ${frame} changed during publication.`);
+    await writeNew(join(frames, checkpointName(frame)), `${JSON.stringify(hashes)}\n`);
+  }
+}
+
+async function renderMissingGuideFrames(
+  dir: string,
+  manifest: Manifest,
+  store: FileHandle,
+  missing: number[],
+  settings: z.infer<typeof guideOptions>,
+  cancellation: () => Promise<void>,
+) {
+  const reviewed = manifest.verified.coverage!;
+  const source = `${managed}/${outputDir("coverage", reviewed.id)}`;
+  const scratch = await mkdtemp(join(tmpdir(), "guide-render-"));
+  try {
+    await mkdir(join(scratch, "cloud-full"));
+    for (const name of artifactNames("coverage", manifest.conform)) {
+      await using input = await checked(dir, `${source}/${name}`);
+      if (!input) throw new Error(`Missing reviewed guide input: ${name}`);
+      await copyFile(fdPath(input), join(scratch, name), constants.COPYFILE_EXCL);
+    }
+    await verifyOutput(scratch, "coverage", manifest.conform, reviewed.outputHash);
+    await cancellation();
+    await renderGuide(await realpath(scratch), missing, settings, async (frame) => {
+      await saveGuideFrame(scratch, store, frame);
+      await cancellation();
+    });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+async function writeGuideOutput(
+  root: FileHandle,
+  staging: FileHandle,
+  manifest: Manifest,
+  count: number,
+  inputHash: string,
+  files: string[],
+  cancellation: () => Promise<void>,
+) {
+  const dir = fdPath(root);
+  const reviewed = manifest.verified.coverage;
+  if (!reviewed) throw new Error("Guide requires verified coverage.");
+  const settings = guideOptions.parse(manifest.guide ?? {});
+  await using outputs = await checked(dir, managed, true);
+  if (!outputs) throw new Error("Missing shot outputs directory.");
+  const cacheName = `guide-frames-${inputHash}`;
+  await mkdir(join(fdPath(outputs), cacheName), { recursive: true, mode: 0o700 });
+  await using store = await open(join(fdPath(outputs), cacheName), directoryFlags);
+  await outputs.sync();
+  const cache = fdPath(store);
+  const missing = [];
+  for (const frame of frameRange(count))
+    if (!(await guideCheckpoint(cache, frame))) missing.push(frame);
+  if (missing.length)
+    await renderMissingGuideFrames(dir, manifest, store, missing, settings, cancellation);
+  const candidate = fdPath(staging, process.pid);
+  const frames = join(candidate, "frames");
+  await copyGuideFrames(cache, frames, count);
+  await cancellation();
+  await guidePreview(frames, join(candidate, "preview.mp4"), settings.percentage);
+  await using image = await checked(frames, frameFiles(1)[0]!);
+  const header = Buffer.alloc(24);
+  await image!.read(header);
+  const radiusCheck: unknown = await Bun.file(join(frames, "00001-radius.json")).json();
+  const scene = manifest.verified.scene!;
+  await using sceneRecord = await checked(dir, outputPath("scene", scene.id));
+  const provenance = z
+    .object({
+      geometry: z.string().nullable(),
+      scale: z.object({ units: z.enum(["relative", "metres"]) }),
+    })
+    .parse(JSON.parse(await sceneRecord!.readFile("utf8")));
+  await writeNew(
+    join(candidate, artifact),
+    `${JSON.stringify(
+      {
+        stage: "guide",
+        inputHash,
+        approvedBy: manifest.sceneApproval!.approvedBy,
+        reviewedCoverage: outputPath("coverage", reviewed.id),
+        reviewedHash: reviewed.outputHash,
+        geometry: provenance.geometry,
+        depthUnits: provenance.scale.units,
+        ...settings,
+        frameCount: count,
+        width: header.readUInt32BE(16),
+        height: header.readUInt32BE(20),
+        pixelAspect: [1, 1],
+        fps: 24,
+        radiusCheck,
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  const expected = await outputHash(candidate, files, true);
+  if (!expected) throw new Error("Guide did not produce all expected artifacts.");
+  await using folder = await checked(candidate, "frames", true);
+  await folder!.sync();
+  return expected;
+}
+
 async function writeStageOutput(
   root: FileHandle,
   staging: FileHandle,
@@ -1025,6 +1189,7 @@ async function writeStageOutput(
   stage: Stage,
   inputHash: string,
   files: string[],
+  cancellation: () => Promise<void>,
 ) {
   const { conform } = manifest;
   if (conform) {
@@ -1036,21 +1201,19 @@ async function writeStageOutput(
       scene: () => writeSceneOutput(root, staging, manifest, conform.frameCount, files),
       coverage: () =>
         writeCoverageOutput(root, staging, manifest, conform.frameCount, inputHash, files),
+      guide: () =>
+        writeGuideOutput(
+          root,
+          staging,
+          manifest,
+          conform.frameCount,
+          inputHash,
+          files,
+          cancellation,
+        ),
     };
     const write = writers[stage];
     if (write) return write();
-    if (stage === "guide") {
-      const reviewed = manifest.verified.coverage!;
-      const bytes = `${JSON.stringify({
-        stage,
-        inputHash,
-        approvedBy: manifest.sceneApproval!.approvedBy,
-        reviewedCoverage: outputPath("coverage", reviewed.id),
-        reviewedHash: reviewed.outputHash,
-      })}\n`;
-      await writeNew(join(fdPath(staging), artifact), bytes);
-      return digest(bytes);
-    }
   }
   const bytes =
     stage === "assess" ? await assessSource(root, manifest) : [fixtureBytes(stage, inputHash)];
@@ -1082,14 +1245,14 @@ async function publishStage(
   await using staging = await open(temp, directoryFlags);
   const candidate = fdPath(staging);
   const files = artifactNames(stage, manifest.conform);
-  const expected = await writeStageOutput(root, staging, manifest, stage, inputHash, files).catch(
-    (error: unknown) => {
-      if (stage !== "solve" || !manifest.conform || error instanceof ShotStop) throw error;
-      throw new Error(`${message(error)} Evidence: ${managed}/${basename(temp)}/`, {
-        cause: error,
-      });
-    },
-  );
+  const expected = await writeStageOutput(root, staging, manifest, stage, inputHash, files, () =>
+    checkCancellation(work, id),
+  ).catch((error: unknown) => {
+    if (stage !== "solve" || !manifest.conform || error instanceof ShotStop) throw error;
+    throw new Error(`${message(error)} Evidence: ${managed}/${basename(temp)}/`, {
+      cause: error,
+    });
+  });
   if (process.env.SHOT_FIXTURE_DELAY === stage) await Bun.sleep(1000);
   await checkCancellation(work, id);
   await verifyOutput(candidate, stage, manifest.conform, expected);

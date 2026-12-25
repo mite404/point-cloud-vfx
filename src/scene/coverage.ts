@@ -119,12 +119,12 @@ if (mirrors.size) {
 return true;
 `;
 
-/** Validates and renders a private scene bundle, then writes its coverage report and contact sheet.
- * @throws If scene inputs are external, any render fails, or the report cannot read the masks. */
-export async function runCoverage(root: string, destination: string, count: number) {
-  const { plate } = z
-    .object({ plate: z.object({ width: z.int().min(4), height: z.int().min(4) }) })
-    .parse(await Bun.file(join(root, "result.json")).json());
+/** Opens a private scene snapshot in an offline, filesystem-confined session.
+ * @throws If the daemon fails, the scene refers to external assets, or the callback fails. */
+export async function withReviewedScene<T>(
+  root: string,
+  render: (call: ReturnType<typeof bakuSession>) => Promise<T>,
+) {
   const runtime = await mkdtemp(join(tmpdir(), "coverage-"));
   const socket = join(runtime, "review.sock");
   const repo = join(import.meta.dir, "../..");
@@ -162,14 +162,13 @@ export async function runCoverage(root: string, destination: string, count: numb
         offline_assets: true,
         no_default_extensions: true,
       });
-      const settings = { atomic: false, offline_assets: true, no_default_extensions: true };
-      await call("script_run", { ...settings, code: validateAssets });
-      const reply = await call("script_run", {
-        ...settings,
-        code: renderCoverage,
-        params: { ...plate, count, root },
-      });
-      z.object({ result: z.literal(true) }).parse(reply);
+      await call("script_run", { ...reviewedScriptSettings, code: validateAssets });
+      return await render(call);
+    } catch (error) {
+      if (daemon.exitCode !== null || daemon.signalCode !== null) {
+        throw new Error(`Reviewed Baku exited: ${(await log).trim()}`, { cause: error });
+      }
+      throw error;
     } finally {
       await call("session_shutdown", {}).catch(() => {});
       if (daemon.exitCode === null) daemon.kill();
@@ -178,6 +177,29 @@ export async function runCoverage(root: string, destination: string, count: numb
   } finally {
     await rm(runtime, { recursive: true, force: true });
   }
+}
+
+/** Runs reviewed Blender scripts without auto-loading scripts, assets or extensions. */
+export const reviewedScriptSettings = {
+  atomic: false,
+  offline_assets: true,
+  no_default_extensions: true,
+};
+
+/** Validates and renders a private scene bundle, then writes its coverage report and contact sheet.
+ * @throws If scene inputs are external, any render fails, or the report cannot read the masks. */
+export async function runCoverage(root: string, destination: string, count: number) {
+  const { plate } = z
+    .object({ plate: z.object({ width: z.int().min(4), height: z.int().min(4) }) })
+    .parse(await Bun.file(join(root, "result.json")).json());
+  await withReviewedScene(root, async (call) => {
+    const reply = await call("script_run", {
+      ...reviewedScriptSettings,
+      code: renderCoverage,
+      params: { ...plate, count, root },
+    });
+    z.object({ result: z.literal(true) }).parse(reply);
+  });
   await probeCommand(
     [
       "uv",

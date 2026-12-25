@@ -84,6 +84,13 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Decision: Run coverage in a private Baku daemon confined by Linux Landlock before opening a scene.
 - Why: Blender can read linked files while opening a scene, before coverage can validate its assets.
 - Consequence: Coverage permits the verified snapshot and required runtime files on Landlock ABI 2+.
-- Status: Implemented for camera coverage.
+- Status: Implemented for camera coverage and guide renders.
+
+## Checkpoint each guide frame from one Cycles render
+
+- Decision: Split one multipart EXR into four passes and save hashes after writing the full frame.
+- Why: Passes must agree on visibility, and losing a late frame should not invalidate earlier ones.
+- Consequence: The bundle and settings identify the store. Publication verifies each frame.
+- Status: Implemented for the approved working camera.
 
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

@@ -525,6 +525,49 @@ Baku 0.7.5 on a two-core orb, with the working camera matching the source. It us
 their contact sheet at 192 × 108. The time includes snapshotting, rendering and writing the
 report. It excludes building the scene and is no claim about real reconstruction quality.
 
+## Render guide passes
+
+Set `guide` in `shot.json` before copying the approval hash. The default hole colour is sRGB
+`[128, 128, 128]` and the default resolution percentage is `100`. For a quick draft, set
+`"guide": {"holeColour": [128, 128, 128], "percentage": 50}`. After changing only these settings,
+copy the new guide hash from `shot plan`; the camera coverage is still current. An edited camera
+needs a new coverage run. Each size or settings change gets its own frame store.
+
+```sh
+bun run shot run shots/take-a guide
+bun run shot resume shots/take-a guide
+```
+
+Open `stages.guide.output` for the approval, dimensions, depth units and radius check. The
+`frames/` folder holds one numbered set per Blender frame, starting at `00001`:
+
+- `colour.png`: lossless 8-bit sRGB from unlit points. The chart test allows two code values per
+  channel and rejects a real AgX render of the same chart.
+- `depth.exr`: float32 `Z` in scene units. Empty pixels are positive infinity. At edges where
+  Cycles' depth sample misses, the renderer uses the mean distance of the covered samples.
+- `coverage.png`: 255 where any sample hit a point, 0 elsewhere. Only the latter receives the
+  hole fill. Use this mask to detect holes; an actual point can have the same RGB as the fill.
+- `subject.png`: sample coverage of the visible subject, including the reflection where enabled.
+  A set point in front of the subject occludes it in the matte too.
+
+The renderer keeps the scene's width and height at the requested Blender percentage and uses
+square pixels. It disables lighting, depth of field, motion blur, and display tone mapping. It
+renders all four passes from the same samples in one Cycles render per frame. The first frame
+also compares 0.75×, 1× and 1.5× the approved point radii. Compare the hole share with the share of
+partially covered pixels as a measure of edge softness. The comparison does not change the radius.
+
+The runner checks frame hashes on resume and rerenders missing or damaged frames in the same
+input-hash store. Open `preview.mp4` beside the result for a numbered 24 fps review clip. It is a
+lossy preview and must not stand in for the lossless guide sequence or a conformed plate.
+
+On 2026-12-25, one cold CPU run rendered all **73 Take A frames** at **1280 × 720** and 24 fps
+from the made-up geometry fixture, using its `preview` cloud density and 100% guide resolution.
+It took **283.4 seconds** wall time and **457,936 KiB** peak RSS (`/usr/bin/time`) on the two-core
+orb with Baku 0.7.5. Other checks shared the orb. The time includes snapshotting, the two extra
+radius renders, and guide publication. It excludes conform, cloud build, and coverage review.
+For 0.75×, 1×, and 1.5× radius, frame one had 77.6%, 64.8%, and 34.8% holes, while its partial
+coverage rose from 17.0% to 22.1% to 30.1%. This measures the fixture, not reconstruction quality.
+
 ## Script Blender through the contract
 
 [`runBakuScript`](src/baku/contract.ts) runs a Psychoscript program against a short list of

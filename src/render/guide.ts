@@ -1,0 +1,214 @@
+import { rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import { reviewedScriptSettings, withReviewedScene } from "../scene/coverage.ts";
+import { probeCommand } from "../subprocess.ts";
+
+const byte = z.int().min(0).max(255);
+/** Guide settings included in the scene approval and each frame's cache identity. */
+export const guideOptions = z.strictObject({
+  holeColour: z.tuple([byte, byte, byte]).default([128, 128, 128]),
+  percentage: z.int().min(1).max(100).default(100),
+});
+const repo = join(import.meta.dir, "../..");
+
+const render = `
+const s = C.scene, r = s.render;
+s.frame_set(params.frame);
+const work = D.objects.get('Working Camera');
+if (work?.name !== s.camera?.name) throw new Error('Expected the approved Working Camera');
+const layer = s.view_layers.values().find(v => v.use);
+if (!layer) throw new Error('No active guide view layer');
+if (params.setup) {
+  r.engine = 'CYCLES';
+  const shader = D.materials.new('Guide Emission');
+  shader.use_nodes = true;
+  const t = shader.node_tree;
+  t.nodes.clear();
+  const color = t.nodes.new('ShaderNodeAttribute');
+  color.attribute_name = 'color';
+  const emission = t.nodes.new('ShaderNodeEmission');
+  t.links.new(color.outputs['Color'], emission.inputs['Color']);
+  t.links.new(emission.outputs[0], t.nodes.new('ShaderNodeOutputMaterial').inputs['Surface']);
+  const subject = t.nodes.new('ShaderNodeAttribute');
+  subject.attribute_name = 'is_subject';
+  const cameraData = t.nodes.new('ShaderNodeCameraData');
+  for (const [name, output] of [
+    ['F012VisibleSubject', subject.outputs['Fac']],
+    ['F012EdgeDistance', cameraData.outputs['View Distance']],
+  ]) {
+    const node = t.nodes.new('ShaderNodeOutputAOV');
+    node.aov_name = name;
+    t.links.new(output, node.inputs['Value']);
+    const aov = layer.aovs.values().find(a => a.name === name) ?? layer.aovs.add();
+    aov.name = name;
+    aov.type = 'VALUE';
+  }
+  const groups = new Set();
+  for (const obj of s.objects) {
+    const group = obj.modifiers.get('Cloud Points')?.node_group;
+    if (group?.interface.items_tree.get('Use Subject Frames')) groups.add(group.name);
+    else if (obj.type !== 'CAMERA') obj.hide_render = true;
+  }
+  for (const name of groups) {
+    const group = D.node_groups.get(name);
+    for (const node of group.nodes.values()) {
+      if (node.bl_idname === 'GeometryNodeSetMaterial') node.inputs['Material'].default_value = shader;
+      if (node.bl_idname !== 'GeometryNodeMeshToPoints') continue;
+      const radius = node.inputs['Radius'];
+      const source = radius.links[0]?.from_socket;
+      const scale = group.nodes.new('ShaderNodeMath');
+      scale.operation = 'MULTIPLY';
+      scale.label = 'Guide radius scale';
+      if (source) group.links.new(source, scale.inputs[0]);
+      else scale.inputs[0].default_value = radius.default_value;
+      group.links.new(scale.outputs[0], radius);
+    }
+  }
+  for (const v of s.view_layers.values()) v.use = v.name === layer.name;
+  layer.material_override = null;
+  layer.use_pass_z = true;
+  layer.update_render_passes();
+}
+for (const group of D.node_groups)
+  for (const node of group.nodes)
+    if (node.bl_idname === 'ShaderNodeMath' && node.label === 'Guide radius scale')
+      node.inputs[1].default_value = params.radius;
+r.resolution_percentage = params.percentage;
+r.pixel_aspect_x = r.pixel_aspect_y = 1;
+r.use_multiview = r.use_border = r.use_compositing = r.use_sequencer = r.use_motion_blur = false;
+r.film_transparent = true;
+work.data.dof.use_dof = false;
+s.view_settings.view_transform = 'Standard';
+s.view_settings.look = 'None';
+s.view_settings.exposure = 0;
+s.view_settings.gamma = 1;
+s.cycles.device = 'CPU';
+s.cycles.use_denoising = s.cycles.use_adaptive_sampling = false;
+s.cycles.samples = 8;
+r.image_settings.media_type = 'MULTI_LAYER_IMAGE';
+r.image_settings.color_depth = '32';
+r.image_settings.exr_codec = 'ZIP';
+r.filepath = params.path;
+if (params.setup) return layer.name;
+const bpy = await import('bpy');
+if (![...bpy.ops.render.render({write_still:true})].includes('FINISHED'))
+  throw new Error('Guide render did not finish');
+return layer.name;
+`;
+
+/** Frame-store filenames in hash order, including the radius comparison for frame one. */
+export function frameFiles(frame: number) {
+  const label = String(frame).padStart(5, "0");
+  return [
+    "colour.png",
+    "depth.exr",
+    "coverage.png",
+    "subject.png",
+    ...(frame === 1 ? ["radius.json"] : []),
+  ].map((suffix) => `${label}-${suffix}`);
+}
+
+/** Renders only requested frames and hands off each complete frame before starting the next.
+ * @throws If Blender, EXR decoding, or the consumer fails. */
+export async function renderGuide(
+  root: string,
+  frames: number[],
+  { percentage, holeColour }: z.infer<typeof guideOptions>,
+  onFrame: (frame: number) => Promise<void>,
+) {
+  if (!frames.length) return;
+  await withReviewedScene(root, async (call) => {
+    const path = join(root, "raw.exr");
+    const configured = join(root, "guide.blend");
+    // Baku must reload geometry edits before Cycles evaluates the changed graph.
+    await call("script_run", {
+      ...reviewedScriptSettings,
+      code: render,
+      params: { frame: frames[0], radius: 1, percentage, path, setup: true },
+      post: { save: configured },
+    });
+    await call("session_open", {
+      path: configured,
+      run_scripts: false,
+      offline_assets: true,
+      no_default_extensions: true,
+    });
+    for (const frame of frames) {
+      const variants = [];
+      for (const radius of frame === 1 ? [0.75, 1, 1.5] : [1]) {
+        await rm(path, { force: true });
+        const reply = await call("script_run", {
+          ...reviewedScriptSettings,
+          code: render,
+          params: { frame, radius, percentage, path },
+          timeout_ms: 300_000,
+        });
+        const { result: layer } = z.object({ result: z.string() }).parse(reply);
+        const bytes = await probeCommand(
+          [
+            "uv",
+            "run",
+            "--locked",
+            "--offline",
+            "--directory",
+            repo,
+            "python",
+            "-B",
+            "-m",
+            "src.render.passes",
+            path,
+            layer,
+            JSON.stringify(holeColour),
+            ...(radius === 1 ? [join(root, String(frame).padStart(5, "0"))] : []),
+          ],
+          60_000,
+        );
+        variants.push({
+          factor: radius,
+          ...z
+            .object({ holeShare: z.number(), softEdgeShare: z.number() })
+            .parse(JSON.parse(new TextDecoder().decode(bytes))),
+        });
+      }
+      if (frame === 1)
+        await writeFile(join(root, "00001-radius.json"), JSON.stringify({ frame, variants }));
+      await onFrame(frame);
+    }
+  });
+}
+
+/** Encodes the numbered colour pass as a review-only clip. @throws If FFmpeg fails. */
+export async function guidePreview(frames: string, path: string, percentage: number) {
+  const even = (axis: string) => `max(2\\,trunc(${axis}*min(1\\,960/max(iw\\,ih))/2)*2)`;
+  const filters = [
+    `scale=${even("iw")}:${even("ih")}`,
+    "pad=max(iw\\,320):ih+30:(ow-iw)/2:30:color=black",
+    "setsar=1",
+    `drawtext=text='GUIDE PREVIEW ${percentage} pct   Frame %{n}':start_number=1:x=8:y=6:fontsize=16:fontcolor=white`,
+  ];
+  await probeCommand(
+    [
+      "ffmpeg",
+      "-v",
+      "error",
+      "-framerate",
+      "24",
+      "-start_number",
+      "1",
+      "-i",
+      join(frames, "%05d-colour.png"),
+      "-vf",
+      filters.join(","),
+      "-an",
+      "-c:v",
+      "libx264",
+      "-threads",
+      "2",
+      "-pix_fmt",
+      "yuv420p",
+      path,
+    ],
+    300_000,
+  );
+}
