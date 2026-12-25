@@ -121,8 +121,13 @@ function menuIssues(graph: Graph, nodes: NodeSchemas) {
 /** Builds the pinned API graph and its dry-run recipe. @throws If shot settings are invalid. */
 export function meridianGraph(settings: unknown) {
   const shot = meridianSettings.parse(settings);
+  const quality = shot.quality ?? "turbo";
   const [width, height, conditionWidth, conditionHeight] = chooseCanvas(shot.width, shot.height);
-  const outputs = { png: `${shot.outputPrefix}/frames`, mp4: `${shot.outputPrefix}/movie` };
+  const suffix = quality === "best" ? "-best" : "";
+  const outputs = {
+    png: `${shot.outputPrefix}/frames${suffix}`,
+    mp4: `${shot.outputPrefix}/movie${suffix}`,
+  };
   const graph = {
     ...structuredClone(official),
     png: {
@@ -136,6 +141,15 @@ export function meridianGraph(settings: unknown) {
   graph.froz.inputs.assets_dir = shot.assetsDir;
   graph.ks.inputs.seed = shot.seed;
   graph.save.inputs.filename_prefix = outputs.mp4;
+  if (quality === "best") {
+    Object.assign(graph.shift.inputs, { model: ["teach", 0], shift_video: 12, shift_audio: 3 });
+    graph.shift._meta.title = "Meridian teacher shift (video 12, audio 3)";
+    graph.ks.inputs.steps = 49;
+    graph.ks._meta.title = "49 steps (Meridian teacher)";
+  }
+  const { turbo, ...teacherGraph } = graph;
+  const adapters = [graph.teach.inputs.lora_name];
+  if (quality === "turbo") adapters.push(turbo.inputs.lora_name);
   const recipe = {
     inputs: {
       inputDir: shot.inputDir,
@@ -144,8 +158,7 @@ export function meridianGraph(settings: unknown) {
       embedding: join(shot.assetsDir, embeddingFile(shot.frames)),
       models: [
         graph.unet.inputs.unet_name,
-        graph.teach.inputs.lora_name,
-        graph.turbo.inputs.lora_name,
+        ...adapters,
         graph.clip.inputs.clip_name,
         graph.vae.inputs.vae_name,
         graph.avae.inputs.vae_name,
@@ -156,12 +169,15 @@ export function meridianGraph(settings: unknown) {
     frames: shot.frames,
     fps: graph.mk.inputs.fps,
     seed: shot.seed,
+    quality,
+    steps: graph.ks.inputs.steps,
+    adapters,
     generationCost: shot.generationEstimate
       ? { status: "estimated", ...shot.generationEstimate }
       : { status: "unpriced" },
     outputs,
   };
-  return { graph, recipe };
+  return { graph: quality === "best" ? teacherGraph : graph, recipe };
 }
 
 /** Returns the plate, guide and embedding paths that the graph will read.

@@ -27,6 +27,7 @@ export const meridianSettings = z
     assetsDir: absolutePath,
     seed: z.int().nonnegative(),
     outputPrefix: comfyPath,
+    quality: z.enum(["turbo", "best"]).optional(),
     generationEstimate: z
       .strictObject({
         route: z.string().trim().min(1),

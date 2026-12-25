@@ -716,7 +716,8 @@ writes the padded inputs and reports the plate dimensions and final frame count 
     "guide": "take-a/cond_render.mp4",
     "inputDir": "/absolute/path/to/ComfyUI/input",
     "assetsDir": "/absolute/path/to/Meridian/assets",
-    "outputPrefix": "take-a/native"
+    "outputPrefix": "take-a/native",
+    "quality": "turbo"
   }
 }
 ```
@@ -727,21 +728,27 @@ Point `inputDir` and `assetsDir` at directories accessible to both the CLI and C
 The command checks file presence and readability. It does not inspect the video or embedding
 contents. Use a relative `outputPrefix` under the ComfyUI output directory.
 
+Omit `quality` or use `"turbo"` for the 3-step pass with the teacher and turbo adapters. Use
+`"best"` for the 49-step teacher-only pass with video shift 12 and audio shift 3. Both use the same
+pinned graph as their source. Turbo keeps the `frames` and `movie` output names. Best uses
+`frames-best` and `movie-best` under the same `outputPrefix`.
+
 ```sh
 bun run meridian shots/take-a/shot.json shots/take-a/meridian-dry-run
 ```
 
 On glibc Linux and macOS, the command publishes a new directory only after writing both the exact
 API `graph.json` and a `recipe.json`. It refuses to replace an existing destination. The recipe lists
-inputs, sizes, frame count and outputs. Open `graph.json` directly in the ComfyUI editor. The PNG
-and MP4 branches both use the decoded images, so the PNGs do not pass through movie compression.
+quality, steps, adapters, inputs, sizes, frame count and outputs. Open `graph.json` directly in the
+ComfyUI editor. The PNG and MP4 branches both use the decoded images, so the PNGs do not pass
+through movie compression.
 The output directory must be inside the shot's own directory. The dry run never submits a job, edits
 `shot.json` or loads weights.
 
 Meridian remains dry-run only. The Meridian generation input hash covers the `meridian` settings
 and the contents of the plate, guide and embedding files. For conformed shots it also tracks the
 verified pair. Replacing an external file under the same name changes the hash without invalidating
-the guide or earlier stages.
+the guide or earlier stages. Switching between passes requires a new spend approval.
 
 If you have an estimate from an approved route, add `generationEstimate` inside `meridian` with
 `route`, `amountMinor`, and a three-letter `currency` code. For example,
