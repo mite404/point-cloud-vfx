@@ -26,7 +26,7 @@ export const conformOptions = z.strictObject({
   track: z.string().min(1).optional(),
 });
 
-async function runConform(args: string[]) {
+async function conformOutput(args: string[]) {
   const output = await probeCommand(
     [
       "uv",
@@ -44,8 +44,19 @@ async function runConform(args: string[]) {
       cause,
     });
   });
-  const error = new TextDecoder().decode(output).trim();
+  return new TextDecoder().decode(output).trim();
+}
+
+async function runConform(args: string[]) {
+  const error = await conformOutput(args);
   if (error) throw new Error(`Plate conform: ${error}`);
+}
+
+/** Returns inclusive source-frame bounds for the half-open trim. @throws If the trim is invalid. */
+export async function conformTrimFrames(source: string, options: z.infer<typeof conformOptions>) {
+  const output = await conformOutput(["--trim-frames", source, JSON.stringify(options)]);
+  if (!/^\[\d+, \d+\]$/.test(output)) throw new Error(`Plate conform: ${output}`);
+  return z.tuple([z.int().nonnegative(), z.int().nonnegative()]).parse(JSON.parse(output));
 }
 
 /** Writes a plate and its maps into a private stage directory. @throws On invalid or unreadable media. */

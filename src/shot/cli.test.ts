@@ -108,6 +108,72 @@ test(
   60_000,
 );
 
+async function withAssessedCut(run: (dir: string, assessment: string) => Promise<void>) {
+  await withShot(async (dir) => {
+    const source = await captureFixture(dir, "cut");
+    await Bun.write(join(dir, "shot.json"), JSON.stringify({ version: 1, source }));
+    const { stages } = await shot(dir, "run", "assess");
+    await run(dir, stages.assess.output);
+  });
+}
+
+test(
+  "a same-source trim can clear the cut only if it excludes the transition",
+  () =>
+    withAssessedCut(async (dir) => {
+      const path = join(dir, "shot.json");
+      const manifest = await Bun.file(path).json();
+      await Bun.write(
+        path,
+        JSON.stringify({ ...manifest, conform: { startSeconds: 0, frameCount: 3 } }),
+      );
+      expect((await shot(dir, "run", "prepare")).stages.prepare.state).toBe("verified");
+
+      await Bun.write(
+        path,
+        JSON.stringify({ ...manifest, conform: { startSeconds: "11/12", frameCount: 3 } }),
+      );
+      await refused(dir, ["run", "prepare"], /cut.*frames 22.*23.*new trim/i);
+
+      const blocked = await Bun.file(path).json();
+      await Bun.write(
+        path,
+        JSON.stringify({ ...blocked, conform: { startSeconds: "1/1", frameCount: 3 } }),
+      );
+      expect((await shot(dir, "resume")).stages.prepare.state).toBe("verified");
+    }),
+  60_000,
+);
+
+test(
+  "status and plain resume keep the blocked solve target",
+  () =>
+    withAssessedCut(async (dir) => {
+      const reason = /cut.*frames 22.*23.*new trim.*resume/i;
+      await refused(dir, ["run", "solve"], /cut.*frames 22.*23.*new trim/i);
+      expect((await shot(dir, "status")).run).toMatchObject({
+        state: "blocked",
+        target: "solve",
+        reason: expect.stringMatching(reason),
+      });
+      await refused(dir, ["resume"], reason);
+    }),
+  60_000,
+);
+
+test(
+  "a missing assessment sheet requires reassessment on the same source",
+  () =>
+    withAssessedCut(async (dir, assessment) => {
+      await rm(join(dir, assessment, "../contact-sheet.jpg"));
+      await refused(dir, ["run", "solve"], /assessment evidence.*run assess/i);
+      expect((await shot(dir, "status")).stages.solve.state).toBe("pending");
+      await shot(dir, "run", "assess");
+      await refused(dir, ["run", "solve"], /cut.*frames 22.*23/i);
+    }),
+  60_000,
+);
+
 async function approve(dir: string, ceilingCents: number) {
   const { stages } = await shot(dir, "plan", "generation");
   const path = join(dir, "shot.json");

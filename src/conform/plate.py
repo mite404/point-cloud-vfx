@@ -2,7 +2,7 @@ import json
 import re
 import subprocess
 import sys
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from contextlib import closing, contextmanager
 from fractions import Fraction
 from itertools import pairwise
@@ -85,7 +85,7 @@ def exclusive_end(stream, pts, last_duration, time_base):
     return packet_end
 
 
-def frame_map(probed, options):
+def trim_bounds(probed, options):
     stream = probed["streams"][0]
     frames = probed.get("frames", [])
     if not frames or any("pts" not in frame for frame in frames):
@@ -102,6 +102,11 @@ def frame_map(probed, options):
     source_end = exclusive_end(stream, pts, last_duration, time_base)
     if end > source_end:
         raise ValueError("Trim extends beyond the last source frame.")
+    return pts, time_base, start, end
+
+
+def frame_map(probed, options):
+    pts, time_base, start, end = trim_bounds(probed, options)
     mapping = []
     for output_index in range(options["frameCount"]):
         tick = (start + Fraction(output_index, FPS)) / time_base
@@ -694,6 +699,11 @@ if __name__ == "__main__":
         cv.setNumThreads(2)
         if sys.argv[1] == "--validate":
             validate(*sys.argv[2:5], json.loads(sys.argv[5]))
+        elif sys.argv[1] == "--trim-frames":
+            pts, base, start, end = trim_bounds(probe(sys.argv[2], True), json.loads(sys.argv[3]))
+            print(
+                json.dumps([bisect_right(pts, start / base) - 1, bisect_left(pts, end / base) - 1])
+            )
         else:
             conform(sys.argv[1], Path(sys.argv[2]), json.loads(sys.argv[3]))
     except subprocess.CalledProcessError as error:

@@ -36,7 +36,12 @@ import {
   upscaleGraph,
   upscaleWorkflow,
 } from "../comfy/upscale.ts";
-import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
+import {
+  conformOptions,
+  conformPlate,
+  conformTrimFrames,
+  validateConformPlate,
+} from "../conform/conform.ts";
 import {
   isMatteName,
   maskOptions,
@@ -166,6 +171,7 @@ const manifestSchema = z.strictObject({
         outputHash: hash,
         id: z.uuid(),
         verifiedAt: z.iso.datetime(),
+        sourceHash: hash.optional(),
       }),
     )
     .default({}),
@@ -3292,9 +3298,25 @@ async function publishStage(
   await checkDirectoryEntry(destination, staging);
   await verifyOutput(candidate, stage, manifest, expected);
   await outputs.sync();
-  manifest.verified[stage] = { id, inputHash, outputHash: expected, verifiedAt: now() };
+  recordStageVerification(manifest, stage, id, inputHash, expected);
   if (generation) generation.attempt.state = "succeeded";
   await save(root, manifest);
+}
+
+function recordStageVerification(
+  manifest: Manifest,
+  stage: Stage,
+  id: string,
+  inputHash: string,
+  outputHash: string,
+) {
+  manifest.verified[stage] = {
+    id,
+    inputHash,
+    outputHash,
+    verifiedAt: now(),
+    sourceHash: stage === "assess" ? manifest.sourceHash : undefined,
+  };
 }
 
 function checkReviewGate(manifest: Manifest, target: Stage, stage: Stage, inputHash: string) {
@@ -3411,7 +3433,38 @@ function checkGenerationTarget(manifest: Manifest, target: Stage) {
   throw new ShotStop("blocked", `${detail}Configure standIn for local generation.`);
 }
 
-async function checkCaptureCut(
+async function cutsInTrim(
+  dir: string,
+  manifest: Manifest,
+  sourceHash: string,
+  ranges: z.infer<typeof cutAssessment>["findings"]["cuts"]["ranges"],
+) {
+  if (!manifest.conform) return ranges;
+  await using source = await checked(dir, manifest.source);
+  if (!source || (await fileHash(source)) !== sourceHash) {
+    throw new SourceUnavailable("Source changed. Start a new shot for a replacement take.");
+  }
+  const [first, last] = await conformTrimFrames(fdPath(source, process.pid), manifest.conform);
+  if ((await fileHash(source)) !== sourceHash) {
+    throw new SourceUnavailable("Source changed. Start a new shot for a replacement take.");
+  }
+  return ranges.filter(({ end }) => first < end && end <= last);
+}
+
+async function verifiedAssessmentBytes(
+  dir: string,
+  { id, outputHash }: NonNullable<Manifest["verified"]["assess"]>,
+) {
+  const folder = `${managed}/${outputDir("assess", id)}`;
+  await using result = await checked(dir, `${folder}/${artifact}`);
+  await using sheet = await checked(dir, `${folder}/${contactSheet}`);
+  const bytes = await result?.readFile();
+  if (bytes && sheet && outputDigest([digest(bytes), await fileHash(sheet)]) === outputHash) {
+    return bytes;
+  }
+}
+
+async function captureBlock(
   dir: string,
   manifest: Manifest,
   target: Stage,
@@ -3419,12 +3472,11 @@ async function checkCaptureCut(
 ) {
   const verified = manifest.verified.assess;
   if (target === "assess" || !verified) return;
-  const folder = `${managed}/${outputDir("assess", verified.id)}`;
-  await using result = await checked(dir, `${folder}/${artifact}`);
-  await using sheet = await checked(dir, `${folder}/${contactSheet}`);
-  if (!result || !sheet) return;
-  const bytes = await result.readFile();
-  if (outputDigest([digest(bytes), await fileHash(sheet)]) !== verified.outputHash) return;
+  if ((verified.sourceHash ?? manifest.sourceHash) !== sourceHash) return;
+  const bytes = await verifiedAssessmentBytes(dir, verified);
+  if (!bytes) {
+    return `Assessment evidence is missing or damaged. Run assess before resuming ${target}.`;
+  }
   const cut = cutAssessment.safeParse(JSON.parse(bytes.toString()));
   if (!cut.success) return;
   const { findings, overrides } = cut.data;
@@ -3438,30 +3490,29 @@ async function checkCaptureCut(
     stages,
   );
   if (inputHash !== verified.inputHash) return;
-  const frames = findings.cuts.ranges.map(({ start, end }) => `${start}-${end}`).join(", ");
-  throw new ShotStop("blocked", `Detected a cut at frames ${frames}. Pick a new trim.`);
+  const ranges = await cutsInTrim(dir, manifest, sourceHash, findings.cuts.ranges);
+  if (!ranges.length) return;
+  const frames = ranges.map(({ start, end }) => `${start}-${end}`).join(", ");
+  return `Detected a cut at frames ${frames}. Pick a new trim and use resume.`;
+}
+
+function targetInputBlock(target: Stage, { inputError }: Entry) {
+  if ((target === "pair" || target === "repair" || target === "finish") && inputError) {
+    return `${inputError} Correct the input and use resume.`;
+  }
 }
 
 async function execute(root: FileHandle, manifest: Manifest, target: Stage, resume: boolean) {
   const dir = fdPath(root);
   const plan = await inspect(dir, manifest);
-  await checkCaptureCut(dir, manifest, target, plan);
-  checkGenerationTarget(manifest, target);
-  if (
-    (target === "pair" || target === "repair" || target === "finish") &&
-    plan.stages[target].inputError
-  ) {
+  const block =
+    (await captureBlock(dir, manifest, target, plan)) ??
+    targetInputBlock(target, plan.stages[target]);
+  if (block) {
     manifest.run = newRun(target, target);
-    return failRun(
-      root,
-      manifest,
-      manifest.run,
-      new ShotStop(
-        "blocked",
-        `${plan.stages[target].inputError} Correct the input and use resume.`,
-      ),
-    );
+    return failRun(root, manifest, manifest.run, new ShotStop("blocked", block));
   }
+  checkGenerationTarget(manifest, target);
   const queue = ordered(target, manifest).filter(
     (stage) => plan.stages[stage].state !== "verified",
   );
