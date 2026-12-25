@@ -21,9 +21,8 @@ def measure(root, frame):
     holes = combined[:, :, 3] == 0
     subject_hits = np.zeros(holes.shape, bool)
     area = np.zeros(holes.shape, np.uint8)
-    branches = ("original", "reflected") if (root / "reflected").is_dir() else ("original",)
-    for branch in branches:
-        mask = picture(root, branch, frame)[:, :, 3] > 0
+    for branch in root.glob("subject-*"):
+        mask = picture(root, branch.name, frame)[:, :, 3] > 0
         subject_hits |= mask
         hits = cv2.findNonZero(mask.astype(np.uint8))
         if hits is not None:

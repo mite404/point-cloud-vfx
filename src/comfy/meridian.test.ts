@@ -91,6 +91,9 @@ test.each([
         condition: { width: cw, height: ch },
         target: { width: w, height: h },
         frames,
+        quality: "turbo",
+        steps: 3,
+        adapters: [official.teach.inputs.lora_name, official.turbo.inputs.lora_name],
         generationCost: generationEstimate
           ? { status: "estimated", ...generationEstimate }
           : { status: "unpriced" },
@@ -103,10 +106,64 @@ test.each([
 
 const processExec = process.execPath;
 
+test("best derives a teacher-only pass without changing the default turbo graph", async () => {
+  const { checkMeridianGraph, meridianGraph } = await import("./meridian.ts");
+  await withShot(async (_root, settings) => {
+    const turbo = meridianGraph({ ...settings, quality: "turbo" });
+    expect(meridianGraph(settings)).toEqual(turbo);
+    const best = { ...settings, quality: "best" };
+    const expected = structuredClone(turbo.graph);
+    Reflect.deleteProperty(expected, "turbo");
+    Object.assign(expected.shift.inputs, { model: ["teach", 0], shift_video: 12, shift_audio: 3 });
+    expected.ks.inputs.steps = 49;
+    expected.shift._meta.title = expect.stringMatching(/teacher/i);
+    expected.ks._meta.title = expect.stringMatching(/49/);
+    const outputs = {
+      png: `${settings.outputPrefix}/frames-best`,
+      mp4: `${settings.outputPrefix}/movie-best`,
+    };
+    expected.png.inputs.filename_prefix = outputs.png;
+    expected.save.inputs.filename_prefix = outputs.mp4;
+
+    const { graph } = meridianGraph(best);
+    expect(graph).toEqual(expected);
+    const nodes = installedInventory(settings);
+    nodes.LoraLoaderModelOnly!.input.required!.lora_name = [[official.teach.inputs.lora_name]];
+    const recipe = await checkMeridianGraph(best, graph, nodes);
+    expect(recipe).toMatchObject({
+      quality: "best",
+      steps: 49,
+      adapters: [official.teach.inputs.lora_name],
+      outputs,
+    });
+    expect(recipe.inputs.models).toEqual(
+      turbo.recipe.inputs.models.filter((model) => model !== official.turbo.inputs.lora_name),
+    );
+  });
+});
+
+test.each([
+  ["turbo adapter", { turbo: official.turbo }, /Unapproved node turbo/],
+  [
+    "three steps",
+    { ks: { ...official.ks, inputs: { ...official.ks.inputs, seed: shot.seed } } },
+    /ks\.steps/,
+  ],
+] as const)("rejects a best graph with %s", async (_scenario, change, reason) => {
+  const { checkMeridianGraph, meridianGraph } = await import("./meridian.ts");
+  await withShot(async (_root, settings) => {
+    const best = { ...settings, quality: "best" };
+    await expect(
+      checkMeridianGraph(best, { ...meridianGraph(best).graph, ...change }),
+    ).rejects.toThrow(reason);
+  });
+});
+
 test("rejects an unapproved length and paths that escape ComfyUI's roots", async () => {
   const { meridianGraph } = await import("./meridian.ts");
   await withShot(async (_root, settings) => {
     expect(() => meridianGraph({ ...settings, frames: 74 })).toThrow(/frames/);
+    expect(() => meridianGraph({ ...settings, quality: "draft" })).toThrow(/quality/);
     expect(() => meridianGraph({ ...settings, plate: "../plate.mov" })).toThrow(/plate/);
     expect(() => meridianGraph({ ...settings, guide: settings.plate })).toThrow(/guide/);
     expect(() => meridianGraph({ ...settings, outputPrefix: "../out" })).toThrow(/outputPrefix/);

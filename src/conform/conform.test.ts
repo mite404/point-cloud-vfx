@@ -401,6 +401,49 @@ test("cancels an active prepare after its track goes offline", async () => {
   });
 }, 30_000);
 
+test("a plate whose last frame is not stored last keeps its exact length", async () => {
+  await mkdir(scratch, { recursive: true });
+  const dir = await mkdtemp(join(scratch, "conform-test-"));
+  try {
+    // Binary bars make x264 end on a reordered frame, whose length FFmpeg 8 rounds to the file clock.
+    const count = 74;
+    const frames = Array.from({ length: count }, (_, index) =>
+      Uint8Array.from({ length: frameBytes }, (_, i) =>
+        index & (1 << Math.floor((i % width) / 20)) ? 235 : 20,
+      ),
+    );
+    await ffmpeg(
+      [
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "gray",
+        "-video_size",
+        `${width}x${height}`,
+        "-framerate",
+        "24",
+        "-i",
+        "pipe:0",
+        "-vf",
+        "setsar=1,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+        "-c:v",
+        "libx264",
+        "-qp",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+        join(dir, "take.mov"),
+      ],
+      new Blob(frames),
+    );
+    await writeShot(dir, { startSeconds: 0, frameCount: count });
+    const report = await Bun.file(await prepare(dir)).json();
+    expect(report.frames).toHaveLength(count);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("a full second of Matroska accepts 24 output frames but rejects a 25th", async () => {
   await withTake("geometry", async (dir) => {
     await ffmpeg([

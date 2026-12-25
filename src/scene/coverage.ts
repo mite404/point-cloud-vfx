@@ -71,7 +71,7 @@ r.image_settings.color_mode = 'RGBA';
 r.image_settings.color_depth = '8';
 r.engine = 'CYCLES';
 s.cycles.use_denoising = false;
-const set = [];
+const set = [], subjects = [];
 const mirrors = new Set();
 for (const obj of s.objects) {
   const mod = obj.modifiers.get('Cloud Points');
@@ -85,6 +85,7 @@ for (const obj of s.objects) {
       l.from_socket.name === 'Mirror Enabled' && l.to_socket.name === 'Enabled')?.to_node.node_tree;
     if (!mirror) throw new Error('Subject must retain the Point Mirror graph');
     mirrors.add(mirror.name);
+    if (mod.show_render) subjects.push(mod);
   }
 }
 const factor = Math.min(1, 192 / Math.max(params.width, params.height));
@@ -110,12 +111,17 @@ function isolate(tree, reflected) {
     tree.links.remove(original);
   }
 }
-for (const name of mirrors) isolate(D.node_groups.get(name), false);
-await ba.render.sequence({...settings, out_dir: params.root + '/original'});
-if (mirrors.size) {
-  for (const name of mirrors) isolate(D.node_groups.get(name), true);
-  await ba.render.sequence({...settings, out_dir: params.root + '/reflected'});
+// Switch modifiers, not objects: an artist may have keyed an object's visibility.
+async function renderSubjects(branch) {
+  for (const [i, subject] of subjects.entries()) {
+    for (const mod of subjects) mod.show_render = mod === subject;
+    await ba.render.sequence({...settings, out_dir: params.root + '/subject-' + i + '-' + branch});
+  }
 }
+for (const name of mirrors) isolate(D.node_groups.get(name), false);
+await renderSubjects('original');
+for (const name of mirrors) isolate(D.node_groups.get(name), true);
+await renderSubjects('reflected');
 return true;
 `;
 

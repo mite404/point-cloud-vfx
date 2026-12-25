@@ -21,6 +21,7 @@ const work = D.objects.get('Working Camera');
 if (work?.name !== s.camera?.name) throw new Error('Expected the approved Working Camera');
 const layer = s.view_layers.values().find(v => v.use);
 if (!layer) throw new Error('No active guide view layer');
+const scales = params.scales ?? [];
 if (params.setup) {
   r.engine = 'CYCLES';
   const shader = D.materials.new('Guide Emission');
@@ -71,10 +72,10 @@ if (params.setup) {
       const source = radius.links[0]?.from_socket;
       const scale = group.nodes.new('ShaderNodeMath');
       scale.operation = 'MULTIPLY';
-      scale.label = 'Guide radius scale';
       if (source) group.links.new(source, scale.inputs[0]);
       else scale.inputs[0].default_value = radius.default_value;
       group.links.new(scale.outputs[0], radius);
+      scales.push([name, scale.name]);
     }
   }
   for (const name of mirrors) {
@@ -97,10 +98,8 @@ if (params.setup) {
   layer.use_pass_z = true;
   layer.update_render_passes();
 }
-for (const group of D.node_groups)
-  for (const node of group.nodes)
-    if (node.bl_idname === 'ShaderNodeMath' && node.label === 'Guide radius scale')
-      node.inputs[1].default_value = params.radius;
+for (const [group, node] of scales)
+  D.node_groups.get(group).nodes.get(node).inputs[1].default_value = params.radius;
 r.resolution_x = params.plate.width;
 r.resolution_y = params.plate.height;
 r.resolution_percentage = params.percentage;
@@ -119,7 +118,7 @@ r.image_settings.media_type = 'MULTI_LAYER_IMAGE';
 r.image_settings.color_depth = '32';
 r.image_settings.exr_codec = 'ZIP';
 r.filepath = params.path;
-if (params.setup) return layer.name;
+if (params.setup) return { layer: layer.name, scales };
 const bpy = await import('bpy');
 if (![...bpy.ops.render.render({write_still:true})].includes('FINISHED'))
   throw new Error('Guide render did not finish');
@@ -134,14 +133,14 @@ if (params.radius === 1) {
   layer.samples = layerSamples;
 }
 const camera = work.evaluated_get(C.evaluated_depsgraph_get());
-if (camera.data.type !== 'PERSP') return {layer: layer.name, camera: null};
+if (camera.data.type !== 'PERSP') return null;
 const frame = [...camera.data.view_frame({scene:s})];
 const x = frame.map(p => p[0] / -p[2]), y = frame.map(p => p[1] / -p[2]);
 const { Matrix } = await import('mathutils');
-return {layer: layer.name, camera: {
+return {
   rays: [Math.min(...x), Math.max(...x), Math.min(...y), Math.max(...y)],
   worldFromCamera: [...Matrix(camera.matrix_world).normalized()].map(row => [...row]),
-}};
+};
 `;
 
 /** Frame-store filenames in hash order, including the radius comparison for frame one. */
@@ -178,12 +177,20 @@ export async function renderGuide(
     const samplePath = join(root, "sample.exr");
     const configured = join(root, "guide.blend");
     // Baku must reload geometry edits before Cycles evaluates the changed graph.
-    await call("script_run", {
+    const setup = await call("script_run", {
       ...reviewedScriptSettings,
       code: render,
       params: { frame: frames[0], radius: 1, plate, percentage, path, setup: true },
       post: { save: configured },
     });
+    const { layer, scales } = z
+      .object({
+        result: z.object({
+          layer: z.string(),
+          scales: z.array(z.tuple([z.string(), z.string()])).min(1),
+        }),
+      })
+      .parse(setup).result;
     await call("session_open", {
       path: configured,
       run_scripts: false,
@@ -197,12 +204,10 @@ export async function renderGuide(
         const reply = await call("script_run", {
           ...reviewedScriptSettings,
           code: render,
-          params: { frame, radius, plate, percentage, path, samplePath },
+          params: { frame, radius, plate, percentage, path, samplePath, scales },
           timeout_ms: 300_000,
         });
-        const { layer, camera } = z
-          .object({ result: z.object({ layer: z.string(), camera: z.json() }) })
-          .parse(reply).result;
+        const { result: camera } = z.object({ result: z.json() }).parse(reply);
         const bytes = await probeCommand(
           [
             "uv",

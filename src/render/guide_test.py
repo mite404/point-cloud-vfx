@@ -32,7 +32,6 @@ camera.rotation_euler = [Math.PI/2, 0, 0];
 camera.data.lens = 36;
 camera.data.shift_x = camera.data.shift_y = 0;
 if (params.width) s.render.resolution_x = params.width;
-s.view_settings.view_transform = 'AgX';
 if (params.boundary) {
   s.cycles.use_layer_samples = 'USE';
   s.view_layers.values().find(v => v.use).samples = 8;
@@ -43,10 +42,17 @@ for (const obj of [set, subject]) {
   const value = key => obj.modifiers.get('Cloud Points').properties.inputs[
     group.interface.items_tree.get(key).identifier];
   value('Density').value = 'Preview';
-  value('Radius').value = 0.16;
+  value('Radius').value = 0.08;
   if (obj === set && params.mirror) value('Mirror Enabled').value = true;
   obj.update_tag();
 }
+const points = group.nodes.values().find(n => n.bl_idname === 'GeometryNodeMeshToPoints');
+const artist = group.nodes.new('ShaderNodeMath');
+artist.operation = 'MULTIPLY';
+artist.label = 'Guide radius scale';
+artist.inputs[1].default_value = 2;
+group.links.new(points.inputs['Radius'].links[0].from_socket, artist.inputs[0]);
+group.links.new(artist.outputs[0], points.inputs['Radius']);
 function patch(mesh, i, co, rgb) {
   mesh.vertices[i].co = co;
   mesh.color_attributes.get('color').data[i].color_srgb = [...rgb.map(x => x/255), 1];
@@ -73,9 +79,7 @@ def approve(root):
     return key
 
 
-def edit(
-    root, scene, offset=0, control=False, *, subject_z=0, width=None, mirror=False, boundary=False
-):
+def edit(root, scene, offset=0, *, subject_z=0, width=None, mirror=False, boundary=False):
     shutil.copyfile(scene.with_name("plate.mov"), root / "plate.mov")
     session = str(uuid.uuid4())
     try:
@@ -96,12 +100,29 @@ def edit(
             post=dict(save=str(root / "new-camera.blend")),
         )
         (root / "new-camera.blend").replace(root / "camera.blend")
-        if control:
-            ba(session, "session.open", path=str(root / "camera.blend"))
-            path = root / "agx.png"
+    finally:
+        ba(session, "session.shutdown")
+
+
+def check_view_transform(root):
+    # Leaves AgX saved in the working scene, so the guide must override it.
+    session = str(uuid.uuid4())
+    try:
+        ba(session, "session.open", path=str(root / "camera.blend"))
+        for transform, matches in (("Standard", True), ("AgX", False)):
+            ba(
+                session,
+                "script.run",
+                code="C.scene.view_settings.view_transform = params.transform; return true;",
+                params=dict(transform=transform),
+                post=dict(save=str(root / f"{transform}.blend")),
+            )
+            path = root / f"{transform}.png"
             ba(session, "render.frame", path=str(path), frame=1, samples=8, attach="none")
             rgb = cv2.imread(str(path))[:, :, ::-1]
-            assert np.max(np.abs(rgb[48, [24, 48, 71]].astype(int) - CHART)) > 2, "AgX control"
+            error = np.abs(rgb[48, [24, 48, 71]].astype(int) - CHART).max(axis=1)
+            assert np.all((error <= 2) == matches), f"{transform} chart error: {error}"
+        (root / "AgX.blend").replace(root / "camera.blend")
     finally:
         ba(session, "session.shutdown")
 
@@ -111,6 +132,12 @@ def frame_files(directory, frame):
         directory / f"{frame:05}-{suffix}"
         for suffix in ("colour.png", "depth.exr", "coverage.png", "subject.png")
     ]
+
+
+def swap_files(one, other):
+    first, second = one.read_bytes(), other.read_bytes()
+    one.write_bytes(second)
+    other.write_bytes(first)
 
 
 def stamp(files):
@@ -161,6 +188,9 @@ def check_passes(directory, size, count, offset=0, *, subject_z=0, fy_over_fx=1)
         np.testing.assert_allclose(rgb[y, x].astype(int), CHART, atol=2)
         np.testing.assert_allclose(z[y, x], [2 - 0.16, 4 - 0.16, 6 - 0.16], atol=0.2)
         np.testing.assert_array_equal(matte[y, x], [0, 255, 0])
+        # Both sides of the near point fail for a halved radius or a different camera.
+        sides = np.floor(x[0] + width * np.array([-0.055, 0.055])).astype(int)
+        np.testing.assert_allclose(rgb[y[0], sides].astype(int), [CHART[0]] * 2, atol=2)
 
 
 def check(root):
@@ -169,7 +199,8 @@ def check(root):
     scene = (root / shot(root, "run", "scene")["stages"]["scene"]["output"]).with_name(
         "camera.blend"
     )
-    edit(root, scene, control=True)
+    edit(root, scene)
+    check_view_transform(root)
     write_manifest(root, guide=dict(holeColour=HOLE))
     key = approve(root)
     cache = root / ".shot" / f"guide-frames-{key}"
@@ -227,11 +258,28 @@ def check(root):
 
     edit(root, scene, offset=0.08, width=80)
     refused(root, "Coverage is stale or missing")
-    assert approve(root) not in (key, preview_key)
+    moved_key = approve(root)
+    assert moved_key not in (key, preview_key)
+    store = root / ".shot" / f"guide-frames-{moved_key}"
+    shutil.copytree(store.with_name(f"guide-frames-{preview_key}"), store)
     moved = root / shot(root, "run", "guide")["stages"]["guide"]["output"]
     check_passes(moved.parent / "frames", (48, 48), count, offset=0.08)
+
+    for name in (
+        "colour.png",
+        "depth.exr",
+        "coverage.png",
+        "subject.png",
+        "camera.json",
+        "repair.exr",
+    ):
+        swap_files(store / f"00003-{name}", store / f"00004-{name}")
+    swap_files(store / "00003.json", store / "00004.json")
+    moved.write_text("damaged")
+    repaired = root / shot(root, "run", "guide")["stages"]["guide"]["output"]
+    check_passes(repaired.parent / "frames", (48, 48), count, offset=0.08)
     with patch.dict(os.environ, COMFYUI_URL="http://127.0.0.1:1"):
-        check_repair(root, moved.parent, count)
+        check_repair(root, repaired.parent, count)
 
     edit(root, scene, mirror=True)
     approve(root)

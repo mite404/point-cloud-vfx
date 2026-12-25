@@ -154,6 +154,8 @@ test.each(["aligned", "shifted"])(
         "bt709",
         "-color_range",
         "tv",
+        "-movie_timescale",
+        "24000",
         plate,
       ]);
       const plan = pairPlan(width, height, count, true);

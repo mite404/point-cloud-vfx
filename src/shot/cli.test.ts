@@ -103,15 +103,15 @@ async function localShot(dir: string, url: string, command: string, stage?: stri
   return JSON.parse(stdout);
 }
 
-async function standIn(dir: string, color = "red", frames = 2) {
+async function standIn(dir: string, color = "red", frames = 2, rate = 24) {
   const path = join(dir, "shot.json");
   const manifest = await Bun.file(path).json();
   manifest.standIn = { guide: "guide.mp4", width: 32, height: 20, frameCount: 2 };
   await Bun.write(path, JSON.stringify(manifest));
-  await standInClip(dir, color, frames);
+  await standInClip(dir, color, frames, rate);
 }
 
-async function standInClip(dir: string, color: string, frames: number) {
+async function standInClip(dir: string, color: string, frames: number, rate = 24) {
   await probeCommand(
     [
       "ffmpeg",
@@ -120,7 +120,7 @@ async function standInClip(dir: string, color: string, frames: number) {
       "-f",
       "lavfi",
       "-i",
-      `color=${color}:s=16x16:r=24,drawbox=x=4:y=4:w=8:h=8:color=white:t=fill`,
+      `color=${color}:s=16x16:r=${rate},drawbox=x=4:y=4:w=8:h=8:color=white:t=fill`,
       "-frames:v",
       String(frames),
       "-threads",
@@ -194,19 +194,19 @@ test.each([
   "cancel",
   "cancel offline",
   "cancel view",
-  "overlong clip",
+  "cancel failed",
 ])(
   "ComfyUI %s preserves the exact attempt and never publishes bad frames",
   (scenario) =>
     withShot(async (dir) => {
-      await standIn(dir, "red", scenario === "overlong clip" ? 30 : 2);
+      await standIn(dir);
       const promptId = crypto.randomUUID();
       let submissions = 0;
       let views = 0;
-      let uploads = 0;
       let cancelled = false;
       let disconnected = false;
-      const cancels = scenario === "cancel" || scenario === "cancel offline";
+      const runs = scenario === "cancel offline" || scenario === "cancel failed";
+      const cancels = scenario === "cancel" || runs;
       let prompt: { client_id: string; prompt: Record<string, { inputs: Record<string, string> }> };
       const png = await probeCommand(
         [
@@ -241,7 +241,6 @@ test.each([
         routes: {
           "/object_info": () => Response.json(coreInfo),
           "/upload/image": async (request) => {
-            uploads++;
             const clip = (await request.formData()).get("image");
             if (!(clip instanceof File) || !clip.size) return new Response(null, { status: 400 });
             return Response.json({ name: clip.name, subfolder: "", type: "input" });
@@ -266,7 +265,7 @@ test.each([
             GET: () =>
               Response.json({
                 queue_pending: scenario === "cancel" && !cancelled ? [identity()] : [],
-                queue_running: scenario === "cancel offline" && !cancelled ? [identity()] : [],
+                queue_running: runs && !cancelled ? [identity()] : [],
               }),
           },
           "/system_stats": () => Response.json({ system: { comfyui_version: "0.50.0" } }),
@@ -287,7 +286,11 @@ test.each([
               return Response.json({
                 [promptId]: {
                   prompt: identity(),
-                  status: { status_str: "error", completed: false },
+                  status: {
+                    status_str: "error",
+                    completed: false,
+                    messages: [["execution_interrupted", { node_id: "3" }]],
+                  },
                   outputs: {},
                 },
               });
@@ -303,7 +306,7 @@ test.each([
               [promptId]: {
                 prompt: identity(),
                 status:
-                  scenario === "out of memory"
+                  scenario === "out of memory" || scenario === "cancel failed"
                     ? {
                         status_str: "error",
                         completed: false,
@@ -367,6 +370,15 @@ test.each([
         await expect(localShot(dir, url, "resume")).rejects.toThrow(/correct.*approve/i);
         expect(views).toBe(2);
         expect(await readFile(path, "utf8")).toBe(original);
+        // A crash after saving the evidence leaves the attempt recorded as completed.
+        const file = join(dir, "shot.json");
+        const crashed = await Bun.file(file).json();
+        crashed.attempts[0].state = "completed";
+        await Bun.write(file, JSON.stringify(crashed));
+        await expect(localShot(dir, url, "resume")).rejects.toThrow(/correct.*approve/i);
+        expect(views).toBe(2);
+        expect((await localShot(dir, url, "status")).attempts[0].state).toBe("invalid-output");
+        expect(await readFile(path, "utf8")).toBe(original);
         await rm(join(dir, "guide.mp4"));
         await standIn(dir, "blue");
         await approveStandIn(dir, url);
@@ -412,7 +424,10 @@ test.each([
           }
           await rename(join(dir, "take.mov"), join(dir, "offline.mov"));
           await localShot(dir, "http://127.0.0.1:1", "cancel");
-          if (scenario === "cancel") expect((await running.result)[2]).toMatch(/cancelled/i);
+          if (scenario !== "cancel offline")
+            expect((await running.result)[2]).toMatch(
+              scenario === "cancel" ? /cancelled/i : /out of memory/i,
+            );
           expect(cancelled).toBe(true);
         } finally {
           running.child.kill();
@@ -429,13 +444,6 @@ test.each([
           output: { width: 32, height: 20, frameCount: 2 },
           graph: expect.any(Object),
         });
-        if (scenario === "overlong clip") {
-          await expect(localShot(dir, url, "run", "generation")).rejects.toThrow(
-            /guide clip has more than 2 frames/i,
-          );
-          expect({ uploads, submissions }).toEqual({ uploads: 0, submissions: 0 });
-          return;
-        }
         if (scenario === "cancel view") {
           await expect(localShot(dir, url, "run", "generation")).rejects.toThrow(/cancelled/i);
           expect((await localShot(dir, url, "status")).stages.generation.state).toBe("pending");
@@ -463,7 +471,10 @@ test.each([
         expect(status.attempts).toMatchObject([
           { costCents: 0, ...(["rejected", "no reply"].includes(scenario) ? {} : { promptId }) },
         ]);
-        if (cancels) expect(status.attempts[0].state).toBe("cancelled");
+        if (cancels)
+          expect(status.attempts[0].state).toBe(
+            scenario === "cancel failed" ? "failed" : "cancelled",
+          );
         if (["missing frame", "corrupt PNG"].includes(scenario))
           expect(status.attempts[0].state).toBe("invalid-output");
         await checkRecovery(status.attempts[0].id);
@@ -472,6 +483,33 @@ test.each([
       }
     }),
   15000,
+);
+
+test.each([
+  [30, 24, /guide clip has more than 2 frames/i],
+  [2, 25, /guide clip must play at 24 fps/i],
+])("a guide of %i frames at %i fps is refused before upload", (frames, rate, reason) =>
+  withShot(async (dir) => {
+    await standIn(dir, "red", frames, rate);
+    const requests: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      routes: { "/object_info": () => Response.json(coreInfo) },
+      fetch(request) {
+        requests.push(request.url);
+        return new Response(null, { status: 404 });
+      },
+    });
+    try {
+      const url = server.url.origin;
+      await approveStandIn(dir, url);
+      await expect(localShot(dir, url, "run", "generation")).rejects.toThrow(reason);
+      expect(requests).toEqual([]);
+    } finally {
+      await server.stop(true);
+    }
+  }),
 );
 
 test(
@@ -768,21 +806,29 @@ test.skipIf(!Bun.env.COMFYUI_URL).each([false, true])(
   120_000,
 );
 
-test.skipIf(!Bun.env.COMFYUI_URL)(
-  "upscale resumes from validated frames after ComfyUI loses batch history",
-  () =>
+test.skipIf(!Bun.env.COMFYUI_URL).each([
+  ["ComfyUI loses batch history", 6],
+  ["a saved batch is damaged", 10],
+  ["a crash before the failure is recorded", 6],
+] as const)(
+  "upscale resumes without repeating finished jobs after %s",
+  (event, expectedViews) =>
     withShot(async (dir) => {
       await upscaleFixture(dir, 96, 64, 5);
       let prompts = 0;
       let views = 0;
       let forgetHistory = false;
+      let badFrame = "";
       const priorPrompts = new Set<string>();
       using server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
         async fetch(request) {
           const path = new URL(request.url);
-          if (path.pathname === "/view" && ++views === 5) return new Response("not a PNG");
+          if (path.pathname === "/view") {
+            if (++views === 5) badFrame = path.search;
+            if (path.search === badFrame) return new Response("not a PNG");
+          }
           if (forgetHistory && priorPrompts.has(path.pathname)) return Response.json({});
           const response = await fetch(new URL(path.pathname + path.search, Bun.env.COMFYUI_URL!), {
             method: request.method,
@@ -811,12 +857,23 @@ test.skipIf(!Bun.env.COMFYUI_URL)(
         reason: expect.stringContaining("PNG"),
       });
       expect(prompts).toBe(2);
-      forgetHistory = true;
+      if (event === "ComfyUI loses batch history") forgetHistory = true;
+      if (event === "a saved batch is damaged")
+        await Bun.write(
+          join(dir, ".shot", failed.attempts[0].batchOutput.directory, "control/00002.png"),
+          "damaged",
+        );
+      if (event === "a crash before the failure is recorded") {
+        const path = join(dir, "shot.json");
+        const manifest = await Bun.file(path).json();
+        manifest.attempts.at(-1).state = "completed";
+        await Bun.write(path, JSON.stringify(manifest));
+      }
       const resumed = await localShot(dir, server.url.href, "resume");
       expect(resumed.stages.upscale.state).toBe("verified");
       expect(resumed.stages.generation.state).toBe("pending");
       expect(prompts).toBe(3);
-      expect(views).toBe(6);
+      expect(views).toBe(expectedViews);
     }),
   120_000,
 );
@@ -1076,46 +1133,53 @@ test("planning and status inspect empty matte folders with a large declared fram
     expect(withMatte.inputHash).not.toBe(planned.inputHash);
   }));
 
-test("authoring from shot.json binds a seed change to generation without dispatching", () =>
-  withShot(async (dir) => {
-    const path = join(dir, "shot.json");
-    const assetsDir = join(dir, "assets");
-    await mkdir(assetsDir);
-    await writeFile(join(assetsDir, "fixed_embed_73.pt"), "fixture");
-    await writeFile(join(dir, "guide.mov"), "Guide");
-    const meridian = {
-      width: 1920,
-      height: 1080,
-      frames: 73,
-      seed: 42,
-      plate: "take.mov",
-      guide: "guide.mov",
-      inputDir: dir,
-      assetsDir,
-      outputPrefix: "test/native",
-    };
-    await Bun.write(path, JSON.stringify({ version: 1, source: "take.mov", meridian }));
-    await shot(dir, "run", "guide");
-    await approve(dir, 800);
-    const before = await shot(dir, "plan", "generation");
-    const manifest = await Bun.file(path).json();
-    manifest.meridian.seed = 77;
-    await Bun.write(path, JSON.stringify(manifest));
-    const after = await shot(dir, "plan", "generation");
-    expect(after.stages.guide).toEqual(before.stages.guide);
-    expect(after.stages.generation.inputHash).not.toBe(before.stages.generation.inputHash);
-    const destination = join(dir, "recipe");
-    const author = Bun.spawnSync([process.execPath, "run", "meridian", path, destination], {
-      cwd: repo,
-      env: { ...Bun.env, COMFYUI_URL: "" },
-    });
-    expect(author.exitCode, author.stderr.toString()).toBe(0);
-    expect(await Bun.file(join(destination, "graph.json")).json()).toMatchObject({
-      ks: { inputs: { seed: 77 } },
-    });
-    await refused(dir, ["run", "generation"], /Meridian.*dry-run only/i);
-    expect((await shot(dir, "status")).attempts).toEqual([]);
-  }));
+test.each([
+  ["seed", { seed: 77 }, { seed: 77, steps: 3 }],
+  ["quality", { quality: "best" }, { seed: 42, steps: 49 }],
+] as const)(
+  "changing Meridian %s invalidates generation approval without dispatching",
+  (_key, change, sampler) =>
+    withShot(async (dir) => {
+      const path = join(dir, "shot.json");
+      const assetsDir = join(dir, "assets");
+      await mkdir(assetsDir);
+      await writeFile(join(assetsDir, "fixed_embed_73.pt"), "fixture");
+      await writeFile(join(dir, "guide.mov"), "Guide");
+      const meridian = {
+        width: 1920,
+        height: 1080,
+        frames: 73,
+        seed: 42,
+        plate: "take.mov",
+        guide: "guide.mov",
+        inputDir: dir,
+        assetsDir,
+        outputPrefix: "test/native",
+      };
+      await Bun.write(path, JSON.stringify({ version: 1, source: "take.mov", meridian }));
+      await shot(dir, "run", "guide");
+      await approve(dir, 800);
+      const before = await shot(dir, "plan", "generation");
+      const manifest = await Bun.file(path).json();
+      expect(manifest.approval.inputHash).toBe(before.stages.generation.inputHash);
+      Object.assign(manifest.meridian, change);
+      await Bun.write(path, JSON.stringify(manifest));
+      const after = await shot(dir, "plan", "generation");
+      expect(after.stages.guide).toEqual(before.stages.guide);
+      expect(after.stages.generation.inputHash).not.toBe(manifest.approval.inputHash);
+      const destination = join(dir, "recipe");
+      const author = Bun.spawnSync([process.execPath, "run", "meridian", path, destination], {
+        cwd: repo,
+        env: { ...Bun.env, COMFYUI_URL: "" },
+      });
+      expect(author.exitCode, author.stderr.toString()).toBe(0);
+      expect(await Bun.file(join(destination, "graph.json")).json()).toMatchObject({
+        ks: { inputs: sampler },
+      });
+      await refused(dir, ["run", "generation"], /Meridian.*dry-run only/i);
+      expect((await shot(dir, "status")).attempts).toEqual([]);
+    }),
+);
 
 test.each(["input/plate.mov", "input/guide.mov", "assets/fixed_embed_73.pt"])(
   "Meridian dry-run planning detects replaced or missing %s",
