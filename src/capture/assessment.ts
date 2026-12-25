@@ -31,6 +31,7 @@ const analysis = z.object({
       rollingShutter: finding,
       parallax: finding,
     }),
+    stabilization: z.string(),
     unmeasuredMotion: z.array(frameRange),
     contactSheet: z.object({
       file: z.literal(contactSheet),

@@ -450,6 +450,8 @@ def assess(source):
     return dict(
         verdict=verdict,
         findings=findings,
+        stabilization="Not assessed. Digital stabilization can break the camera solve. Check the "
+        "camera and export settings. If it was on, use the unstabilized original or reshoot.",
         unmeasuredMotion=[dict(start=a, end=b) for a, b in missing],
         contactSheet=dict(file=SHEET, frames=[dict(index=i, seconds=t) for i, t, _ in tiles]),
     ), contact_sheet(tiles)

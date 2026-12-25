@@ -40,7 +40,10 @@ async function assess(dir: string, command = "run") {
   const stage = await assessmentStage(dir, command);
   expect(stage.state).toBe("verified");
   const path = join(dir, stage.output!);
-  return { path, report: await Bun.file(path).json() };
+  const report = await Bun.file(path).json();
+  // No finding covers stabilization, so silence would read as a pass.
+  expect(report.stabilization).toMatch(/^Not assessed\..*Check the camera/);
+  return { path, report };
 }
 
 test.each([

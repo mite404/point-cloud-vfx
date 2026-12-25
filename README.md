@@ -391,7 +391,8 @@ bun run shot run shots/take-a assess
 
 Open `stages.assess.output` for the report and `contact-sheet.jpg` beside it. The sheet labels
 zero-based frame indexes and source presentation times in seconds. Finding ranges are inclusive.
-`unmeasuredMotion` lists intervals where the tool could not fit scene motion.
+`unmeasuredMotion` lists intervals where the tool could not fit scene motion. The tool cannot detect
+digital stabilization, so `stabilization` always says that it was not assessed and what to check.
 The report distinguishes a candidate for review, weak parallax that warrants a reshoot, an
 inconclusive result, and a cut that requires a new trim. It estimates image cues only. It does
 not solve a camera, calibrate a lens or estimate distance.
