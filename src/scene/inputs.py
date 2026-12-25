@@ -107,6 +107,38 @@ def write_points(root, counts, preview, size, affine):
                 del points
 
 
+def world_from_solve(settings, solve_scale):
+    origin = np.zeros(3)
+    up = np.array([0, -1, 0])
+    if "ground" in settings:
+        ground = settings["ground"]
+        origin, up = np.asarray(ground["origin"]), np.asarray(ground["normal"])
+        length = np.linalg.norm(up)
+        if not np.isfinite(length) or length == 0:
+            raise ValueError("Ground normal must have a finite, nonzero length")
+        up = up / length
+    right = np.array([1.0, 0, 0])
+    if abs(right @ up) > 0.99:
+        right = np.array([0, 0, -1.0])
+    right = right - (right @ up) * up
+    right /= np.linalg.norm(right)
+    basis = np.stack((right, np.cross(up, right), up))
+
+    factor = 1.0
+    scale = dict(units=solve_scale["units"])
+    if "distance" in settings:
+        distance = settings["distance"]
+        length = np.linalg.norm(np.asarray(distance["toPoint"]) - distance["fromPoint"])
+        if not np.isfinite(length) or length == 0:
+            raise ValueError("Scale anchor endpoints must be a finite, nonzero distance apart")
+        factor = distance["metres"] / length
+        scale = dict(units="metres", metresPerUnit=factor)
+    elif scale["units"] == "metres":
+        scale["metresPerUnit"] = 1  # The solve already used metres.
+    affine = np.column_stack((basis * factor, -(basis @ origin) * factor))
+    return affine, basis, scale
+
+
 def describe(root, settings):
     solve = json.loads((root / "solve.json").read_text())
     cloud = json.loads((root / "cloud.json").read_text())
@@ -130,35 +162,7 @@ def describe(root, settings):
         or min(pixel[0, 0], pixel[1, 1]) <= 0
     ):
         raise ValueError("Scene requires an axis-aligned solve-to-plate pixel transform")
-
-    origin = np.zeros(3)
-    up = np.array([0, -1, 0])
-    if "ground" in settings:
-        ground = settings["ground"]
-        origin, up = np.asarray(ground["origin"]), np.asarray(ground["normal"])
-        length = np.linalg.norm(up)
-        if not np.isfinite(length) or length == 0:
-            raise ValueError("Ground normal must have a finite, nonzero length")
-        up = up / length
-    right = np.array([1.0, 0, 0])
-    if abs(right @ up) > 0.99:
-        right = np.array([0, 0, -1.0])
-    right = right - (right @ up) * up
-    right /= np.linalg.norm(right)
-    basis = np.stack((right, np.cross(up, right), up))
-
-    factor = 1.0
-    scale = dict(units=solve["scale"]["units"])
-    if "distance" in settings:
-        distance = settings["distance"]
-        length = np.linalg.norm(np.asarray(distance["toPoint"]) - distance["fromPoint"])
-        if not np.isfinite(length) or length == 0:
-            raise ValueError("Scale anchor endpoints must be a finite, nonzero distance apart")
-        factor = distance["metres"] / length
-        scale = dict(units="metres", metresPerUnit=factor)
-    elif scale["units"] == "metres":
-        scale["metresPerUnit"] = 1  # The solve already used metres.
-    affine = np.column_stack((basis * factor, -(basis @ origin) * factor))
+    affine, basis, scale = world_from_solve(settings, solve["scale"])
 
     width, height = (solve["plate"][k] for k in ("width", "height"))
     # Horizontal sensor fit uses the plate width even for portrait plates.

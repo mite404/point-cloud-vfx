@@ -37,7 +37,7 @@ if (params.setup) {
   const cameraData = t.nodes.new('ShaderNodeCameraData');
   for (const [name, output] of [
     ['F012VisibleSubject', subject.outputs['Fac']],
-    ['F012EdgeDistance', cameraData.outputs['View Distance']],
+    ['F012EdgeDepth', cameraData.outputs['View Z Depth']],
   ]) {
     const node = t.nodes.new('ShaderNodeOutputAOV');
     node.aov_name = name;
@@ -98,7 +98,15 @@ if (params.setup) return layer.name;
 const bpy = await import('bpy');
 if (![...bpy.ops.render.render({write_still:true})].includes('FINISHED'))
   throw new Error('Guide render did not finish');
-return layer.name;
+const camera = work.evaluated_get(C.evaluated_depsgraph_get());
+if (camera.data.type !== 'PERSP') return {layer: layer.name, camera: null};
+const frame = [...camera.data.view_frame({scene:s})];
+const x = frame.map(p => p[0] / -p[2]), y = frame.map(p => p[1] / -p[2]);
+const { Matrix } = await import('mathutils');
+return {layer: layer.name, camera: {
+  rays: [Math.min(...x), Math.max(...x), Math.min(...y), Math.max(...y)],
+  worldFromCamera: [...Matrix(camera.matrix_world).normalized()].map(row => [...row]),
+}};
 `;
 
 /** Frame-store filenames in hash order, including the radius comparison for frame one. */
@@ -109,6 +117,7 @@ export function frameFiles(frame: number) {
     "depth.exr",
     "coverage.png",
     "subject.png",
+    "camera.json",
     ...(frame === 1 ? ["radius.json"] : []),
   ].map((suffix) => `${label}-${suffix}`);
 }
@@ -154,7 +163,9 @@ export async function renderGuide(
           params: { frame, radius, plate, percentage, path },
           timeout_ms: 300_000,
         });
-        const { result: layer } = z.object({ result: z.string() }).parse(reply);
+        const { layer, camera } = z
+          .object({ result: z.object({ layer: z.string(), camera: z.json() }) })
+          .parse(reply).result;
         const bytes = await probeCommand(
           [
             "uv",
@@ -174,6 +185,11 @@ export async function renderGuide(
           ],
           60_000,
         );
+        if (radius === 1)
+          await writeFile(
+            join(root, `${String(frame).padStart(5, "0")}-camera.json`),
+            JSON.stringify(camera),
+          );
         variants.push({
           factor: radius,
           ...z

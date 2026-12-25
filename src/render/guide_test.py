@@ -14,7 +14,7 @@ import numpy as np
 import OpenEXR
 
 from src.scene.reshoot_test import open_working_copy, refused, write_manifest
-from src.scene.scene_test import ba, inputs, shot
+from src.scene.scene_test import ba, inputs, seed, shot
 
 CHART = [[25, 92, 180], [200, 70, 33], [45, 177, 88]]
 HOLE = [117, 117, 117]
@@ -25,6 +25,7 @@ for (const clip of D.movieclips) clip.filepath = '//plate.mov';
 camera.animation_data_clear();
 camera.data.animation_data_clear();
 camera.location = [params.offset, 0, 0];
+camera.scale = [2, 2, 2];
 camera.rotation_mode = 'XYZ';
 camera.rotation_euler = [Math.PI/2, 0, 0];
 camera.data.lens = 36;
@@ -126,6 +127,16 @@ def check_passes(directory, size, count, offset=0, *, subject_z=0, fy_over_fx=1)
         cy = height / 2
         subject_y = cy - width * fy_over_fx * (subject_z + (frame - 1) * SUBJECT_STEP) / 4
         y, x = np.floor([cy, subject_y, cy]).astype(int), np.floor(x).astype(int)
+        camera = json.loads((directory / f"{frame:05}-camera.json").read_text())
+        pose = np.array(camera["worldFromCamera"])
+        np.testing.assert_allclose(pose[:3, 3], [offset, 0, 0], atol=1e-6)
+        np.testing.assert_allclose(pose[:3, :3], [[1, 0, 0], [0, 0, -1], [0, 1, 0]], atol=1e-6)
+        half_height = height / (2 * width * fy_over_fx)
+        np.testing.assert_allclose(
+            camera["rays"], [-0.5, 0.5, -half_height, half_height], atol=1e-6
+        )
+        # The outer sphere distinguishes camera-space Z from distance along the ray.
+        np.testing.assert_allclose(z[y[2], x[2]], 6 - 0.16, atol=0.05)
         np.testing.assert_allclose(rgb[y, x].astype(int), CHART, atol=2)
         np.testing.assert_allclose(z[y, x], [2 - 0.16, 4 - 0.16, 6 - 0.16], atol=0.2)
         np.testing.assert_array_equal(matte[y, x], [0, 255, 0])
@@ -198,6 +209,65 @@ def check(root):
     assert approve(root) not in (key, preview_key)
     moved = root / shot(root, "run", "guide")["stages"]["guide"]["output"]
     check_passes(moved.parent / "frames", (48, 48), count, offset=0.08)
+    with patch.dict(os.environ, COMFYUI_URL="http://127.0.0.1:1"):
+        check_repair(root, moved.parent, count)
+
+
+def check_repair(root, guide, count):
+    write_manifest(root, standIn=dict(width=56, height=48, frameCount=count))
+    native = root / "generation" / "frames"
+    native.mkdir(parents=True)
+    names = [f"frames/{i + 1:05}.png" for i in range(count)]
+    for index, name in enumerate(names):
+        image = read(guide / "frames" / f"{index + 1:05}-colour.png")
+        assert cv2.imwrite(str(native.parent / name), np.pad(image, [(0, 0), (4, 4), (0, 0)]))
+    generated = seed(root, "generation", ["result.json", *names])
+    untouched = stamp([generated / name for name in names])
+    folder = root / "repair-mattes"
+    folder.mkdir()
+    matte = np.zeros((48, 56), dtype=np.uint8)
+    matte[17:32, :42] = 255
+    mask = folder / "00002.png"
+    assert cv2.imwrite(str(mask), matte)
+    defect = dict(
+        id="edge",
+        type="edge",
+        likelyStage="generation",
+        firstFrame=2,
+        lastFrame=2,
+        matte=folder.name,
+        feather=2,
+        decision="accept",
+    )
+    write_manifest(root, repair=[defect])
+    first = root / shot(root, "run", "repair")["stages"]["repair"]["output"]
+    report = json.loads(first.read_text())
+    assert report["fit"] == dict(x=4, y=0, width=48, height=48)
+    (row,) = report["frames"]
+    assert row["id"] == "edge" and row["frame"] == 2 and row["noGuideDepth"] >= 4 * 15
+    assert row["repaired"] > 0, row
+    assert sum(row[k] for k in ["repaired", *report["routes"]]) == np.count_nonzero(matte)
+    assert set(report["routes"].values()) == {"new mask", "new camera", "paid repair"}
+    repaired = [first.parent / "frames" / f"{i:05}.png" for i in range(count)]
+    original = [generated / name for name in names]
+    for index, (old, new) in enumerate(zip(original, repaired, strict=True)):
+        if index != 2:
+            assert old.read_bytes() == new.read_bytes()
+        else:
+            np.testing.assert_array_equal(read(old)[matte == 0], read(new)[matte == 0])
+            np.testing.assert_array_equal(read(old)[:, :4], read(new)[:, :4])
+    before = stamp([first, *repaired])
+    defect["decision"] = "decline"
+    write_manifest(root, repair=[defect])
+    mask.unlink()
+    second = root / shot(root, "run", "repair")["stages"]["repair"]["output"]
+    assert second != first
+    assert json.loads(second.read_text())["defects"] == [defect]
+    assert json.loads(second.read_text())["frames"] == []
+    assert stamp(original) == untouched and stamp([first, *repaired]) == before
+    assert [p.read_bytes() for p in sorted((second.parent / "frames").iterdir())] == [
+        p.read_bytes() for p in original
+    ]
 
 
 def check_tall(root):

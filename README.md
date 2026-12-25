@@ -140,7 +140,8 @@ bun run shot resume shots/take-a
 
 Stages run in dependency order: `prepare`, `solve`, `masks`, `cloud`, `scene`, `coverage`, `guide`,
 then `pair` for Meridian conditions or `generation` for the local stand-in. `finish` is reserved.
-Run `upscale` separately after selecting the native or repaired frames you want to keep.
+Run `repair` after verifying the local generation. Run `upscale` separately after selecting the
+native or repaired frames you want to keep.
 `plan` and `run` target `finish` unless you name a stage. `resume` defaults to the last run's
 target. Use `cancel` from another terminal to request a stop at the next safe boundary. The runner
 accepts cancellation through final verification and refuses it once it starts saving completion.
@@ -149,6 +150,46 @@ reports `inputError` and marks published outputs stale. `run` and `resume` still
 The runner ignores uncommitted staging files left by unsuccessful runs. Keep
 `.shot/` and the runner-managed fields in `shot.json` intact so resume can verify results and
 account for attempts.
+
+## Repair a marked region
+
+Use a verified generation made from the shot's own guide (leave `standIn.guide` unset). It must
+have one native frame for each conformed plate frame. If your guide predates per-frame camera
+records, refresh its approval and rebuild the guide and generation before repair. Repair never
+submits a generation or downloads a model.
+
+Add a `repair` array to `shot.json`. Each entry names a defect, its likely pipeline stage, its
+inclusive zero-based plate range, and the shot-relative folder that holds its mattes:
+
+```json
+{
+  "repair": [
+    {
+      "id": "sign",
+      "type": "lettering",
+      "likelyStage": "generation",
+      "firstFrame": 12,
+      "lastFrame": 14,
+      "matte": "repair-mattes/sign",
+      "feather": 3,
+      "decision": "accept"
+    }
+  ]
+}
+```
+
+Save one 8-bit grayscale PNG at native canvas size for each accepted frame (`00012.png` through
+`00014.png` above). Use 255 inside the defect and 0 outside. Accepted mattes cannot overlap.
+`feather` is the inward blend width in native pixels; `0` uses a hard edge. Pixels in padding,
+without guide depth, outside the source view, or without matching plate depth stay untouched.
+Visibility requires every bilinear colour tap to agree with the projected depth within 3%.
+Repair uses perspective working cameras and routes other camera types to a new camera.
+
+Run `bun run shot run shots/take-a repair`. Find the new zero-based PNG sequence in `frames/` beside
+the reported `result.json`. That record preserves the defect decisions and gives per-defect,
+per-frame counts for repaired pixels and pixels routed to a new mask, new camera, or paid repair.
+These routes are recommendations only. Change a decision to `decline` and run again to leave that
+region native in a new version. Both the native frames and every prior repair remain unchanged.
 
 ## Upscale approved frames
 

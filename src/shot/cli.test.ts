@@ -69,6 +69,14 @@ async function approve(dir: string, ceilingCents: number) {
   await Bun.write(path, JSON.stringify(manifest));
 }
 
+test("repair refuses shots without registered native frames and never queues generation", () =>
+  withShot(async (dir) => {
+    await refused(dir, ["run", "repair"], /repair requires/i);
+    const { stages, attempts } = await shot(dir, "status");
+    expect(stages.generation.state).toBe("pending");
+    expect(attempts).toEqual([]);
+  }));
+
 async function waitForStage(dir: string, stage: string) {
   for (let check = 0; check < 25; check++) {
     const { run } = await shot(dir, "status");

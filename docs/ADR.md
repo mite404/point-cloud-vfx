@@ -142,4 +142,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: Resume verifies and copies local frames without repeating completed prompts.
 - Status: Implemented for upscale. The runner still holds prompts whose outcome is unknown.
 
+## Repair from the verified guide camera and plate
+
+- Decision: Checkpoint each guide frame's evaluated camera beside its camera-space Z pass.
+- Why: A saved scene can animate or constrain its camera, and a fixed patch offset can slide.
+- Consequence: Repair checks source depth before blending and publishes a separate PNG version.
+- Status: Implemented for the registered local stand-in. Real generated shot review is open.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

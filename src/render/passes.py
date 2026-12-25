@@ -23,7 +23,7 @@ def split(path, layer, hole_colour, prefix=None):
         depth = channels[f"{layer}.Depth.Z"].copy()
         # Cycles' single-sample Z can miss an edge that the multisample colour hits.
         edges = covered & (depth == np.float32(1e10))
-        depth[edges] = channels[f"{layer}.F012EdgeDistance.X"][edges] / alpha[edges]
+        depth[edges] = channels[f"{layer}.F012EdgeDepth.X"][edges] / alpha[edges]
         depth[~covered] = np.inf
         matte = channels[f"{layer}.F012VisibleSubject.X"].clip(0, 1)
         matte[~covered] = 0
