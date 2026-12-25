@@ -192,6 +192,11 @@ def check(root):
             code="""
 const camera = D.objects.get('Working Camera');
 camera.delta_location.x = 0.04;
+const rig = D.collections.new('Camera Rig');
+C.scene.collection.children.link(rig);
+const aim = D.objects.new('Aim', null);
+for (const obj of [camera, aim]) rig.objects.link(obj);
+C.scene.collection.objects.unlink(camera);
 return true;
 """,
             post=dict(save=str(root / "camera.blend")),
@@ -239,7 +244,7 @@ return true;
 
     mirror = root / "mirror-reference.blend"
     (root / "camera.blend").rename(mirror)
-    for edit in ("camera-rays", "translation"):
+    for edit in ("camera-rays", "holdout", "translation"):
         check_offscreen_edit(root, session, mirror, edit)
 
 
@@ -255,6 +260,7 @@ const mod = subject.modifiers.get('Cloud Points');
 const id = mod.node_group.interface.items_tree.get('Mirror Enabled').identifier;
 mod.properties.inputs[id].value = false;
 if (params.edit === 'camera-rays') subject.visible_camera = false;
+else if (params.edit === 'holdout') subject.is_holdout = true;
 else subject.location.x += 0.25;
 subject.update_tag();
 const { Vector } = await import('mathutils');

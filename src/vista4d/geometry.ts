@@ -52,13 +52,17 @@ const frames = Array.from({length: params.count}, (_, i) => {
   const deps = C.evaluated_depsgraph_get();
   return objects.map(o => {
     const ob = o.evaluated_get(deps), matrix = Matrix(ob.matrix_world);
-    return [o.name, o.type, o.data?.name, ob.hide_render, ob.visible_camera, o.instance_collection?.name,
+    return [o.name, o.type, o.data?.name, ob.hide_render, ob.visible_camera, ob.is_holdout,
+      o.instance_collection?.name,
       Array.from({length: 4}, (_, row) => [...matrix[row]]), ob.modifiers.values().map(modifierState)];
   });
 });
-const collections = D.collections.values().map(c => [c.name, c.hide_render,
-  c.objects.values().filter(o => objects.some(ob => ob.name === o.name)).map(o => o.name),
-  c.children.values().map(child => child.name)]);
+const names = new Set(objects.map(o => o.name));
+const tracked = c => c.all_objects.values().some(o => names.has(o.name));
+// Collections that hold only the camera rig cannot change the cloud.
+const collections = D.collections.values().filter(tracked).map(c => [c.name, c.hide_render,
+  c.objects.values().filter(o => names.has(o.name)).map(o => o.name),
+  c.children.values().filter(tracked).map(child => child.name)]);
 fs.write('vista4d-geometry.json', JSON.stringify([meshState, collections, groups.map(tree), frames]));
 const binary = new Uint8Array(chunks.reduce((n, part) => n + part.length, 0));
 let offset = 0;

@@ -18,7 +18,7 @@ test("Vista4D exports both padded canvases with masks and the evaluated camera",
   const [exit, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);
   expect(error).toBe("");
   expect(exit).toBe(0);
-}, 240_000);
+}, 420_000);
 
 test("working camera moves, frame coverage and guide approval survive reopening", async () => {
   const child = Bun.spawn(
