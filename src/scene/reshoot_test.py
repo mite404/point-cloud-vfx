@@ -1,4 +1,6 @@
+import ctypes
 import json
+import os
 import shutil
 import subprocess
 import uuid
@@ -89,6 +91,87 @@ def check_blocked_stage(root, _session):
     inputs(root, 160, 90, 3, False, False, markers=True)
     blocked = refused(root, "Coverage is stale or missing")
     assert blocked["run"]["stage"] == "coverage" and "scene" in blocked["verified"], blocked["run"]
+
+
+def render(root, session, name, frame=1):
+    png = root / f"{name}.png"
+    result = ba(session, "render.frame", path=str(png), frame=frame, samples=4, attach="none")
+    return result["camera"], cv2.imread(str(png))
+
+
+def check_editable(root, session):
+    inputs(root, 140, 60, 2, False, True)
+    shot(root, "run", "scene")
+    reply = subprocess.run(["bash", "scripts/edit-scene.sh", str(root)], capture_output=True)
+    assert reply.returncode == 0, reply.stderr.decode()
+    artist = root / "camera.blend"
+    ba(session, "session.open", path=str(artist))
+    edited = root / "edited.blend"
+    ba(
+        session,
+        "script.run",
+        code=EVALUATE,
+        params=dict(density="Full", radius=0.12, render=True),
+        post=dict(save=str(edited)),
+    )
+    edited.replace(artist)
+    ba(session, "session.open", path=str(artist))
+    plate = ba(
+        session,
+        "script.run",
+        code="""
+const clip = C.scene.camera.data.background_images.values()[0].clip;
+return [clip.filepath, [...clip.size], clip.frame_duration];
+""",
+    )["result"]
+    assert plate == ["//plate.mov", [140, 60], 2], plate
+    _, image = render(root, session, "editable-full")
+    b, g, r = image.astype(np.int16).transpose(2, 0, 1)
+    assert (g > np.maximum(r, b) + 64).any(), "full-only green marker missing after reopen"
+    assert shot(root, "run", "coverage")["stages"]["coverage"]["state"] == "verified"
+
+    ba(
+        session,
+        "script.run",
+        code="""
+const marker = C.scene.timeline_markers.new('Wrong camera', {frame:2});
+marker.camera = D.objects.get('Source Camera');
+""",
+        post=dict(save=str(edited)),
+    )
+    edited.replace(artist)
+    refused(root, "Working Camera must be active throughout coverage", "coverage")
+
+
+def check_preset(root, session):
+    inputs(root, 160, 90, 3, False, False, markers=True)
+    for move in (dict(kind="slide", amount=0.4), dict(kind="orbit", amount=30, target=[0, 4, 0])):
+        write_manifest(root, scene=dict(move=move))
+        reviewed = shot(root, "run", "coverage")["stages"]["coverage"]
+        scene = (root / reviewed["output"]).with_name("camera.blend")
+        ba(session, "session.open", path=str(scene))
+        for frame in (1, 3):
+            camera, image = render(root, session, f"{move['kind']}-{frame}", frame)
+            assert camera == "Working Camera" and image is not None, (move, frame, camera)
+
+
+def check_repair(root, session):
+    inputs(root, 160, 90, 3, False, False, markers=True)
+    first = shot(root, "run", "coverage")["stages"]
+    write_manifest(
+        root, sceneApproval=dict(inputHash=first["guide"]["inputHash"], approvedBy="test")
+    )
+    old = shot(root, "run", "guide")["stages"]["guide"]
+    report = root / first["coverage"]["output"]
+    report.with_name("camera.blend").unlink()
+    fixed = shot(root, "run", "coverage")["stages"]["coverage"]
+    assert fixed["output"] != first["coverage"]["output"]
+    assert fixed["outputHash"] == first["coverage"]["outputHash"]
+    guide = shot(root, "run", "guide")["stages"]["guide"]
+    assert guide["output"] != old["output"]
+    acceptance = json.loads((root / guide["output"]).read_text())
+    assert acceptance["reviewedCoverage"] == fixed["output"]
+    ba(session, "session.open", path=str((root / fixed["output"]).with_name("camera.blend")))
 
 
 def check(root, session):
@@ -294,7 +377,22 @@ track.up_axis = 'UP_Y';
 """,
         post=dict(save=str(artist)),
     )
-    assert "coverage" not in refused(root, "Linked Blender library", "coverage")["verified"]
+    libc = ctypes.CDLL(None, use_errno=True)
+    watch = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    assert watch >= 0
+    try:
+        assert libc.inotify_add_watch(watch, os.fsencode(external), 32) >= 0  # IN_OPEN
+        ba(session, "session.shutdown")
+        ba(session, "session.open", path=str(artist))
+        assert os.read(watch, 4096), "positive control did not read the linked target"
+        assert "coverage" not in refused(root, "Linked Blender library", "coverage")["verified"]
+        try:
+            accessed = os.read(watch, 4096)
+        except BlockingIOError:
+            accessed = b""
+        assert not accessed, "coverage read the external target before rejecting it"
+    finally:
+        os.close(watch)
     artist.unlink()
     open_working_copy(root, session, scene)
     ba(
@@ -316,7 +414,15 @@ if __name__ == "__main__":
     session = f"reshoot-test-{uuid.uuid4()}"
     with TemporaryDirectory(dir=scratch, prefix="reshoot-test-") as directory:
         try:
-            for case in (check_blocked_stage, check_mirror, check_external, check):
+            for case in (
+                check_blocked_stage,
+                check_mirror,
+                check_external,
+                check,
+                check_editable,
+                check_preset,
+                check_repair,
+            ):
                 case(Path(directory) / case.__name__, session)
         finally:
             ba(session, "session.shutdown")

@@ -467,9 +467,11 @@ Blender host process's Linux `VmHWM`. They exclude input preparation and cloud g
 
 ### Review a camera move
 
-Open the verified Blender bundle and select **Working Camera**. It starts with its own copy of
-the source camera's lens data and animation. To view through it, choose **Set Active Object as
-Camera** in Blender. Key its Location and Rotation, including local Z roll, and key Focal Length
+With a verified scene, run `bash scripts/edit-scene.sh shots/take-a` and open the printed
+`camera.blend`. The command creates a shot-root working copy and links `plate.mov` and
+`cloud-full/` from the verified scene bundle. It never overwrites your edits. **Working Camera**
+is active and starts with its own copy of the source camera's lens data and animation. Key its
+Location and Rotation, including local Z roll, and key Focal Length
 in Camera Data. To aim at a target, add a **Track To** constraint to the working camera with
 Track Axis `-Z`, Up `Y`, and an Empty as the target. For roll while tracking, key roll on a camera
 parented to a tracking rig, or key Rotation directly without the constraint. Leave the locked
@@ -481,10 +483,14 @@ To start from a preset, set `scene.move` in `shot.json` before running `scene`. 
 looking at it as the angle increases. Positions are in the Blender scene's basis, with Z up.
 The amount ramps from zero over the shot. Replace the example target with one in your scene.
 
-Save edits as `camera.blend` beside `shot.json`. Turn off **Remap Relative Paths** when saving
-there so the file retains `//plate.mov` and `//cloud-full/`. The runner reads the edited file
-with the verified bundle's plate and cache. Keep other scene assets embedded and leave the bundled
-cache references and Cloud Points modifiers intact. Coverage refuses linked Blender libraries,
+Save edits in place beside `shot.json` so `//plate.mov` and `//cloud-full/` keep resolving when
+you reopen the working file. Keep **Working Camera** active and remove any markers that switch
+to another camera. After rebuilding `scene`, move the old asset links aside and rerun the setup
+command to link the new assets. To start editing a new preset, move the old `camera.blend` aside
+as well. Coverage reads a private copy of the edited file and the verified plate and cache.
+Coverage requires Linux with Landlock ABI 2 or newer, and confines Baku before opening the file.
+Keep other assets embedded and leave the bundled references and Cloud Points modifiers intact.
+Coverage refuses linked Blender libraries,
 external images and fonts, disk caches, and non-bundle clip or PLY inputs. Append linked objects
 or make them local before review. To review the unedited move or a generated preset, leave the
 shot-root `camera.blend` absent.
@@ -511,7 +517,8 @@ report keeps its exact reviewed `camera.blend`, `plate.mov`, and `cloud-full/` b
 result records the approver and the reviewed report's path and bundle hash. Use that path to reopen
 the approved move after editing the working file. Copy the bundle elsewhere before editing it.
 
-One cold CPU run of `shot run … coverage` on the checksum-pinned 73-frame Take A took
+Before coverage ran in a confined daemon, one cold CPU run of `shot run … coverage` on the
+checksum-pinned 73-frame Take A took
 **21.8 seconds**. The Blender daemon's sampled peak RSS was **610,076 KiB**. The run used
 Baku 0.7.5 on a two-core orb, with the working camera matching the source. It used
 6,400,527 made-up points from the same fixture as the scene benchmark and verified 73 rows and

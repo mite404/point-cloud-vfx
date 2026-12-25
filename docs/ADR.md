@@ -79,4 +79,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: Trial shots run about 2 seconds, and the mirror waits for a later ticket.
 - Status: Queued as F024. Not yet qualified, and H3 stays the plan if MiniMax grants permission.
 
+## Confine Blender before opening camera edits
+
+- Decision: Run coverage in a private Baku daemon confined by Linux Landlock before opening a scene.
+- Why: Blender can read linked files while opening a scene, before coverage can validate its assets.
+- Consequence: Coverage permits the verified snapshot and required runtime files on Landlock ABI 2+.
+- Status: Implemented for camera coverage.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

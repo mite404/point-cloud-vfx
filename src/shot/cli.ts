@@ -128,8 +128,8 @@ const assessmentVersion = 4;
 const conformVersion = 1;
 const masksVersion = 1;
 const cloudVersion = 1;
-const sceneVersion = 8;
-const coverageVersion = 2;
+const sceneVersion = 9;
+const coverageVersion = 3;
 const matteFolder = "mattes";
 const maskShape = z.object({
   frameCount: z.int().positive(),
@@ -259,7 +259,25 @@ async function verifiedFile(dir: string, stage: Stage, manifest: Manifest) {
   if (!verified) return false;
   await using output = await checked(dir, `${managed}/${outputDir(stage, verified.id)}`, true);
   if (!output) return false;
-  return (await stageOutputHash(fdPath(output), stage, manifest.conform)) === verified.outputHash;
+  const path = fdPath(output);
+  if ((await stageOutputHash(path, stage, manifest.conform)) !== verified.outputHash) return false;
+  if (stage !== "guide" || !manifest.conform) return true;
+  return currentGuideReference(path, manifest.verified.coverage);
+}
+
+async function currentGuideReference(path: string, coverage: Manifest["verified"]["coverage"]) {
+  if (!coverage) return false;
+  await using file = await checked(path, artifact);
+  const record =
+    file &&
+    (await file
+      .readFile("utf8")
+      .then(JSON.parse)
+      .catch(() => undefined));
+  return (
+    record?.reviewedCoverage === outputPath("coverage", coverage.id) &&
+    record.reviewedHash === coverage.outputHash
+  );
 }
 
 async function inspectSource(dir: string, manifest: Manifest) {

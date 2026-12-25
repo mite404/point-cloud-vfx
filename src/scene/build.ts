@@ -65,6 +65,7 @@ for (const [i, f] of frames.entries()) {
 }
 
 const working = duplicateCamera(camera.name, 'Working Camera');
+scene.camera = working;
 const move = params.move;
 if (move) {
   let previous;

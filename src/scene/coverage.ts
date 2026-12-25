@@ -1,3 +1,5 @@
+import { lstat, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { bakuSession } from "../baku/cli.ts";
@@ -59,8 +61,9 @@ const renderCoverage = `
 const s = C.scene, r = s.render;
 const work = D.objects.get('Working Camera');
 if (work?.type !== 'CAMERA' || !s.objects.get(work.name)) throw new Error('Missing Working Camera');
-s.camera = work;
-for (const marker of s.timeline_markers) if (marker.camera) marker.camera = null;
+if (s.camera?.name !== work.name || s.timeline_markers.values().some(
+    marker => marker.camera && marker.camera.name !== work.name))
+  throw new Error('Working Camera must be active throughout coverage');
 r.film_transparent = true;
 r.use_border = r.use_compositing = r.use_sequencer = r.use_motion_blur = false;
 r.image_settings.file_format = 'PNG';
@@ -122,19 +125,58 @@ export async function runCoverage(root: string, destination: string, count: numb
   const { plate } = z
     .object({ plate: z.object({ width: z.int().min(4), height: z.int().min(4) }) })
     .parse(await Bun.file(join(root, "result.json")).json());
-  const call = bakuSession(`coverage-${crypto.randomUUID()}`);
+  const runtime = await mkdtemp(join(tmpdir(), "coverage-"));
+  const socket = join(runtime, "review.sock");
+  const repo = join(import.meta.dir, "../..");
   try {
-    await call("session_open", { path: join(root, "camera.blend"), run_scripts: false });
-    const settings = { atomic: false, offline_assets: true, no_default_extensions: true };
-    await call("script_run", { ...settings, code: validateAssets });
-    const reply = await call("script_run", {
-      ...settings,
-      code: renderCoverage,
-      params: { ...plate, count, root },
-    });
-    z.object({ result: z.literal(true) }).parse(reply);
+    const daemon = Bun.spawn(
+      [
+        "uv",
+        "run",
+        "--locked",
+        "--offline",
+        "--directory",
+        repo,
+        "python",
+        "-B",
+        "-m",
+        "src.baku.restrict",
+        root,
+        runtime,
+        socket,
+      ],
+      { stdout: "ignore", stderr: "pipe" },
+    );
+    const log = new Response(daemon.stderr).text();
+    const call = bakuSession("review", ["ba", "--socket", socket]);
+    try {
+      for (let i = 0; !(await lstat(socket).catch(() => null))?.isSocket(); i++) {
+        if (daemon.exitCode !== null)
+          throw new Error(`Coverage daemon failed: ${(await log).trim()}`);
+        if (i === 300) throw new Error("Coverage daemon did not start.");
+        await Bun.sleep(50);
+      }
+      await call("session_open", {
+        path: join(root, "camera.blend"),
+        run_scripts: false,
+        offline_assets: true,
+        no_default_extensions: true,
+      });
+      const settings = { atomic: false, offline_assets: true, no_default_extensions: true };
+      await call("script_run", { ...settings, code: validateAssets });
+      const reply = await call("script_run", {
+        ...settings,
+        code: renderCoverage,
+        params: { ...plate, count, root },
+      });
+      z.object({ result: z.literal(true) }).parse(reply);
+    } finally {
+      await call("session_shutdown", {}).catch(() => {});
+      if (daemon.exitCode === null) daemon.kill();
+      await daemon.exited;
+    }
   } finally {
-    await call("session_shutdown", {}).catch(() => {});
+    await rm(runtime, { recursive: true, force: true });
   }
   await probeCommand(
     [

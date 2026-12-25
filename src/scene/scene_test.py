@@ -25,7 +25,7 @@ ANCHOR = dict(
 INSPECT = """
 const { world_to_camera_view } = await import('bpy_extras.object_utils');
 const { Vector } = await import('mathutils');
-const s = C.scene, camera = s.camera, r = s.render;
+const s = C.scene, camera = D.objects.get('Source Camera'), r = s.render;
 const bg = camera.data.background_images.values()[0];
 const cloud = (o) => {
   const m = o.data;
