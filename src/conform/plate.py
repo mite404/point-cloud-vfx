@@ -478,6 +478,9 @@ def write_plate(source, destination, mapping, stream, audio, start, end, picture
             "tv",
             "-movflags",
             "+write_colr",
+            # FFmpeg 8 rounds some track lengths to this clock; its default is whole milliseconds.
+            "-movie_timescale",
+            "24000",
             "-f",
             "mov",
             "-fd",
