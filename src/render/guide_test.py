@@ -1,11 +1,13 @@
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import time
 import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -208,6 +210,24 @@ def check_tall(root):
     approve(root)
     result = root / shot(root, "run", "guide")["stages"]["guide"]["output"]
     check_passes(result.parent / "frames", (100, 72), 1, subject_z=0.8, fy_over_fx=2)
+    write_manifest(root, standIn=dict(width=72, height=100, frameCount=1))
+    live_url = os.environ.get("COMFYUI_URL")
+    with patch.dict(os.environ, COMFYUI_URL=live_url or "http://127.0.0.1:1"):
+        generation = shot(root, "plan", "generation")["stages"]["generation"]
+    write_manifest(root, approval=dict(inputHash=generation["inputHash"], ceilingCents=0))
+    colour = read(result.parent / "frames" / "00001-colour.png")
+    if live_url:
+        output = root / shot(root, "run", "generation")["stages"]["generation"]["output"]
+        pixels = read(output.parent / "frames" / "00001.png")[:, :, :3]
+        np.testing.assert_allclose(pixels[21, 36, ::-1], CHART[1], atol=2)
+        np.testing.assert_allclose(pixels, colour, atol=1, rtol=0)
+        print("Default stand-in preserved the 72x100 colour pass and the edge landmark.")
+    assert generation["dryRun"]["inputs"][0]["dimensions"] == {"width": 72, "height": 100}
+    clip = cv2.VideoCapture(str(root / generation["dryRun"]["inputs"][0]["path"]))
+    ok, frame = clip.read()
+    clip.release()
+    assert ok
+    np.testing.assert_array_equal(frame, colour)
 
 
 if __name__ == "__main__":

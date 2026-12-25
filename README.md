@@ -145,16 +145,16 @@ target. Use `cancel` from another terminal to request a stop at the next safe bo
 accepts cancellation through final verification and refuses it once it starts saving completion.
 `status` shows the run state and last published paths. If the source changes or goes missing, it
 reports `inputError` and marks published outputs stale. `run` and `resume` still refuse to execute.
-The runner ignores
-uncommitted staging files left by unsuccessful runs and does not delete them automatically. Keep
+The runner ignores uncommitted staging files left by unsuccessful runs. Keep
 `.shot/` and the runner-managed fields in `shot.json` intact so resume can verify results and
 account for attempts.
 
 ## Run a stand-in on local ComfyUI
 
 Use a private ComfyUI 0.50.0 instance on this machine. Add `standIn` to `shot.json` with the target
-canvas and expected frame count. Omit `guide` to use the verified guide stage's `preview.mp4`, or
-set it to a self-contained clip relative to the shot directory.
+canvas and expected frame count. Omit `guide` to use the verified guide stage's `condition.mov`,
+or set it to a self-contained clip relative to the shot directory. The numbered `preview.mp4`
+is for review only.
 
 ```json
 { "standIn": { "guide": "guide.mp4", "width": 1344, "height": 768, "frameCount": 73 } }
@@ -166,9 +166,10 @@ bun run shot plan shots/take-a generation
 ```
 
 Review `stages.generation.dryRun` for the graph, clip hash, loopback address, output dimensions,
-frame count and zero-cent estimate. The graph uses `$guide` and `$prefix` for names reserved per
-job. Copy `stages.generation.inputHash` into `approval.inputHash` and set `approval.ceilingCents`
-to `0`. Changes to the graph, clip, address or approved ceiling require a new approval.
+frame count and zero-cent estimate. The plan identifies which graph inputs receive the reserved
+upload name and output prefix, and which node provides the frames. Copy
+`stages.generation.inputHash` into `approval.inputHash` and set `approval.ceilingCents` to `0`.
+Changes to the graph, clip, address or approved ceiling require a new approval.
 
 ```sh
 bun run shot run shots/take-a generation
@@ -188,8 +189,9 @@ and inspect the recorded attempt on the original server before deciding what to 
 attempt record intact. Use `shot cancel` to stop an active or disconnected job even if the source
 clip is offline. Cancellation targets only that job. If the runner cannot confirm the stop, it
 keeps the attempt blocked. If collection stops after ComfyUI records success, `resume` fetches
-frames from that same prompt. If output fails validation and the attempt is marked `invalid-output`,
-correct the inputs or settings and approve the new plan before running again.
+frames from that same prompt. If the runner confirms invalid output, it discards the staged frames
+and does not fetch them again. Correct the inputs or settings and approve the new plan. If the
+local decoder cannot run or times out, fix the local issue and resume the same prompt.
 
 ## Assess a take before reconstruction
 
@@ -594,6 +596,7 @@ partially covered pixels as a measure of edge softness. The comparison does not 
 The runner checks frame hashes on resume and rerenders missing or damaged frames in the same
 input-hash store. Open `preview.mp4` beside the result for a numbered 24 fps review clip. It is a
 lossy preview and must not stand in for the lossless guide sequence or a conformed plate.
+The verified `condition.mov` encodes the colour pass losslessly without resizing or labels.
 
 On 2026-12-25, one cold CPU run rendered all **73 Take A frames** at **1280 × 720** and 24 fps
 from the made-up geometry fixture, using its `preview` cloud density and 100% guide resolution.

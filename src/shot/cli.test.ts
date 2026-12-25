@@ -179,6 +179,7 @@ test.each([
   "rejected",
   "out of memory",
   "missing frame",
+  "corrupt PNG",
   "reversed",
   "foreign history",
   "cancel",
@@ -317,7 +318,7 @@ test.each([
             views++;
             if (scenario === "cancel view" && views === 1)
               await localShot(dir, server.url.origin, "cancel");
-            return new Response(png);
+            return new Response(scenario === "corrupt PNG" ? png.slice(0, -24) : png);
           },
         },
         fetch: () => new Response(null, { status: 404 }),
@@ -337,10 +338,20 @@ test.each([
         expect(submissions).toBe(2);
       }
       async function checkRecovery() {
+        expect(views).toBe(scenario === "corrupt PNG" ? 2 : 0);
         if (scenario === "disconnect") {
           await localShot(dir, url, "resume");
           expect(views).toBe(2);
           expect((await localShot(dir, url, "status")).stages.generation.state).toBe("verified");
+          const nodes = Object.keys(prompt.prompt);
+          expect(nodes.every((node) => /^\d+$/.test(node))).toBe(true);
+        }
+        if (scenario === "corrupt PNG") {
+          await expect(localShot(dir, url, "resume")).rejects.toThrow(/correct.*approve/i);
+          expect(views).toBe(2);
+          expect(
+            (await readdir(join(dir, ".shot"))).filter((name) => name.startsWith("tmp-")),
+          ).toEqual([]);
         }
         if (scenario === "no reply")
           await expect(localShot(dir, url, "resume")).rejects.toThrow(/operator decision/i);
@@ -406,6 +417,7 @@ test.each([
             rejected: /bad node/i,
             "out of memory": /out of memory/i,
             "missing frame": /frame count/i,
+            "corrupt PNG": /corrupt.*PNG/i,
             reversed: /frame order/i,
             "foreign history": /identity/i,
           };
@@ -417,8 +429,8 @@ test.each([
           { costCents: 0, ...(["rejected", "no reply"].includes(scenario) ? {} : { promptId }) },
         ]);
         if (cancels) expect(status.attempts[0].state).toBe("cancelled");
-        if (scenario === "missing frame") expect(status.attempts[0].state).toBe("invalid-output");
-        expect(views).toBe(0);
+        if (["missing frame", "corrupt PNG"].includes(scenario))
+          expect(status.attempts[0].state).toBe("invalid-output");
         await checkRecovery();
       } finally {
         await server.stop(true);

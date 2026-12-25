@@ -8,6 +8,7 @@ import {
   readdir,
   realpath,
   rename,
+  rmdir,
   rm,
   type FileHandle,
 } from "node:fs/promises";
@@ -27,7 +28,13 @@ import {
   matteNames,
   processMasks,
 } from "../masks/masks.ts";
-import { frameFiles, guideOptions, guidePreview, renderGuide } from "../render/guide.ts";
+import {
+  frameFiles,
+  guideClips,
+  guideCondition,
+  guideOptions,
+  renderGuide,
+} from "../render/guide.ts";
 import { runCoverage } from "../scene/coverage.ts";
 import { runScene, sceneCacheFiles, sceneOptions } from "../scene/scene.ts";
 import {
@@ -146,6 +153,8 @@ type GenerationPlan = {
   label: "stand-in";
   address: string;
   graph: Graph;
+  upload: { node: string; input: string };
+  save: { node: string; input: string };
   inputs: [{ path: string; sha256: string; dimensions: Dimensions }];
   output: { width: number; height: number; frameCount: number };
   costCents: 0;
@@ -222,6 +231,7 @@ const conformArtifacts: Partial<
   coverage: ({ frameCount }) => ["coverage.png", ...sceneBundle(frameCount)],
   guide: ({ frameCount }) => [
     "preview.mp4",
+    guideCondition,
     ...frameRange(frameCount).flatMap((frame) =>
       [...frameFiles(frame), checkpointName(frame)].map((name) => `frames/${name}`),
     ),
@@ -487,7 +497,7 @@ function generationGuidePath(manifest: Manifest, guide: Entry) {
   const path =
     clip ??
     (manifest.conform && guide.state === "verified"
-      ? `${managed}/${outputDir("guide", manifest.verified.guide!.id)}/preview.mp4`
+      ? `${managed}/${outputDir("guide", manifest.verified.guide!.id)}/${guideCondition}`
       : undefined);
   if (!path) throw new Error("Verify the guide first or set standIn.guide to a local clip.");
   if (![".mp4", ".mov", ".mkv", ".webm"].includes(extname(path).toLowerCase()))
@@ -546,29 +556,34 @@ async function probeGuide(path: string, fields: string[]) {
   return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
 }
 
-function standInGraph(source: Dimensions, { width, height }: Dimensions): Graph {
+function standInGraph(
+  source: Dimensions,
+  { width, height }: Dimensions,
+): Pick<GenerationPlan, "graph" | "upload" | "save"> {
   const scale = Math.min(width / source.width, height / source.height);
   const fittedWidth = Math.max(1, Math.round(source.width * scale));
   const fittedHeight = Math.max(1, Math.round(source.height * scale));
   const left = Math.floor((width - fittedWidth) / 2);
   const top = Math.floor((height - fittedHeight) / 2);
-  return {
-    load: { class_type: "LoadVideo", inputs: { file: "$guide" } },
-    frames: { class_type: "GetVideoComponents", inputs: { video: ["load", 0] } },
-    scale: {
+  const upload = { node: "1", input: "file" };
+  const save = { node: "5", input: "filename_prefix" };
+  const graph: Graph = {
+    [upload.node]: { class_type: "LoadVideo", inputs: { [upload.input]: "$guide" } },
+    "2": { class_type: "GetVideoComponents", inputs: { video: [upload.node, 0] } },
+    "3": {
       class_type: "ImageScale",
       inputs: {
-        image: ["frames", 0],
+        image: ["2", 0],
         width: fittedWidth,
         height: fittedHeight,
         upscale_method: "bilinear",
         crop: "disabled",
       },
     },
-    pad: {
+    "4": {
       class_type: "ImagePadForOutpaint",
       inputs: {
-        image: ["scale", 0],
+        image: ["3", 0],
         left,
         top,
         right: width - fittedWidth - left,
@@ -576,8 +591,9 @@ function standInGraph(source: Dimensions, { width, height }: Dimensions): Graph 
         feathering: 0,
       },
     },
-    save: { class_type: "SaveImage", inputs: { images: ["pad", 0], filename_prefix: "$prefix" } },
+    [save.node]: { class_type: "SaveImage", inputs: { images: ["4", 0], [save.input]: "$prefix" } },
   };
+  return { graph, upload, save };
 }
 
 async function inspectGeneration(dir: string, manifest: Manifest, guide: Entry) {
@@ -590,7 +606,7 @@ async function inspectGeneration(dir: string, manifest: Manifest, guide: Entry) 
     const dryRun: GenerationPlan = {
       label: "stand-in",
       address,
-      graph: standInGraph(input.dimensions, { width, height }),
+      ...standInGraph(input.dimensions, { width, height }),
       inputs: [input],
       output: { width, height, frameCount },
       costCents: 0,
@@ -1335,7 +1351,7 @@ async function writeGuideOutput(
   const frames = join(candidate, "frames");
   await copyGuideFrames(cache, frames, count);
   await cancellation();
-  await guidePreview(frames, join(candidate, "preview.mp4"), settings.percentage);
+  await guideClips(frames, candidate, settings.percentage);
   await using image = await checked(frames, frameFiles(1)[0]!);
   const header = Buffer.alloc(24);
   await image!.read(header);
@@ -1410,8 +1426,8 @@ async function submitGeneration(
   const prefix = `shot-${active.id}`;
   const filename = `${prefix}${extname(path).toLowerCase()}`;
   const graph = structuredClone(plan.graph);
-  graph.load!.inputs.file = filename;
-  graph.save!.inputs.filename_prefix = prefix;
+  graph[plan.upload.node]!.inputs[plan.upload.input] = filename;
+  graph[plan.save.node]!.inputs[plan.save.input] = prefix;
   const issues = graphIssues(await client.nodes(), graph);
   if (issues.length) throw new ShotStop("blocked", issues.join("; "));
   const candidate = fdPath(staging);
@@ -1588,6 +1604,42 @@ function recoverableAttempt(attempts: Attempt[], inputHash: string, address: str
   if (recorded && ["unknown", "completed", "succeeded"].includes(recorded.state)) return recorded;
 }
 
+async function validateGenerationFrames(staging: FileHandle) {
+  const signal = AbortSignal.timeout(60_000);
+  const decoder = Bun.spawn(
+    [
+      "ffmpeg",
+      "-v",
+      "error",
+      "-max_error_rate",
+      "0",
+      "-err_detect",
+      "explode+crccheck",
+      "-threads",
+      "1",
+      "-protocol_whitelist",
+      "file",
+      "-start_number",
+      "1",
+      "-f",
+      "image2",
+      "-c:v",
+      "png",
+      "-i",
+      join(fdPath(staging, process.pid), "frames/%05d.png"),
+      "-f",
+      "null",
+      "-",
+    ],
+    { signal, killSignal: "SIGKILL", stdout: "ignore", stderr: "ignore" },
+  );
+  const exit = await decoder.exited;
+  if (signal.aborted) throw new Error("FFmpeg timed out checking ComfyUI frames.");
+  // FFmpeg reserves 69 for exceeding -max_error_rate during decoding.
+  if (exit === 69) throw new InvalidComfyOutput("ComfyUI returned corrupt PNG frames.");
+  if (exit !== 0) throw new Error(`FFmpeg could not check ComfyUI frames (exit ${exit}).`);
+}
+
 async function writeGeneration(
   root: FileHandle,
   work: string,
@@ -1607,41 +1659,21 @@ async function writeGeneration(
   await checkCancellation(work, active.id);
   const candidate = fdPath(staging);
   await mkdir(join(candidate, "frames"), { mode: 0o700 });
-  await client
-    .frames(outputs.save, `shot-${attempt.id}`, plan.output, async (index, png) => {
-      await checkCancellation(work, active.id);
-      await writeNew(join(candidate, generationFrame(index)), png);
-    })
-    .catch((error: unknown) => {
-      if (error instanceof InvalidComfyOutput) attempt.state = "invalid-output";
-      throw error;
-    });
-  await probeCommand(
-    [
-      "ffmpeg",
-      "-v",
-      "error",
-      "-xerror",
-      "-err_detect",
-      "explode",
-      "-threads",
-      "1",
-      "-protocol_whitelist",
-      "file",
-      "-start_number",
-      "1",
-      "-f",
-      "image2",
-      "-c:v",
-      "png",
-      "-i",
-      join(fdPath(staging, process.pid), "frames/%05d.png"),
-      "-f",
-      "null",
-      "-",
-    ],
-    60_000,
-  );
+  try {
+    await client.frames(
+      outputs[plan.save.node],
+      `shot-${attempt.id}`,
+      plan.output,
+      async (index, png) => {
+        await checkCancellation(work, active.id);
+        await writeNew(join(candidate, generationFrame(index)), png);
+      },
+    );
+    await validateGenerationFrames(staging);
+  } catch (error) {
+    if (error instanceof InvalidComfyOutput) attempt.state = "invalid-output";
+    throw error;
+  }
   await writeNew(
     join(candidate, artifact),
     `${JSON.stringify(
@@ -1713,6 +1745,14 @@ async function checkDirectoryEntry(path: string, opened: FileHandle) {
   }
 }
 
+async function discardGeneration(temp: string, staging: FileHandle) {
+  const candidate = fdPath(staging);
+  await rm(join(candidate, "frames"), { recursive: true, force: true });
+  await rm(join(candidate, artifact), { force: true });
+  await checkDirectoryEntry(temp, staging);
+  await rmdir(temp);
+}
+
 async function publishStage(
   root: FileHandle,
   outputs: FileHandle,
@@ -1723,7 +1763,7 @@ async function publishStage(
   const { stage, id } = active;
   const work = fdPath(outputs);
   const temp = await mkdtemp(join(work, "tmp-"));
-  // ponytail: failed staging entries stay untracked; safe reclamation needs an ownership protocol.
+  // ponytail: retain failed non-generation staging for inspection.
   await using staging = await open(temp, directoryFlags);
   const candidate = fdPath(staging);
   const files = artifactNames(stage, manifest);
@@ -1736,7 +1776,10 @@ async function publishStage(
         active,
         await checkStageInputs(root, manifest, stage, inputHash),
         files,
-      )
+      ).catch(async (error: unknown) => {
+        await discardGeneration(temp, staging).catch(() => {});
+        throw error;
+      })
     : undefined;
   const expected =
     generation?.expected ??

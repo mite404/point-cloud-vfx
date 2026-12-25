@@ -107,4 +107,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: Resume fetches the same prompt. A known invalid result requires a corrected plan.
 - Status: Implemented for loopback stand-ins.
 
+## Separate condition media from the guide preview
+
+- Decision: Publish a lossless condition clip beside the annotated guide preview.
+- Why: Review labels and padding change the framing and do not belong in generation inputs.
+- Consequence: The default stand-in binds the verified clean clip and its native dimensions.
+- Status: Implemented for conform shots.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

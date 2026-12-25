@@ -11,6 +11,8 @@ export const guideOptions = z.strictObject({
   percentage: z.int().min(1).max(100).default(100),
 });
 const repo = join(import.meta.dir, "../..");
+/** Lossless colour clip published with the verified guide. */
+export const guideCondition = "condition.mov";
 
 const render = `
 const s = C.scene, r = s.render;
@@ -186,8 +188,8 @@ export async function renderGuide(
   });
 }
 
-/** Encodes the numbered colour pass as a review-only clip. @throws If FFmpeg fails. */
-export async function guidePreview(frames: string, path: string, percentage: number) {
+/** Encodes a clean condition clip and a separately labelled review clip. @throws If FFmpeg fails. */
+export async function guideClips(frames: string, dir: string, percentage: number) {
   const even = (axis: string) => `max(2\\,trunc(${axis}*min(1\\,960/max(iw\\,ih))/2)*2)`;
   const filters = [
     `scale=${even("iw")}:${even("ih")}`,
@@ -195,27 +197,49 @@ export async function guidePreview(frames: string, path: string, percentage: num
     "setsar=1",
     `drawtext=text='GUIDE PREVIEW ${percentage} pct   Frame %{n}':start_number=1:x=8:y=6:fontsize=16:fontcolor=white`,
   ];
+  const source = [
+    "ffmpeg",
+    "-v",
+    "error",
+    "-framerate",
+    "24",
+    "-start_number",
+    "1",
+    "-i",
+    join(frames, "%05d-colour.png"),
+    "-an",
+  ];
   await probeCommand(
     [
-      "ffmpeg",
-      "-v",
-      "error",
-      "-framerate",
-      "24",
-      "-start_number",
-      "1",
-      "-i",
-      join(frames, "%05d-colour.png"),
+      ...source,
+      "-vf",
+      "setsar=1",
+      "-c:v",
+      "libx264rgb",
+      "-crf",
+      "0",
+      "-preset",
+      "fast",
+      "-threads",
+      "2",
+      "-pix_fmt",
+      "rgb24",
+      join(dir, guideCondition),
+    ],
+    300_000,
+  );
+  await probeCommand(
+    [
+      ...source,
       "-vf",
       filters.join(","),
-      "-an",
       "-c:v",
       "libx264",
       "-threads",
       "2",
       "-pix_fmt",
       "yuv420p",
-      path,
+      join(dir, "preview.mp4"),
     ],
     300_000,
   );
