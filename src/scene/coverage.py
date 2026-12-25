@@ -18,20 +18,23 @@ def picture(root, pass_name, frame):
 
 def measure(root, frame):
     combined = picture(root, "combined", frame)
-    subject = picture(root, "subject", frame)
     holes = combined[:, :, 3] == 0
-    subject_hits = subject[:, :, 3] > 0
+    subject_hits = np.zeros(holes.shape, bool)
     area = np.zeros(holes.shape, np.uint8)
-    hits = cv2.findNonZero(subject_hits.astype(np.uint8))
-    if hits is not None:
-        # ponytail: one hull spans gaps between performers; use tracked mattes if that matters.
-        cv2.fillConvexPoly(area, cv2.convexHull(hits), 1)
+    branches = ("original", "reflected") if (root / "reflected").is_dir() else ("original",)
+    for branch in branches:
+        mask = picture(root, branch, frame)[:, :, 3] > 0
+        subject_hits |= mask
+        hits = cv2.findNonZero(mask.astype(np.uint8))
+        if hits is not None:
+            cv2.fillConvexPoly(area, cv2.convexHull(hits), 1)
     subject_holes = (area != 0) & ~subject_hits
+    pixels = int(area.sum())
     return (
         dict(
             frame=frame,
             frameHoleShare=float(holes.mean()),
-            subjectHoleShare=float(subject_holes.sum() / area.sum()) if hits is not None else None,
+            subjectHoleShare=float(subject_holes.sum() / pixels) if pixels else None,
         ),
         combined[:, :, :3],
         holes,

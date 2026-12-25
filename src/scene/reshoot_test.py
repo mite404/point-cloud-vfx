@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -67,15 +68,27 @@ def write_manifest(root, **fields):
     path.write_text(json.dumps(json.loads(path.read_text()) | fields))
 
 
-def refused(root, reason):
+def open_working_copy(root, session, scene):
+    copy = root / "editable.blend"
+    shutil.copyfile(scene, copy)
+    ba(session, "session.open", path=str(copy))
+
+
+def refused(root, reason, stage="guide"):
     reply = subprocess.run(
-        ["bun", "src/shot/cli.ts", "run", str(root), "guide"],
+        ["bun", "src/shot/cli.ts", "run", str(root), stage],
         capture_output=True,
         text=True,
         check=False,
     )
     assert reply.returncode and reason in reply.stderr, reply.stderr
-    assert "guide" not in json.loads((root / "shot.json").read_text())["verified"]
+    return json.loads((root / "shot.json").read_text())
+
+
+def check_blocked_stage(root, _session):
+    inputs(root, 160, 90, 3, False, False, markers=True)
+    blocked = refused(root, "Coverage is stale or missing")
+    assert blocked["run"]["stage"] == "coverage" and "scene" in blocked["verified"], blocked["run"]
 
 
 def check(root, session):
@@ -130,7 +143,7 @@ work.data.keyframe_insert('lens', {frame:2});
     artist = root / "camera.blend"
 
     def save_move(x):
-        ba(session, "session.open", path=str(scene))
+        open_working_copy(root, session, scene)
         ba(session, "script.run", code=GEOMETRY, params=dict(x=x))
         ba(
             session,
@@ -166,6 +179,9 @@ return true;
     refused(root, "Scene approval required")
     approved = shot(root, "plan", "guide")["stages"]["guide"]["inputHash"]
     write_manifest(root, sceneApproval=dict(inputHash=approved, approvedBy="fixture artist"))
+    guide = shot(root, "run", "guide")["stages"]["guide"]
+    assert guide["state"] == "verified"
+    original = artist.read_bytes()
     revised = root / "revised.blend"
     ba(session, "session.open", path=str(artist))
     ba(
@@ -181,12 +197,117 @@ work.keyframe_insert('location', {frame:2, index:0});
     )
     revised.replace(artist)
     refused(root, "Coverage is stale")
+    saved = report.with_name("camera.blend")
+    assert saved.is_file() and saved.read_bytes() == original
+    assert report.with_name("plate.mov").read_bytes() == scene.with_name("plate.mov").read_bytes()
+    for asset in scene.with_name("cloud-full").iterdir():
+        assert (saved.parent / "cloud-full" / asset.name).read_bytes() == asset.read_bytes()
+    ba(session, "session.open", path=str(saved))
+    result = ba(
+        session,
+        "script.run",
+        code="""
+C.scene.frame_set(2);
+return D.objects.get('Working Camera').location.x;
+""",
+    )
+    assert result["result"] == 12
     rebuilt = root / shot(root, "run", "coverage")["stages"]["coverage"]["output"]
     assert rebuilt.read_bytes() == report.read_bytes(), "tiny edit changed the coverage numbers"
+    acceptance = json.loads((root / guide["output"]).read_text())
+    assert root / acceptance["reviewedCoverage"] == report
     refused(root, "Stale scene approval")
     approved = shot(root, "plan", "guide")["stages"]["guide"]["inputHash"]
     write_manifest(root, sceneApproval=dict(inputHash=approved, approvedBy="fixture artist"))
     assert shot(root, "run", "guide")["stages"]["guide"]["state"] == "verified"
+
+
+def check_mirror(root, session):
+    inputs(root, 160, 90, 4, False, False, markers=True)
+    output = root / shot(root, "run", "scene")["stages"]["scene"]["output"]
+    open_working_copy(root, session, output.with_name("camera.blend"))
+    ba(session, "script.run", code=GEOMETRY, params=dict(x=0))
+    ba(
+        session,
+        "script.run",
+        code=EVALUATE,
+        params=dict(density="Preview", radius=0.18, render=True),
+    )
+    ba(
+        session,
+        "script.run",
+        code="""
+const subject = D.objects.get('Subject');
+const plane = D.objects.get('Mirror Plane');
+const mod = subject.modifiers[0];
+const id = mod.node_group.interface.items_tree.get('Mirror Enabled').identifier;
+mod.properties.inputs[id].value = true;
+subject.update_tag();
+for (const [frame, x] of [[1, -0.45], [2, 0.15], [3, 0.15], [4, -1]]) {
+    plane.location = [x,0,0];
+    plane.keyframe_insert('location', {frame});
+    const points = D.objects.get('Subject 0000' + (frame - 1)).data;
+    const original = frame === 4 ? -3 : -1;
+    points.vertices[0].co = [original,4,0];
+    points.vertices[1].co = [frame === 3 ? -0.25 : original,4,0];
+    points.update();
+}
+""",
+        post=dict(save=str(root / "camera.blend")),
+    )
+    report = root / shot(root, "run", "coverage")["stages"]["coverage"]["output"]
+    gaps = [row["subjectHoleShare"] for row in json.loads(report.read_text())["frames"]]
+    assert max(gaps[:2]) < 0.17 and abs(gaps[1] - gaps[0]) < 0.06, gaps
+    assert gaps[2] > max(gaps[:2]) + 0.2, gaps
+    assert gaps[3] is not None and gaps[3] < 0.17, gaps
+
+
+def check_external(root, session):
+    inputs(root, 160, 90, 3, False, False, markers=True)
+    output = root / shot(root, "run", "scene")["stages"]["scene"]["output"]
+    scene = output.with_name("camera.blend")
+    external = root / "target.blend"
+    ba(session, "session.reset")
+    ba(
+        session,
+        "script.run",
+        code="""
+const target = D.objects.new('Aim', null);
+C.scene.collection.objects.link(target);
+target.location = [1,4,0];
+""",
+        post=dict(save=str(external)),
+    )
+    open_working_copy(root, session, scene)
+    ba(session, "asset.load", path=str(external), datablocks=dict(objects=["Aim"]), link=True)
+    artist = root / "camera.blend"
+    ba(
+        session,
+        "script.run",
+        code="""
+const target = D.objects.get('Aim');
+C.scene.collection.objects.link(target);
+const track = D.objects.get('Working Camera').constraints.new('TRACK_TO');
+track.target = target;
+track.track_axis = 'TRACK_NEGATIVE_Z';
+track.up_axis = 'UP_Y';
+""",
+        post=dict(save=str(artist)),
+    )
+    assert "coverage" not in refused(root, "Linked Blender library", "coverage")["verified"]
+    artist.unlink()
+    open_working_copy(root, session, scene)
+    ba(
+        session,
+        "script.run",
+        code="""
+const node = D.node_groups.get('Cloud Points').nodes.values()
+  .find(n => n.bl_idname === 'FunctionNodeFormatString');
+node.inputs['Format'].default_value = '//../frame-{Frame}.ply';
+""",
+        post=dict(save=str(artist)),
+    )
+    assert "coverage" not in refused(root, "Unverified PLY path", "coverage")["verified"]
 
 
 if __name__ == "__main__":
@@ -195,6 +316,7 @@ if __name__ == "__main__":
     session = f"reshoot-test-{uuid.uuid4()}"
     with TemporaryDirectory(dir=scratch, prefix="reshoot-test-") as directory:
         try:
-            check(Path(directory) / "shot", session)
+            for case in (check_blocked_stage, check_mirror, check_external, check):
+                case(Path(directory) / case.__name__, session)
         finally:
             ba(session, "session.shutdown")

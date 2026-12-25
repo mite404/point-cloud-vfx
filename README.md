@@ -484,32 +484,38 @@ The amount ramps from zero over the shot. Replace the example target with one in
 Save edits as `camera.blend` beside `shot.json`. Turn off **Remap Relative Paths** when saving
 there so the file retains `//plate.mov` and `//cloud-full/`. The runner reads the edited file
 with the verified bundle's plate and cache. Keep other scene assets embedded and leave the bundled
-cache references intact. To review the unedited move or a generated preset, leave the shot-root
-`camera.blend` absent.
+cache references and Cloud Points modifiers intact. Coverage refuses linked Blender libraries,
+external images and fonts, disk caches, and non-bundle clip or PLY inputs. Append linked objects
+or make them local before review. To review the unedited move or a generated preset, leave the
+shot-root `camera.blend` absent.
 
 ```sh
 bun run shot run shots/take-a coverage
 ```
 
 Open `stages.coverage.output` for one row per frame and `coverage.png` beside it for the three
-worst frames by each metric, with duplicates shown once. The CPU check renders both the full
-scene's cloud points and the subject points alone at up to 192 pixels on the long edge, using
-four samples. Magenta shows pixels with no point hit. Orange shows gaps within the projected
-subject points' convex hull, even if the set fills those pixels. The hull can include intentional
-gaps and cannot locate a wholly missing subject or missing silhouette edges. A frame with no
-subject hits reports `null` for the subject share. Off-screen points do not count. The preview
-can miss small gaps; it is neither a final pass nor an automatic quality threshold.
+worst frames by each metric, with duplicates shown once. The CPU check renders the full cloud,
+the original subject, and the reflected subject separately at up to 192 pixels on the long edge,
+using four samples. Magenta shows pixels with no point hit. Orange shows gaps in the union of the
+original and reflected subjects' separate convex hulls, even if the set fills those pixels. The
+space between disjoint hulls does not count. Each hull can still include intentional gaps and
+cannot locate a wholly missing subject or missing silhouette edges. A frame with no subject hits
+reports `null` for the subject share. Off-screen points do not count. The preview can miss small
+gaps; it is neither a final pass nor an automatic quality threshold.
 
 If you accept the gaps, copy `stages.guide.inputHash` from that coverage run into `shot.json` as
 `"sceneApproval": {"inputHash": "<hash>", "approvedBy": "<name>"}`, then run `guide`. A change to
 the scene bundle, working file, lens or motion keys needs a fresh coverage run and approval, even
-if all reported shares stay the same. The runner never saves over the artist's file.
+if all reported shares stay the same. The runner never saves over the artist's file. Each coverage
+report keeps its exact reviewed `camera.blend`, `plate.mov`, and `cloud-full/` beside it. The guide
+result records the approver and the reviewed report's path and bundle hash. Use that path to reopen
+the approved move after editing the working file. Copy the bundle elsewhere before editing it.
 
 One cold CPU run of `shot run … coverage` on the checksum-pinned 73-frame Take A took
-**12.9 seconds**. The Blender daemon's sampled peak RSS was **637,224 KiB**. The run used
+**21.8 seconds**. The Blender daemon's sampled peak RSS was **610,076 KiB**. The run used
 Baku 0.7.5 on a two-core orb, with the working camera matching the source. It used
 6,400,527 made-up points from the same fixture as the scene benchmark and verified 73 rows and
-their contact sheet at 192 × 108. The time includes snapshotting, both renders and writing the
+their contact sheet at 192 × 108. The time includes snapshotting, rendering and writing the
 report. It excludes building the scene and is no claim about real reconstruction quality.
 
 ## Script Blender through the contract

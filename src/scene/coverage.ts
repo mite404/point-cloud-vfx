@@ -3,6 +3,58 @@ import { z } from "zod";
 import { bakuSession } from "../baku/cli.ts";
 import { probeCommand } from "../subprocess.ts";
 
+const validateAssets = `
+if (D.libraries.length) throw new Error('Linked Blender library: append or make linked data local before review');
+for (const clip of D.movieclips)
+  if (clip.filepath !== '//plate.mov') throw new Error('Use the verified //plate.mov clip');
+for (const image of D.images) {
+  if (['GENERATED','VIEWER'].includes(image.source)) continue;
+  if (image.source === 'FILE' && image.packed_file) continue;
+  throw new Error('External image: pack ' + image.name + ' before review');
+}
+if (D.cache_files.length || D.volumes.length || D.sounds.length)
+  throw new Error('Review does not support cache files, volume files or sounds');
+for (const font of D.fonts)
+  if (font.filepath !== '<builtin>' && !font.packed_file)
+    throw new Error('External font: pack ' + font.name + ' before review');
+for (const obj of D.objects)
+  for (const mod of obj.modifiers)
+    if (mod.type !== 'NODES' || mod.bakes.length)
+      throw new Error('Unsupported modifier in reviewed scene: ' + mod.name);
+
+function source(input, type, output) {
+  const link = input.links[0];
+  return link?.from_node.bl_idname === type && link.from_socket.name === output
+    ? link.from_node : null;
+}
+for (const tree of D.node_groups) {
+  for (const node of tree.nodes) {
+    const type = node.bl_idname;
+    if (type === 'GeometryNodeImportPLY') {
+      const path = source(node.inputs['Path'], 'GeometryNodeSwitch', 'Output');
+      const format = path && source(path.inputs['True'], 'FunctionNodeFormatString', 'String');
+      if (!format || path.input_type !== 'STRING' || path.inputs['False'].is_linked ||
+          path.inputs['False'].default_value !== '//cloud-full/set.ply' ||
+          format.inputs['Format'].is_linked ||
+          format.inputs['Format'].default_value !== '//cloud-full/frame-{Frame}.ply' ||
+          format.format_items.length !== 1 || format.format_items[0].socket_type !== 'INT' ||
+          format.format_items[0].name !== 'Frame')
+        throw new Error('Unverified PLY path: retain the bundled cloud-full inputs');
+    } else if (type.startsWith('GeometryNodeImport') ||
+               ['GeometryNodeBake', 'GeometryNodeSimulationOutput'].includes(type)) {
+      throw new Error('Unsupported file or cache node in reviewed scene: ' + type);
+    }
+  }
+}
+const shaderTrees = [...D.node_groups, ...[D.materials, D.worlds, D.lights]
+  .flatMap(ids => ids.values().map(id => id.node_tree))];
+for (const tree of shaderTrees)
+  for (const node of tree?.nodes ?? [])
+    if (['ShaderNodeScript', 'ShaderNodeTexIES', 'ShaderNodeTexPointDensity'].includes(node.bl_idname))
+      throw new Error('Unsupported shader in reviewed scene: ' + node.bl_idname);
+return true;
+`;
+
 const renderCoverage = `
 const s = C.scene, r = s.render;
 const work = D.objects.get('Working Camera');
@@ -17,6 +69,7 @@ r.image_settings.color_depth = '8';
 r.engine = 'CYCLES';
 s.cycles.use_denoising = false;
 const set = [];
+const mirrors = new Set();
 for (const obj of s.objects) {
   const mod = obj.modifiers.get('Cloud Points');
   const role = mod?.node_group?.interface.items_tree.get('Use Subject Frames');
@@ -24,6 +77,11 @@ for (const obj of s.objects) {
     if (obj.type !== 'CAMERA') obj.hide_render = true;
   } else if (!mod.properties.inputs[role.identifier].value) {
     set.push(obj);
+  } else {
+    const mirror = mod.node_group.links.values().find(l => l.from_node.type === 'GROUP_INPUT' &&
+      l.from_socket.name === 'Mirror Enabled' && l.to_socket.name === 'Enabled')?.to_node.node_tree;
+    if (!mirror) throw new Error('Subject must retain the Point Mirror graph');
+    mirrors.add(mirror.name);
   }
 }
 const factor = Math.min(1, 192 / Math.max(params.width, params.height));
@@ -34,12 +92,32 @@ const settings = {
 };
 await ba.render.sequence({...settings, out_dir: params.root + '/combined'});
 for (const obj of set) obj.hide_render = true;
-await ba.render.sequence({...settings, out_dir: params.root + '/subject'});
+function isolate(tree, reflected) {
+  const original = tree.links.values().find(l => l.from_node.type === 'GROUP_INPUT' &&
+    l.to_node.bl_idname === 'GeometryNodeJoinGeometry');
+  const disabled = tree.links.values().find(l => l.from_node.type === 'GROUP_INPUT' &&
+    l.to_node.bl_idname === 'GeometryNodeSwitch' && l.to_socket.name === 'False');
+  const output = tree.nodes.values().find(n => n.type === 'GROUP_OUTPUT');
+  if (!original || !disabled || !output) throw new Error('Unsupported Point Mirror graph');
+  if (!reflected) {
+    tree.links.new(original.from_socket, output.inputs['Geometry']);
+  } else {
+    tree.links.new(disabled.to_node.outputs['Output'], output.inputs['Geometry']);
+    tree.links.remove(disabled);
+    tree.links.remove(original);
+  }
+}
+for (const name of mirrors) isolate(D.node_groups.get(name), false);
+await ba.render.sequence({...settings, out_dir: params.root + '/original'});
+if (mirrors.size) {
+  for (const name of mirrors) isolate(D.node_groups.get(name), true);
+  await ba.render.sequence({...settings, out_dir: params.root + '/reflected'});
+}
 return true;
 `;
 
-/** Renders all frames from a private scene bundle and writes a coverage report and contact sheet.
- * @throws If Baku cannot render both masks or the report cannot read them. */
+/** Validates and renders a private scene bundle, then writes its coverage report and contact sheet.
+ * @throws If scene inputs are external, any render fails, or the report cannot read the masks. */
 export async function runCoverage(root: string, destination: string, count: number) {
   const { plate } = z
     .object({ plate: z.object({ width: z.int().min(4), height: z.int().min(4) }) })
@@ -47,11 +125,11 @@ export async function runCoverage(root: string, destination: string, count: numb
   const call = bakuSession(`coverage-${crypto.randomUUID()}`);
   try {
     await call("session_open", { path: join(root, "camera.blend"), run_scripts: false });
+    const settings = { atomic: false, offline_assets: true, no_default_extensions: true };
+    await call("script_run", { ...settings, code: validateAssets });
     const reply = await call("script_run", {
+      ...settings,
       code: renderCoverage,
-      atomic: false,
-      offline_assets: true,
-      no_default_extensions: true,
       params: { ...plate, count, root },
     });
     z.object({ result: z.literal(true) }).parse(reply);

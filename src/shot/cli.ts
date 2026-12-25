@@ -129,7 +129,7 @@ const conformVersion = 1;
 const masksVersion = 1;
 const cloudVersion = 1;
 const sceneVersion = 8;
-const coverageVersion = 1;
+const coverageVersion = 2;
 const matteFolder = "mattes";
 const maskShape = z.object({
   frameCount: z.int().positive(),
@@ -155,6 +155,7 @@ const fdPath = (file: FileHandle, pid: number | "self" = "self") => `/proc/${pid
 const outputDir = (stage: Stage, id: string) => `${stage}-${id}`;
 const outputPath = (stage: Stage, id: string) => `${managed}/${outputDir(stage, id)}/${artifact}`;
 const matteOutputs = [...matteKinds, "overlays"];
+const sceneBundle = (count: number) => ["camera.blend", "plate.mov", ...sceneCacheFiles(count)];
 const conformArtifacts: Partial<
   Record<Stage, (conform: NonNullable<Manifest["conform"]>) => string[]>
 > = {
@@ -168,8 +169,8 @@ const conformArtifacts: Partial<
   masks: ({ frameCount }) =>
     matteOutputs.flatMap((kind) => matteNames(frameCount).map((name) => `${kind}/${name}`)),
   cloud: ({ frameCount }) => cloudFiles(frameCount),
-  scene: ({ frameCount }) => ["camera.blend", "plate.mov", ...sceneCacheFiles(frameCount)],
-  coverage: () => ["coverage.png"],
+  scene: ({ frameCount }) => sceneBundle(frameCount),
+  coverage: ({ frameCount }) => ["coverage.png", ...sceneBundle(frameCount)],
 };
 function artifactNames(stage: Stage, conform: Manifest["conform"]) {
   if (stage === "assess") return [artifact, contactSheet];
@@ -965,7 +966,8 @@ async function writeCoverageOutput(
   if (!scene) throw new Error("Coverage requires a verified scene.");
   const dir = fdPath(root);
   const bundle = `${managed}/${outputDir("scene", scene.id)}`;
-  const scratch = await mkdtemp(join(tmpdir(), "shot-coverage-"));
+  const candidate = fdPath(staging);
+  const scratch = await mkdtemp(join(candidate, "coverage-inputs-"));
   try {
     await mkdir(join(scratch, "cloud-full"));
     for (const name of artifactNames("scene", manifest.conform)) {
@@ -985,9 +987,13 @@ async function writeCoverageOutput(
     }
     if (coverageHash(scene.outputHash, cameraHash) !== inputHash)
       throw new ShotStop("blocked", "Working scene changed during coverage. Run coverage again.");
-    await runCoverage(scratch, fdPath(staging, process.pid), count);
-    const expected = await outputHash(fdPath(staging), files, true);
-    if (!expected) throw new Error("Coverage did not produce a report and contact sheet.");
+    await runCoverage(await realpath(scratch), fdPath(staging, process.pid), count);
+    for (const name of ["camera.blend", "plate.mov", "cloud-full"])
+      await rename(join(scratch, name), join(candidate, name));
+    const expected = await outputHash(candidate, files, true);
+    if (!expected) throw new Error("Coverage did not produce a complete reviewed bundle.");
+    await using cache = await checked(candidate, "cloud-full", true);
+    await cache?.sync();
     return expected;
   } finally {
     await rm(scratch, { recursive: true, force: true });
@@ -1015,6 +1021,18 @@ async function writeStageOutput(
     };
     const write = writers[stage];
     if (write) return write();
+    if (stage === "guide") {
+      const reviewed = manifest.verified.coverage!;
+      const bytes = `${JSON.stringify({
+        stage,
+        inputHash,
+        approvedBy: manifest.sceneApproval!.approvedBy,
+        reviewedCoverage: outputPath("coverage", reviewed.id),
+        reviewedHash: reviewed.outputHash,
+      })}\n`;
+      await writeNew(join(fdPath(staging), artifact), bytes);
+      return digest(bytes);
+    }
   }
   const bytes =
     stage === "assess" ? await assessSource(root, manifest) : [fixtureBytes(stage, inputHash)];
@@ -1098,6 +1116,7 @@ async function runStages(
 ) {
   for (const stage of queue) {
     const { inputHash } = plan[stage];
+    active.stage = stage;
     checkReviewGate(manifest, active.target, stage, inputHash);
     // Earlier stages may have repaired their artifacts without changing this input hash.
     if (
@@ -1105,7 +1124,6 @@ async function runStages(
       (await verifiedFile(fdPath(root), stage, manifest))
     )
       continue;
-    active.stage = stage;
     active.updatedAt = now();
     await save(root, manifest);
     await checkCancellation(fdPath(outputs), active.id);
