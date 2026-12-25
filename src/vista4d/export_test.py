@@ -1,0 +1,198 @@
+import json
+import shlex
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+
+from src.render.guide_test import approve
+from src.scene.reshoot_test import open_working_copy, write_manifest
+from src.scene.scene_test import ba, fixture, inputs, shot
+
+PROMPT = "-- It's a walk; $(false) stays text."
+EDGES = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]]  # RGB
+POINT = np.array([0.5, 0, 2, 1])
+
+
+def export(root, name, failure=None):
+    output = root / name
+    run = subprocess.run(
+        ["bun", "run", "vista4d", str(root / "shot.json"), str(output)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if failure:
+        assert run.returncode and failure in run.stderr.lower(), run.stderr
+        assert not output.exists() and not list(root.glob(".vista4d-*"))
+    else:
+        assert run.returncode == 0, run.stderr
+    return output
+
+
+def mark_plate(root, scenes):
+    for *_, rgb in scenes:
+        rgb[:, :3], rgb[:, -3:], rgb[:3, :], rgb[-3:, :] = EDGES
+    return fixture_write(root, scenes)
+
+
+fixture_write = fixture.write_inputs
+
+
+def within_pixel(pose, k, video, support):
+    x, y, z, _ = np.linalg.solve(pose, POINT)
+    projected = k[:2] * [x / z, y / z] + k[2:]
+    green = (video[:, :, 1] > 210) & (video[:, :, 0] < 32) & (video[:, :, 2] < 32)
+    rows, cols = np.where(green & support)
+    assert len(rows), "missing green landmark"
+    observed = [cols.mean() + 0.5, rows.mean() + 0.5]
+    assert np.linalg.norm(projected - observed) <= 1, (projected, observed)
+
+
+def read_bundle(output, width, height, top):
+    recipe = json.loads((output / "recipe.json").read_text())
+    assert recipe["padding"] == dict(left=0, right=0, top=top, bottom=top)
+    assert recipe["seed"] == 42 and recipe["frameCount"] == 49
+    checkpoint = "384p49_step=30000" if top else "720p49_step=3000"
+    assert f"./checkpoints/vista4d/{checkpoint}/dit.pth" in recipe["modelFiles"]
+    args = shlex.split(recipe["command"])
+    assert args[:3] == ["python3", "-m", "scripts.inference.inference"]
+    assert f"--prompt={PROMPT}" in args
+    for flag, value in {
+        "seed": "42",
+        "width": str(width),
+        "height": str(height),
+        "num_frames": "49",
+        "input_folder": f"./{output.name}",
+    }.items():
+        assert args[args.index(f"--{flag}") + 1] == value
+    folders = ["alpha_mask_src", "dynamic_mask_src", "alpha_mask_pc", "dynamic_mask_pc"]
+    names = [f"{i:05}.png" for i in range(49)]
+    for folder in folders:
+        assert sorted(p.name for p in (output / folder).iterdir()) == names
+    with np.load(output / "cameras_tgt.npz", allow_pickle=False) as data:
+        poses, intrinsics = data["cam_c2w"], data["intrinsics"]
+    assert poses.shape == (49, 4, 4) and intrinsics.shape == (49, 4)
+    plate, guide = [cv2.VideoCapture(str(output / f"video_{kind}.mp4")) for kind in ("src", "pc")]
+    assert all(clip.get(cv2.CAP_PROP_FPS) == 24 for clip in (plate, guide))
+    try:
+        for i, name in enumerate(names):
+            ok, source = plate.read()
+            guide_ok, point_cloud = guide.read()
+            assert ok and guide_ok and source.shape == point_cloud.shape == (height, width, 3)
+            alpha_src, dynamic_src, alpha_pc, dynamic_pc = [
+                cv2.imread(str(output / folder / name), cv2.IMREAD_GRAYSCALE) > 127
+                for folder in folders
+            ]
+            assert all(
+                m.shape == (height, width) for m in (alpha_src, dynamic_src, alpha_pc, dynamic_pc)
+            )
+            assert alpha_src.sum() == width * (height - 2 * top)
+            assert dynamic_src.any() and not np.any(dynamic_src & ~alpha_src)
+            assert dynamic_pc.any() and not np.any(dynamic_pc & ~alpha_pc)
+            assert not alpha_pc[:top].any() and not alpha_pc[height - top :].any()
+            assert (~alpha_pc).any() and point_cloud[~alpha_pc].max() <= 2
+            edge_pixels = source[
+                [height // 2, height // 2, top, height - 1 - top],
+                [0, width - 1, width // 2, width // 2],
+                ::-1,
+            ]
+            np.testing.assert_allclose(edge_pixels, EDGES, atol=4)
+            if i in (0, 1, 48):
+                within_pixel(poses[i], intrinsics[i], point_cloud, dynamic_pc)
+            if i == 1:
+                wrong = poses[i].copy()
+                wrong[:3, 1] *= -1
+                try:
+                    within_pixel(wrong, intrinsics[i], point_cloud, dynamic_pc)
+                except AssertionError:
+                    pass
+                else:
+                    raise AssertionError("one flipped camera axis must miss the landmark")
+        assert not plate.read()[0] and not guide.read()[0]
+    finally:
+        plate.release()
+        guide.release()
+
+
+def check(root):
+    root.mkdir()
+    settings = dict(prompt=PROMPT, seed=42)
+    for count in (48, 73):
+        write_manifest_path = root / "shot.json"
+        write_manifest_path.write_text(
+            json.dumps(
+                dict(
+                    version=1,
+                    source="missing.mov",
+                    conform=dict(startSeconds=0, frameCount=count),
+                    vista4d=settings,
+                )
+            )
+        )
+        export(root, f"wrong-{count}", "49")
+    write_manifest_path.unlink()
+    root.rmdir()
+    with patch.multiple(fixture, write_inputs=mark_plate, W=320, H=180, DX=0, DY=0):
+        inputs(root, 320, 180, 49, True, False, lenses=[(260, 216, 148, 96)] * 49, markers=True)
+    write_manifest(root, vista4d=settings, guide=dict(holeColour=[117, 117, 117], percentage=80))
+    manifest = json.loads((root / "shot.json").read_text())
+    write_manifest(root, scene=manifest["scene"] | dict(move=dict(kind="slide", amount=0.3)))
+    scene = root / shot(root, "run", "scene")["stages"]["scene"]["output"]
+    session = "vista4d-" + root.parent.name
+    try:
+        open_working_copy(root, session, scene.with_name("camera.blend"))
+        ba(
+            session,
+            "script.run",
+            code="""
+const subject = D.objects.get('Subject');
+const mod = subject.modifiers.get('Cloud Points');
+const id = mod.node_group.interface.items_tree.get('Radius').identifier;
+mod.properties.inputs[id].value = 0.10;
+subject.update_tag();
+return true;
+""",
+            post=dict(save=str(root / "camera.blend")),
+        )
+    finally:
+        ba(session, "session.shutdown")
+    approve(root)
+    guide = root / shot(root, "run", "guide")["stages"]["guide"]["output"]
+    read_bundle(export(root, "trial-384p"), 672, 384, 3)
+    write_manifest(root, vista4d=settings | dict(size="720p"))
+    read_bundle(export(root, "trial-720p"), 1280, 720, 0)
+    mask = guide.parent / "frames/00049-subject.png"
+    mask.rename(mask.with_suffix(".held"))
+    export(root, "missing-mask", "mask")
+    mask.with_suffix(".held").rename(mask)
+
+    try:
+        ba(session, "session.open", path=str(root / "camera.blend"))
+        ba(
+            session,
+            "script.run",
+            code="""
+const subject = D.objects.get('Subject');
+const mod = subject.modifiers.get('Cloud Points');
+const id = mod.node_group.interface.items_tree.get('Mirror Enabled').identifier;
+mod.properties.inputs[id].value = true;
+subject.update_tag();
+return true;
+""",
+            post=dict(save=str(root / "mirror.blend")),
+        )
+        (root / "mirror.blend").replace(root / "camera.blend")
+    finally:
+        ba(session, "session.shutdown")
+    approve(root)
+    shot(root, "run", "guide")
+    export(root, "mirror", "mirror")
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="vista4d-test-") as tmp:
+        check(Path(tmp) / "shot")

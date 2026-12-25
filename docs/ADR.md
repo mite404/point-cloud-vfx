@@ -142,4 +142,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: Resume verifies and copies local frames without repeating completed prompts.
 - Status: Implemented for upscale. The runner still holds prompts whose outcome is unknown.
 
+## Export Vista4D inputs from the approved guide
+
+- Decision: Read the evaluated Working Camera from verified coverage and undo scene alignment.
+- Why: Using the original solve camera would misalign an approved camera move with the guide.
+- Consequence: Export both padded videos, all four masks, calibrated cameras and a pinned recipe.
+- Status: Implemented as a local dry run for 49-frame shots with unedited geometry.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

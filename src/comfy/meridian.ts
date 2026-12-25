@@ -1,10 +1,10 @@
-import { dlopen } from "bun:ffi";
 import { constants } from "node:fs";
 import { access, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import official from "../../experiments/meridian/graph.json";
+import { publishDirectory } from "../publish.ts";
 import { meridianSettings, shotConfig, type MeridianSettings } from "../shot/config.ts";
 import { comfyClient, graphIssues, type Graph, type NodeSchemas } from "./client.ts";
 import snapshot from "./meridian-object-info.json";
@@ -211,37 +211,6 @@ export async function checkMeridianGraph(settings: unknown, graph: Graph, nodes?
 
   await checkMeridianInputs(meridianSettings.parse(settings));
   return { ...recipe, checks: { schemas: nodes ? "live" : "snapshot" } };
-}
-
-function publishDirectory(staging: string, target: string) {
-  const source = Buffer.from(`${staging}\0`);
-  const destination = Buffer.from(`${target}\0`);
-  if (process.platform === "darwin") {
-    const library = dlopen("/usr/lib/libSystem.B.dylib", {
-      renamex_np: { args: ["ptr", "ptr", "u32"], returns: "i32" },
-    });
-    try {
-      return library.symbols.renamex_np(source, destination, 0x4 /* RENAME_EXCL */);
-    } finally {
-      library.close();
-    }
-  }
-  if (process.platform !== "linux") throw new Error("Meridian dry runs require Linux or macOS.");
-  const library = dlopen("libc.so.6", {
-    renameat2: { args: ["i32", "ptr", "i32", "ptr", "u32"], returns: "i32" },
-  });
-  try {
-    const atFdcwd = -100;
-    return library.symbols.renameat2(
-      atFdcwd,
-      source,
-      atFdcwd,
-      destination,
-      1 /* RENAME_NOREPLACE */,
-    );
-  } finally {
-    library.close();
-  }
 }
 
 async function dryRun(args: string[]) {

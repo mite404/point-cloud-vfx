@@ -107,6 +107,33 @@ def write_points(root, counts, preview, size, affine):
                 del points
 
 
+def scene_transform(settings):
+    origin = np.zeros(3)
+    up = np.array([0, -1, 0])
+    if "ground" in settings:
+        ground = settings["ground"]
+        origin, up = np.asarray(ground["origin"]), np.asarray(ground["normal"])
+        length = np.linalg.norm(up)
+        if not np.isfinite(length) or length == 0:
+            raise ValueError("Ground normal must have a finite, nonzero length")
+        up = up / length
+    right = np.array([1.0, 0, 0])
+    if abs(right @ up) > 0.99:
+        right = np.array([0, 0, -1.0])
+    right = right - (right @ up) * up
+    right /= np.linalg.norm(right)
+    basis = np.stack((right, np.cross(up, right), up))
+
+    factor = 1.0
+    if "distance" in settings:
+        distance = settings["distance"]
+        length = np.linalg.norm(np.asarray(distance["toPoint"]) - distance["fromPoint"])
+        if not np.isfinite(length) or length == 0:
+            raise ValueError("Scale anchor endpoints must be a finite, nonzero distance apart")
+        factor = distance["metres"] / length
+    return basis, origin, factor
+
+
 def describe(root, settings):
     solve = json.loads((root / "solve.json").read_text())
     cloud = json.loads((root / "cloud.json").read_text())
@@ -131,30 +158,9 @@ def describe(root, settings):
     ):
         raise ValueError("Scene requires an axis-aligned solve-to-plate pixel transform")
 
-    origin = np.zeros(3)
-    up = np.array([0, -1, 0])
-    if "ground" in settings:
-        ground = settings["ground"]
-        origin, up = np.asarray(ground["origin"]), np.asarray(ground["normal"])
-        length = np.linalg.norm(up)
-        if not np.isfinite(length) or length == 0:
-            raise ValueError("Ground normal must have a finite, nonzero length")
-        up = up / length
-    right = np.array([1.0, 0, 0])
-    if abs(right @ up) > 0.99:
-        right = np.array([0, 0, -1.0])
-    right = right - (right @ up) * up
-    right /= np.linalg.norm(right)
-    basis = np.stack((right, np.cross(up, right), up))
-
-    factor = 1.0
+    basis, origin, factor = scene_transform(settings)
     scale = dict(units=solve["scale"]["units"])
     if "distance" in settings:
-        distance = settings["distance"]
-        length = np.linalg.norm(np.asarray(distance["toPoint"]) - distance["fromPoint"])
-        if not np.isfinite(length) or length == 0:
-            raise ValueError("Scale anchor endpoints must be a finite, nonzero distance apart")
-        factor = distance["metres"] / length
         scale = dict(units="metres", metresPerUnit=factor)
     elif scale["units"] == "metres":
         scale["metresPerUnit"] = 1  # The solve already used metres.

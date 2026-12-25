@@ -952,11 +952,11 @@ async function fixtureInputHash(
   return { inputHash, inputError };
 }
 
-async function inspect(dir: string, manifest: Manifest) {
+async function inspect(dir: string, manifest: Manifest, selected: Stage[] = names) {
   await using _outputs = await checked(dir, managed, true);
   const sourceHash = await inspectSource(dir, manifest);
   const plan = {} as Record<Stage, Entry>;
-  for (const name of names) {
+  for (const name of selected) {
     const input = await inspectStage(dir, manifest, sourceHash, name, plan);
     const verified = manifest.verified[name];
     if (!verified) {
@@ -1570,17 +1570,9 @@ async function renderMissingGuideFrames(
   settings: Parameters<typeof renderGuide>[2],
   cancellation: () => Promise<void>,
 ) {
-  const reviewed = manifest.verified.coverage!;
-  const source = `${managed}/${outputDir("coverage", reviewed.id)}`;
   const scratch = await mkdtemp(join(tmpdir(), "guide-render-"));
   try {
-    await mkdir(join(scratch, "cloud-full"));
-    for (const name of artifactNames("coverage", manifest)) {
-      await using input = await checked(dir, `${source}/${name}`);
-      if (!input) throw new Error(`Missing reviewed guide input: ${name}`);
-      await copyFile(fdPath(input), join(scratch, name), constants.COPYFILE_EXCL);
-    }
-    await verifyOutput(scratch, "coverage", manifest, reviewed.outputHash);
+    await snapshotCoverage(dir, manifest, scratch);
     await cancellation();
     await renderGuide(await realpath(scratch), missing, settings, async (frame) => {
       await saveGuideFrame(scratch, store, frame);
@@ -1589,6 +1581,22 @@ async function renderMissingGuideFrames(
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
+}
+
+async function snapshotCoverage(dir: string, manifest: Manifest, scratch: string) {
+  const reviewed = manifest.verified.coverage!;
+  const source = `${managed}/${outputDir("coverage", reviewed.id)}`;
+  await mkdir(join(scratch, "cloud-full"));
+  for (const name of artifactNames("coverage", manifest)) {
+    await using input = await checked(dir, `${source}/${name}`);
+    if (!input) throw new Error(`Missing reviewed guide input: ${name}`);
+    await copyFile(
+      fdPath(input),
+      join(scratch, name),
+      constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
+    );
+  }
+  await verifyOutput(scratch, "coverage", manifest, reviewed.outputHash);
 }
 
 async function writeGuideOutput(
@@ -2950,14 +2958,89 @@ async function report(root: FileHandle, manifest: Manifest, status: boolean, tar
   return { ...plan, target: selected ?? defaultTarget, run, attempts: current.attempts };
 }
 
+async function openShot(directory: string) {
+  const requested = resolve(directory);
+  const root = await open(requested, directoryFlags);
+  try {
+    if ((await realpath(fdPath(root))) !== requested)
+      throw new Error("Symlink refused in shot directory path.");
+    return root;
+  } catch (error) {
+    await root.close();
+    throw error;
+  }
+}
+
+async function readVista4dShot(root: FileHandle) {
+  const dir = fdPath(root);
+  if (!(await tryLock(root.fd, "shared"))) throw new Error("Another run owns this shot.");
+  const manifest = await readManifest(dir);
+  if (manifest.conform?.frameCount !== 49) throw new Error("Vista4D requires exactly 49 frames.");
+  const settings = manifest.vista4d;
+  if (!settings) throw new Error("Missing vista4d settings in the shot manifest.");
+  const plan = await inspect(dir, manifest, ordered("guide", manifest));
+  if (plan.stages.guide.state !== "verified") {
+    throw new Error(
+      "Vista4D needs an approved, verified guide and all input masks. Run the shot pipeline first.",
+    );
+  }
+  return { manifest, settings };
+}
+
+/** Reads the verified 49-frame shot under a shared lock and opens its approved inputs for export.
+ * @throws On a stale or incomplete shot, an active writer, or a failed export. */
+export async function withVista4dInputs(
+  shot: string,
+  consume: (inputs: {
+    settings: NonNullable<Manifest["vista4d"]>;
+    calibration: Manifest["scene"];
+    plateRaster: z.infer<typeof maskShape.shape.plate>;
+    scene: string;
+    plate: string;
+    guide: string;
+    masks: string;
+  }) => Promise<void>,
+) {
+  await using root = await openShot(shot);
+  const dir = fdPath(root);
+  const { manifest, settings } = await readVista4dShot(root);
+  const bundle = (stage: Stage) => `${managed}/${outputDir(stage, manifest.verified[stage]!.id)}`;
+  const input = async (path: string, directory = false) => {
+    const file = await checked(dir, path, directory);
+    if (!file) throw new Error(`Missing Vista4D input: ${path}`);
+    return file;
+  };
+  await using plate = await input(`${bundle("prepare")}/plate.mov`);
+  await using sceneRecord = await input(`${bundle("scene")}/${artifact}`);
+  await using guide = await input(bundle("guide"), true);
+  await using masks = await input(`${bundle("masks")}/subject`, true);
+  const scene = await mkdtemp(join(tmpdir(), "vista4d-scene-"));
+  try {
+    await snapshotCoverage(dir, manifest, scene);
+    await consume({
+      settings,
+      calibration: manifest.scene,
+      plateRaster: maskShape.parse(JSON.parse(await sceneRecord.readFile("utf8"))).plate,
+      scene: await realpath(scene),
+      plate: fdPath(plate, process.pid),
+      guide: fdPath(guide, process.pid),
+      masks: fdPath(masks, process.pid),
+    });
+    for (const stage of ["prepare", "masks", "guide"] as const) {
+      if (!(await verifiedFile(dir, stage, manifest))) {
+        throw new Error(`Vista4D ${stage} inputs changed during export.`);
+      }
+    }
+  } finally {
+    await rm(scene, { recursive: true, force: true });
+  }
+}
+
 /** Runs one shot command and returns its JSON report. @throws On invalid input or an unsuccessful run. */
 export async function runShotCommand(args: string[]) {
   const { command, directory, stage } = readArgs(args);
-  const requested = resolve(directory);
-  await using root = await open(requested, directoryFlags);
+  await using root = await openShot(directory);
   const dir = fdPath(root);
-  if ((await realpath(dir)) !== requested)
-    throw new Error("Symlink refused in shot directory path.");
   if (["run", "resume"].includes(command))
     return await runCommand(root, command === "resume", stage);
   const manifest = await readManifest(dir);

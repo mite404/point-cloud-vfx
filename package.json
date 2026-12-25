@@ -11,6 +11,7 @@
     "prepare": "lefthook install",
     "preflight": "bun scripts/preflight.ts",
     "meridian": "bun src/comfy/meridian.ts",
+    "vista4d": "bun src/vista4d/export.ts",
     "shot": "bun src/shot/cli.ts",
     "snapshot:baku": "bun scripts/snapshot-baku.ts",
     "typecheck": "tsc --noEmit",

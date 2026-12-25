@@ -43,11 +43,22 @@ export const meridianSettings = z
 
 export type MeridianSettings = z.infer<typeof meridianSettings>;
 
+const vista4dSettings = z.strictObject({
+  size: z.enum(["384p", "720p"]).default("384p"),
+  prompt: z
+    .string()
+    .trim()
+    .min(1)
+    .refine((text) => !text.includes("\0")),
+  seed: z.int().nonnegative(),
+});
+
 /** Projects the shared shot settings without interpreting runner-managed state. */
 export const shotConfig = z.object({
   version: z.literal(1),
   source: z.string().min(1),
   meridian: meridianSettings.optional(),
+  vista4d: vista4dSettings.optional(),
   upscale: z
     .strictObject({
       frames: z.string().min(1),
