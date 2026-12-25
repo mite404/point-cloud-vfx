@@ -64,6 +64,7 @@ const autogrow = z.object({
   }),
 });
 const numericBounds = z.object({ min: z.number().optional(), max: z.number().optional() });
+const comboOptions = z.object({ options: z.array(z.string()) });
 const pngHeader = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
 const maxPngBytes = 64 * 1024;
 
@@ -145,6 +146,19 @@ function literalInput([kind, config]: unknown[], value: unknown) {
   }
 }
 
+/** Reads choices from legacy or V3 ComfyUI combo metadata. */
+export function advertisedChoices(field: unknown[] | undefined): unknown[] {
+  const [kind, config] = field ?? [];
+  if (Array.isArray(kind)) return kind;
+  return kind === "COMBO" ? (comboOptions.safeParse(config).data?.options ?? []) : [];
+}
+
+/** Reads the dimensions from a PNG header. Full decoding is required to validate the pixels. */
+export function pngDimensions(png: Buffer) {
+  if (png.length >= 33 && png.subarray(0, pngHeader.length).equals(pngHeader))
+    return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+}
+
 function inputIssue(
   nodes: NodeSchemas,
   graph: Graph,
@@ -202,12 +216,8 @@ async function readPng(response: Response, width: number, height: number, limit:
     reader.releaseLock();
   }
   const png = Buffer.concat(chunks, size);
-  if (
-    size < 33 ||
-    !png.subarray(0, pngHeader.length).equals(pngHeader) ||
-    png.readUInt32BE(16) !== width ||
-    png.readUInt32BE(20) !== height
-  ) {
+  const dimensions = pngDimensions(png);
+  if (dimensions?.width !== width || dimensions.height !== height) {
     throw new InvalidComfyOutput(`ComfyUI /view must be a ${width} × ${height} PNG.`);
   }
   return png;

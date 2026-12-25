@@ -19,8 +19,16 @@ import { Readable } from "node:stream";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
 import { cloudFiles, cloudOptions, cloudSettings, runCloud } from "../cloud/cloud.ts";
-import { comfyClient, graphIssues, InvalidComfyOutput, type Graph } from "../comfy/client.ts";
+import {
+  advertisedChoices,
+  comfyClient,
+  graphIssues,
+  InvalidComfyOutput,
+  pngDimensions,
+  type Graph,
+} from "../comfy/client.ts";
 import { checkMeridianInputs } from "../comfy/meridian.ts";
+import { lanczosIssue, upscaleGraph } from "../comfy/upscale.ts";
 import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
 import {
   isMatteName,
@@ -66,6 +74,7 @@ const stages = {
   guide: { deps: ["coverage"], files: ["camera.blend"] },
   pair: { deps: ["prepare", "guide"], files: [] },
   generation: { deps: ["guide"], files: [] },
+  upscale: { deps: [], files: [] },
   finish: { deps: ["generation"], files: ["grade.json"] },
 } as const;
 type Stage = keyof typeof stages;
@@ -141,6 +150,7 @@ const manifestSchema = z.strictObject({
         progress: z.enum(["queued", "running", "fetching"]).optional(),
         runId: z.uuid().optional(),
         cancelRequested: z.literal(true).optional(),
+        stage: z.literal("upscale").optional(),
       }),
     )
     .default([]),
@@ -154,6 +164,24 @@ const videoDimensions = z.object({
   height: z.int().min(1).max(4096),
 });
 type Dimensions = z.infer<typeof videoDimensions>;
+const upscaleCount = z.int().min(1).max(10_000);
+const upscalePair = z.object({
+  stage: z.literal("pair"),
+  plate: videoDimensions,
+  frameCount: upscaleCount,
+  inputFrameCount: upscaleCount,
+  target: videoDimensions.extend({
+    content: videoDimensions.extend({ x: z.int().nonnegative(), y: z.int().nonnegative() }),
+  }),
+});
+type UpscalePlan = {
+  address: string;
+  plate: Dimensions;
+  canvas: Dimensions;
+  crop: z.infer<typeof upscalePair>["target"]["content"];
+  frames: { path: string; sha256: string }[];
+  model?: string;
+};
 type GenerationPlan = {
   label: "stand-in";
   address: string;
@@ -174,6 +202,7 @@ type Entry = {
   output?: string;
   outputHash?: string;
   dryRun?: GenerationPlan;
+  upscale?: UpscalePlan;
 };
 
 const manifestPath = "shot.json";
@@ -191,6 +220,15 @@ const guideVersion = 2;
 const pairVersion = 3;
 const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.json`;
 const generationFrame = (frame: number) => `frames/${String(frame).padStart(5, "0")}.png`;
+const plateFrame = (index: number) => `${String(index).padStart(5, "0")}.png`;
+const upscaleBatchSize = 4;
+const upscaleFolders = (model?: string) => (model ? ["control", "frames"] : ["control"]);
+const upscaleFiles = (count: number, model?: string) => [
+  artifact,
+  ...upscaleFolders(model).flatMap((folder) =>
+    Array.from({ length: count }, (_, index) => `${folder}/${plateFrame(index)}`),
+  ),
+];
 const standInUploadLimit = 100 * 1024 * 1024;
 const standInPixelLimit = 96 * 1024 * 1024;
 const frameRange = (count: number) => Array.from({ length: count }, (_, i) => i + 1);
@@ -518,7 +556,11 @@ async function generationInput(dir: string, path: string) {
   if (!input || !bytes || bytes > standInUploadLimit)
     throw new Error(`Missing, empty or oversized guide clip: ${path}`);
   const sha256 = await fileHash(input);
-  const probe = await probeGuide(fdPath(input, process.pid), [
+  return { path, sha256, dimensions: await squareVideoSize(input) };
+}
+
+async function squareVideoSize(file: FileHandle) {
+  const probe = await probeGuide(fdPath(file, process.pid), [
     "-show_entries",
     "stream=width,height,sample_aspect_ratio:stream_side_data=rotation",
   ]);
@@ -534,7 +576,7 @@ async function generationInput(dir: string, path: string) {
       ]),
     })
     .parse(probe);
-  return { path, sha256, dimensions: videoDimensions.parse(stream) };
+  return videoDimensions.parse(stream);
 }
 
 async function probeGuide(path: string, fields: string[]) {
@@ -645,13 +687,103 @@ function inspectPair(manifest: Manifest, plan: Record<Stage, Entry>) {
   }
 }
 
+async function readUpscalePair(dir: string, manifest: Manifest, pair: Entry) {
+  const explicit = manifest.upscale?.pairRecord;
+  if (!explicit && manifest.verified.pair && pair.state !== "verified")
+    throw new Error(
+      "Upscale pair record is stale. Supply the pair record used for the approved frames.",
+    );
+  const path = explicit ?? pair.output;
+  if (!path) return;
+  await using file = await checked(dir, path);
+  if (!file) throw new Error(`Missing pair framing record: ${path}`);
+  return upscalePair.parse(JSON.parse(await file.readFile("utf8")));
+}
+
+async function upscalePlate(dir: string, manifest: Manifest, prepare: Entry) {
+  if (manifest.conform && prepare.state !== "verified")
+    throw new Error("Upscale requires a verified plate or a pair framing record.");
+  const path = manifest.conform ? join(prepare.output!, "../plate.mov") : manifest.source;
+  await using file = await checked(dir, path);
+  if (!file) throw new Error(`Missing upscale plate: ${path}`);
+  return await squareVideoSize(file);
+}
+
+async function approvedFrame(sequence: string, name: string) {
+  await using file = await checked(sequence, name);
+  if (!file) throw new Error(`Missing approved frame: ${name}`);
+  const header = Buffer.alloc(33);
+  const { bytesRead } = await file.read(header, 0, header.length, 0);
+  const size = videoDimensions.safeParse(pngDimensions(header.subarray(0, bytesRead)));
+  if (!size.success) throw new Error(`Invalid PNG or unsupported dimensions: ${name}`);
+  if ((await file.stat()).size > 64 * 1024 + 4 * size.data.width * size.data.height)
+    throw new Error(`Approved frame is too large: ${name}`);
+  return { size: size.data, sha256: await fileHash(file) };
+}
+
+async function upscaleFrameNames(sequenceDir: string, pair?: z.infer<typeof upscalePair>) {
+  const entries = (await readdir(sequenceDir)).sort();
+  const count = upscaleCount.parse(entries.length);
+  if (entries.some((entry, index) => entry !== plateFrame(index)))
+    throw new Error(
+      "Upscale expects consecutive zero-based PNG names (00000.png, 00001.png, ...).",
+    );
+  const take = pair?.inputFrameCount ?? count;
+  if (pair && (take > pair.frameCount || ![take, pair.frameCount].includes(count)))
+    throw new Error("Approved frame count does not match the pair framing record.");
+  return entries.slice(0, take);
+}
+
+async function upscaleSequence(dir: string, folder: string, pair?: z.infer<typeof upscalePair>) {
+  if (managedPath.test(folder)) throw new Error("Upscale frames must use an external shot folder.");
+  await using sequence = await checked(dir, folder, true);
+  if (!sequence) throw new Error(`Missing approved frame folder: ${folder}`);
+  const sequenceDir = fdPath(sequence);
+  const frames: UpscalePlan["frames"] = [];
+  let canvas = pair && videoDimensions.parse(pair.target);
+  for (const name of await upscaleFrameNames(sequenceDir, pair)) {
+    const { size, sha256 } = await approvedFrame(sequenceDir, name);
+    canvas ??= size;
+    if (size.width !== canvas.width || size.height !== canvas.height)
+      throw new Error(`Approved frame ${name} does not match the expected canvas.`);
+    frames.push({ path: `${folder}/${name}`, sha256 });
+  }
+  return { frames, canvas: canvas! };
+}
+
+async function inspectUpscale(
+  dir: string,
+  manifest: Manifest,
+  sourceHash: string,
+  plan: Record<Stage, Entry>,
+) {
+  try {
+    const config = manifest.upscale;
+    if (!config) throw new Error("Configure upscale.frames with an approved PNG sequence.");
+    const address = comfyClient(process.env.COMFYUI_URL || "http://127.0.0.1:8188").address;
+    const pair = await readUpscalePair(dir, manifest, plan.pair);
+    const plate = pair?.plate ?? (await upscalePlate(dir, manifest, plan.prepare));
+    const { canvas, frames } = await upscaleSequence(dir, config.frames, pair);
+    const crop = pair?.target.content ?? { ...canvas, x: 0, y: 0 };
+    if (crop.x + crop.width > canvas.width || crop.y + crop.height > canvas.height)
+      throw new Error("Recorded content rectangle lies outside the approved frame canvas.");
+    const upscale: UpscalePlan = { address, plate, canvas, crop, frames, model: config.model };
+    return {
+      inputHash: digest(JSON.stringify(["upscale", 1, upscaleBatchSize, sourceHash, upscale])),
+      upscale,
+    };
+  } catch (error) {
+    return { inputHash: digest("unavailable upscale input"), inputError: message(error) };
+  }
+}
+
 async function stageInputHash(
   dir: string,
   manifest: Manifest,
   sourceHash: string,
   name: Stage,
   plan: Record<Stage, Entry>,
-): Promise<Pick<Entry, "inputHash" | "inputError" | "dryRun">> {
+): Promise<Pick<Entry, "inputHash" | "inputError">> {
   const { conform } = manifest;
   if (!conform) return fixtureInputHash(dir, manifest, sourceHash, name, plan);
   if (name === "prepare") {
@@ -745,12 +877,7 @@ async function inspect(dir: string, manifest: Manifest) {
   const sourceHash = await inspectSource(dir, manifest);
   const plan = {} as Record<Stage, Entry>;
   for (const name of names) {
-    const input =
-      name === "pair"
-        ? inspectPair(manifest, plan)
-        : isStandIn(name, manifest)
-          ? await inspectGeneration(dir, manifest, plan.guide)
-          : await stageInputHash(dir, manifest, sourceHash, name, plan);
+    const input = await inspectStage(dir, manifest, sourceHash, name, plan);
     const verified = manifest.verified[name];
     if (!verified) {
       plan[name] = { ...input, state: "pending" };
@@ -768,6 +895,19 @@ async function inspect(dir: string, manifest: Manifest) {
     };
   }
   return { sourceHash, stages: plan };
+}
+
+async function inspectStage(
+  dir: string,
+  manifest: Manifest,
+  sourceHash: string,
+  stage: Stage,
+  plan: Record<Stage, Entry>,
+) {
+  if (stage === "pair") return inspectPair(manifest, plan);
+  if (stage === "upscale") return inspectUpscale(dir, manifest, sourceHash, plan);
+  if (isStandIn(stage, manifest)) return inspectGeneration(dir, manifest, plan.guide);
+  return stageInputHash(dir, manifest, sourceHash, stage, plan);
 }
 
 function currentStage(
@@ -873,20 +1013,23 @@ async function dispatch(
   inputHash: string,
   costCents: number,
   address?: string,
+  id = active.id,
 ) {
-  const reason = spendBlock(manifest, inputHash, costCents);
+  const upscale = active.stage === "upscale";
+  const reason = upscale ? undefined : spendBlock(manifest, inputHash, costCents);
   if (reason) throw new ShotStop("blocked", reason);
   await checkCancellation(work, active.id);
   const attempt: Attempt = {
-    id: active.id,
+    id,
     inputHash,
     costCents,
     state: "unknown",
     ...(address ? { address } : {}),
+    ...(upscale ? { stage: "upscale", runId: active.id } : {}),
   };
   manifest.attempts.push(attempt);
   await save(root, manifest);
-  await writeNew(join(work, `dispatch-${active.id}`), JSON.stringify(attempt));
+  await writeNew(join(work, `dispatch-${id}`), JSON.stringify(attempt));
   return attempt;
 }
 
@@ -906,8 +1049,7 @@ async function outputHash(candidate: string, files: string[], sync = false) {
   return hashes && outputDigest(hashes);
 }
 
-async function stageOutputHash(candidate: string, stage: Stage, manifest: Manifest) {
-  const files = artifactNames(stage, manifest);
+function sequenceFileCounts(files: string[]) {
   const sequences = new Map<string, number>();
   for (const name of files) {
     const slash = name.indexOf("/");
@@ -915,12 +1057,34 @@ async function stageOutputHash(candidate: string, stage: Stage, manifest: Manife
     const folder = name.slice(0, slash);
     sequences.set(folder, (sequences.get(folder) ?? 0) + 1);
   }
+  return sequences;
+}
+
+async function stageOutputHash(candidate: string, stage: Stage, manifest: Manifest) {
+  const files =
+    stage === "upscale"
+      ? await publishedUpscaleFiles(candidate, manifest.upscale?.model)
+      : artifactNames(stage, manifest);
+  if (!files) return undefined;
   // The digest requires every expected file. The count rules out additional entries.
-  for (const [folder, count] of sequences) {
+  for (const [folder, count] of sequenceFileCounts(files)) {
     await using sequence = await checked(candidate, folder, true);
     if (!sequence || (await readdir(fdPath(sequence))).length !== count) return undefined;
   }
   return outputHash(candidate, files);
+}
+
+async function publishedUpscaleFiles(candidate: string, model?: string) {
+  await using result = await checked(candidate, artifact);
+  if (!result) return;
+  try {
+    const { frameCount } = z
+      .object({ frameCount: upscaleCount })
+      .parse(JSON.parse(await result.readFile("utf8")));
+    return upscaleFiles(frameCount, model);
+  } catch {
+    return;
+  }
 }
 
 async function verifyOutput(candidate: string, stage: Stage, manifest: Manifest, expected: string) {
@@ -1652,6 +1816,16 @@ async function submitGeneration(
     plan.costCents,
     plan.address,
   );
+  return submitComfy(root, manifest, attempt, client, graph);
+}
+
+async function submitComfy(
+  root: FileHandle,
+  manifest: Manifest,
+  attempt: Attempt,
+  client: ComfyClient,
+  graph: Graph,
+) {
   const reply = await client.submit(graph, attempt.id).catch((error: unknown) => {
     throw unknownComfy(`No prompt ID was recorded for ${attempt.id}: ${message(error)}.`);
   });
@@ -1740,7 +1914,7 @@ async function recordComfyProgress(
     );
 }
 
-async function collectGeneration(
+async function collectComfy(
   root: FileHandle,
   work: string,
   manifest: Manifest,
@@ -1801,7 +1975,7 @@ function recoverableAttempt(attempts: Attempt[], inputHash: string, address: str
   if (recorded && ["unknown", "completed", "succeeded"].includes(recorded.state)) return recorded;
 }
 
-async function validateGenerationFrames(staging: FileHandle) {
+async function validatePngSequence(staging: FileHandle, folder = "frames", start = 1) {
   const signal = AbortSignal.timeout(60_000);
   const decoder = Bun.spawn(
     [
@@ -1817,13 +1991,13 @@ async function validateGenerationFrames(staging: FileHandle) {
       "-protocol_whitelist",
       "file",
       "-start_number",
-      "1",
+      String(start),
       "-f",
       "image2",
       "-c:v",
       "png",
       "-i",
-      join(fdPath(staging, process.pid), "frames/%05d.png"),
+      join(fdPath(staging, process.pid), folder, "%05d.png"),
       "-f",
       "null",
       "-",
@@ -1899,7 +2073,7 @@ async function writeGeneration(
   const attempt =
     recoverableAttempt(manifest.attempts, inputHash, plan.address) ??
     (await submitGeneration(root, work, staging, manifest, active, inputHash, plan, client));
-  const outputs = await collectGeneration(root, work, manifest, active, attempt, client);
+  const outputs = await collectComfy(root, work, manifest, active, attempt, client);
   await checkCancellation(work, active.id);
   const candidate = fdPath(staging);
   await mkdir(join(candidate, "frames"), { mode: 0o700 });
@@ -1913,7 +2087,7 @@ async function writeGeneration(
       if (captured.frames.length < 8)
         captured.frames.push({ index, bytes: png.length, sha256: digest(png) });
     });
-    await validateGenerationFrames(staging);
+    await validatePngSequence(staging);
   } catch (error) {
     if (error instanceof InvalidComfyOutput)
       await saveGenerationFailure(workDir, attempt, plan, error.message, history, captured);
@@ -1939,6 +2113,144 @@ async function writeGeneration(
   await using frames = await checked(candidate, "frames", true);
   await frames!.sync();
   return { expected, attempt };
+}
+
+async function uploadApprovedFrame(
+  client: ComfyClient,
+  dir: string,
+  frame: UpscalePlan["frames"][number],
+  name: string,
+  canvas: Dimensions,
+) {
+  const { path, sha256 } = frame;
+  await using file = await checked(dir, path);
+  const size = (await file?.stat())?.size;
+  if (!file || !size || size > 64 * 1024 + 4 * canvas.width * canvas.height)
+    throw new ShotStop("blocked", `Approved frame changed: ${path}`);
+  const bytes = Buffer.alloc(size);
+  const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+  if (bytesRead !== bytes.length || digest(bytes) !== sha256)
+    throw new ShotStop("blocked", `Approved frame changed: ${path}`);
+  await client.upload(new Blob([bytes], { type: "image/png" }), name);
+}
+
+async function upscaleBatchAttempt(
+  root: FileHandle,
+  work: string,
+  manifest: Manifest,
+  active: Run,
+  client: ComfyClient,
+  nodes: Awaited<ReturnType<ComfyClient["nodes"]>>,
+  batch: UpscalePlan["frames"],
+  plan: UpscalePlan,
+  batchHash: string,
+) {
+  const recorded = manifest.attempts.findLast(
+    (attempt) => attempt.stage === "upscale" && attempt.inputHash === batchHash,
+  );
+  if (recorded && ["unknown", "completed"].includes(recorded.state)) return recorded;
+  if (manifest.attempts.some((attempt) => attempt.state === "unknown"))
+    throw unknownComfy(
+      "Restore the original stage, inputs and address to recover the recorded job.",
+    );
+  const id = crypto.randomUUID();
+  const prefix = `shot-${id}`;
+  const names = batch.map(({ path }) => `${prefix}-${basename(path)}`);
+  const graph = upscaleGraph(names, prefix, plan.canvas, plan.crop, plan.plate, plan.model);
+  const issues = graphIssues(nodes, graph);
+  if (issues.length) throw new ShotStop("blocked", issues.join("; "));
+  for (const [index, frame] of batch.entries()) {
+    await checkCancellation(work, active.id);
+    await uploadApprovedFrame(client, fdPath(root), frame, names[index]!, plan.canvas);
+  }
+  const attempt = await dispatch(root, work, manifest, active, batchHash, 0, plan.address, id);
+  return submitComfy(root, manifest, attempt, client, graph);
+}
+
+async function upscaleNodes(client: ComfyClient, model?: string) {
+  const nodes = await client.nodes();
+  const inventory = nodes.UpscaleModelLoader?.input;
+  const models = advertisedChoices(
+    inventory?.required?.model_name ?? inventory?.optional?.model_name,
+  );
+  if (model && !models.includes(model))
+    throw new ShotStop("blocked", `ComfyUI does not list the local upscale model ${model}.`);
+  const lanczos = lanczosIssue(nodes);
+  if (lanczos) throw new ShotStop("blocked", lanczos);
+  return nodes;
+}
+
+async function writeUpscale(
+  root: FileHandle,
+  work: string,
+  staging: FileHandle,
+  manifest: Manifest,
+  active: Run,
+  { inputHash, upscale }: Entry,
+) {
+  const plan = upscale!;
+  const { address, plate, crop, frames, model } = plan;
+  const candidate = fdPath(staging);
+  const client = comfyClient(address);
+  const nodes = await upscaleNodes(client, model);
+  const folders = upscaleFolders(model);
+  for (const folder of folders) await mkdir(join(candidate, folder), { mode: 0o700 });
+  const promptIds = [];
+  for (let start = 0; start < frames.length; start += upscaleBatchSize) {
+    const batch = frames.slice(start, start + upscaleBatchSize);
+    const batchHash = digest(JSON.stringify([inputHash, start]));
+    const attempt = await upscaleBatchAttempt(
+      root,
+      work,
+      manifest,
+      active,
+      client,
+      nodes,
+      batch,
+      plan,
+      batchHash,
+    );
+    const outputs = await collectComfy(root, work, manifest, active, attempt, client);
+    promptIds.push(attempt.promptId);
+    for (const folder of folders) {
+      await client.frames(
+        outputs[folder],
+        `shot-${attempt.id}-${folder}`,
+        {
+          ...plate,
+          frameCount: batch.length,
+        },
+        async (index, png) => {
+          await checkCancellation(work, active.id);
+          await writeNew(join(candidate, folder, plateFrame(start + index - 1)), png);
+        },
+      );
+    }
+  }
+  for (const folder of folders) {
+    await validatePngSequence(staging, folder, 0);
+    await using sequence = await checked(candidate, folder, true);
+    await sequence!.sync();
+  }
+  await writeNew(
+    join(candidate, artifact),
+    `${JSON.stringify(
+      {
+        stage: "upscale",
+        inputHash,
+        plate,
+        crop,
+        model,
+        frameCount: frames.length,
+        promptIds,
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  const expected = await outputHash(candidate, upscaleFiles(frames.length, model), true);
+  if (!expected) throw new Error("ComfyUI did not produce all upscale artifacts.");
+  return expected;
 }
 
 async function writeStageOutput(
@@ -2039,14 +2351,23 @@ async function publishStage(
     : undefined;
   const expected =
     generation?.expected ??
-    (await writeStageOutput(root, staging, manifest, stage, inputHash, files, () =>
-      checkCancellation(work, id),
-    ).catch((error: unknown) => {
-      if (stage !== "solve" || !manifest.conform || error instanceof ShotStop) throw error;
-      throw new Error(`${message(error)} Evidence: ${managed}/${basename(temp)}/`, {
-        cause: error,
-      });
-    }));
+    (stage === "upscale"
+      ? await writeUpscale(
+          root,
+          work,
+          staging,
+          manifest,
+          active,
+          await checkStageInputs(root, manifest, stage, inputHash),
+        )
+      : await writeStageOutput(root, staging, manifest, stage, inputHash, files, () =>
+          checkCancellation(work, id),
+        ).catch((error: unknown) => {
+          if (stage !== "solve" || !manifest.conform || error instanceof ShotStop) throw error;
+          throw new Error(`${message(error)} Evidence: ${managed}/${basename(temp)}/`, {
+            cause: error,
+          });
+        }));
   if (process.env.SHOT_FIXTURE_DELAY === stage) await Bun.sleep(1000);
   await checkCancellation(work, id);
   await verifyOutput(candidate, stage, manifest, expected);
@@ -2260,13 +2581,13 @@ async function cancelDisconnected(root: FileHandle) {
   const attempt = pendingComfyAttempt(manifest);
   if (!attempt) throw new Error("No active run to cancel.");
   const prior = manifest.run;
-  const active =
-    prior?.id === (attempt.runId ?? attempt.id) ? prior : newRun("generation", "generation");
+  const { stage = "generation" } = attempt;
+  const active = prior?.id === (attempt.runId ?? attempt.id) ? prior : newRun(stage, stage);
   manifest.run = active;
   attempt.cancelRequested = true;
   await save(root, manifest);
   try {
-    await collectGeneration(
+    await collectComfy(
       root,
       join(dir, managed),
       manifest,

@@ -121,4 +121,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: Publish only matching decoded hashes and record both crop rectangles.
 - Status: Implemented for local conditioning. Meridian remains dry-run only.
 
+## Upscale approved PNGs without generation dependencies
+
+- Decision: Read an approved frame sequence and send separate, bounded ComfyUI prompts for upscale.
+- Why: Changing enlargement models must not rerun a paid generation or change the approved frames.
+- Consequence: Both output sequences use the same unpadded input and retain the plate indexes.
+- Status: Implemented with a Lanczos control. Production model selection is still open.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

@@ -494,6 +494,291 @@ test(
   10000,
 );
 
+async function upscaleFixture(
+  dir: string,
+  width: number,
+  height: number,
+  count: number,
+  pair = false,
+) {
+  const plate = join(dir, "take.mov");
+  await rm(plate);
+  await probeCommand(
+    [
+      "ffmpeg",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      `color=black:s=${width}x${height}`,
+      "-frames:v",
+      "1",
+      "-threads",
+      "1",
+      plate,
+    ],
+    10_000,
+  );
+  await mkdir(join(dir, "approved"));
+  const factor = pair ? 30 : 2;
+  const content = {
+    width: width / factor,
+    height: height / factor,
+    x: 0,
+    y: pair ? 4 : 0,
+  };
+  const canvas = { width: content.width, height: content.height + 2 * content.y };
+  if (pair) {
+    await Bun.write(
+      join(dir, "pair.json"),
+      JSON.stringify({
+        stage: "pair",
+        plate: { width, height },
+        inputFrameCount: count,
+        frameCount: count + 1,
+        target: { ...canvas, content },
+      }),
+    );
+  }
+  const circle = "255*lte(hypot(X-W/2,Y-H/2),12)";
+  const picture = pair
+    ? `geq=r='if(between(Y,4,H-5),${circle},180)':g='${circle}':b='${circle}',format=rgb24`
+    : "geq=r='3*N':g='3*N':b='3*N',format=rgb24,drawtext=text='%{n}':fontsize=10:fontcolor=white:x=2:y=2";
+  await probeCommand(
+    [
+      "ffmpeg",
+      "-v",
+      "error",
+      "-filter_threads",
+      "1",
+      "-f",
+      "lavfi",
+      "-i",
+      `nullsrc=s=${canvas.width}x${canvas.height}:r=24,format=rgb24,${picture}`,
+      "-frames:v",
+      String(count + Number(pair)),
+      "-threads",
+      "1",
+      "-start_number",
+      "0",
+      join(dir, "approved/%05d.png"),
+    ],
+    15_000,
+  );
+  const path = join(dir, "shot.json");
+  const manifest = await Bun.file(path).json();
+  manifest.upscale = { frames: "approved", ...(pair ? { pairRecord: "pair.json" } : {}) };
+  await Bun.write(path, JSON.stringify(manifest));
+}
+
+test.skipIf(!Bun.env.COMFYUI_URL)(
+  "upscale delivers 73 numbered frames across batch edges",
+  () =>
+    withShot(async (dir) => {
+      await upscaleFixture(dir, 96, 64, 73);
+      const { stages } = await localShot(dir, Bun.env.COMFYUI_URL!, "run", "upscale");
+      expect(stages.upscale.state).toBe("verified");
+      const output = join(dir, stages.upscale.output, "../control");
+      expect((await readdir(output)).sort()).toEqual(
+        Array.from({ length: 73 }, (_, i) => `${String(i).padStart(5, "0")}.png`),
+      );
+      const pixels = await probeCommand(
+        [
+          "ffmpeg",
+          "-v",
+          "error",
+          "-threads",
+          "1",
+          "-start_number",
+          "0",
+          "-i",
+          join(output, "%05d.png"),
+          "-vf",
+          "crop=1:1:95:63",
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "rgb24",
+          "-",
+        ],
+        15_000,
+      );
+      expect([...pixels].filter((_, i) => i % 3 === 0)).toEqual(
+        Array.from({ length: 73 }, (_, i) => 3 * i),
+      );
+      expect(stages.generation.state).toBe("pending");
+    }),
+  120_000,
+);
+
+test.skipIf(!Bun.env.COMFYUI_URL).each([
+  [1920, 1080],
+  [1080, 1920],
+  [1080, 1080],
+])(
+  "upscale removes padding and preserves a round circle at %i x %i",
+  (width, height) =>
+    withShot(async (dir) => {
+      await upscaleFixture(dir, width, height, 1, true);
+      const { stages } = await localShot(dir, Bun.env.COMFYUI_URL!, "run", "upscale");
+      const output = join(dir, stages.upscale.output, "../control");
+      expect(await readdir(output)).toEqual(["00000.png"]);
+      const pixels = await probeCommand(
+        [
+          "ffmpeg",
+          "-v",
+          "error",
+          "-i",
+          join(output, "00000.png"),
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "rgb24",
+          "-threads",
+          "1",
+          "-",
+        ],
+        15_000,
+      );
+      expect(pixels.length).toBe(width * height * 3);
+      expect([...pixels.subarray(0, 3)]).toEqual([0, 0, 0]);
+      const diameter = (stride: number, start: number, count: number) =>
+        Array.from({ length: count }, (_, i) => pixels[3 * (start + i * stride) + 1]!).filter(
+          (v) => v > 128,
+        ).length;
+      const horizontal = diameter(1, Math.floor(height / 2) * width, width);
+      const vertical = diameter(width, Math.floor(width / 2), height);
+      expect(horizontal).toBeGreaterThan(690);
+      expect(Math.abs(horizontal - vertical)).toBeLessThan(4);
+    }),
+  30_000,
+);
+
+test("upscale refuses a missing model before uploading or queueing", () =>
+  withShot(async (dir) => {
+    await upscaleFixture(dir, 96, 64, 2);
+    const path = join(dir, "shot.json");
+    const manifest = await Bun.file(path).json();
+    manifest.upscale.model = "not-installed.safetensors";
+    await Bun.write(path, JSON.stringify(manifest));
+    const posts: string[] = [];
+    using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        if (request.method === "POST") posts.push(new URL(request.url).pathname);
+        return Response.json({
+          UpscaleModelLoader: { input: { required: { model_name: [["other.safetensors"]] } } },
+        });
+      },
+    });
+    await expect(localShot(dir, String(server.url), "run", "upscale")).rejects.toThrow(
+      /not-installed\.safetensors/,
+    );
+    expect(posts).toEqual([]);
+  }));
+
+test.skipIf(!Bun.env.COMFYUI_URL || !Bun.env.COMFYUI_PYTHON || !Bun.env.COMFYUI_UPSCALE_MODELS)(
+  "upscale changes a real ESRGAN model without a generation prompt",
+  () =>
+    withShot(async (dir) => {
+      await upscaleFixture(dir, 96, 64, 2);
+      const names = [1, 2].map(() => `f017-test-${crypto.randomUUID()}.safetensors`);
+      const paths = names.map((name) => join(Bun.env.COMFYUI_UPSCALE_MODELS!, name));
+      const prompts: { class_type: string }[][] = [];
+      using server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const path = new URL(request.url);
+          if (request.method === "POST" && path.pathname === "/prompt") {
+            const { prompt } = await request.clone().json();
+            prompts.push(Object.values(prompt));
+          }
+          return fetch(new URL(path.pathname + path.search, Bun.env.COMFYUI_URL!), {
+            method: request.method,
+            headers: request.headers,
+            body: request.body,
+            redirect: "error",
+          });
+        },
+      });
+      try {
+        await probeCommand(
+          [
+            Bun.env.COMFYUI_PYTHON!,
+            "-c",
+            `import sys, torch
+from safetensors.torch import save_file
+from spandrel.architectures.ESRGAN.__arch.RRDB import RRDBNet
+for seed, path in enumerate(sys.argv[1:]):
+    torch.manual_seed(seed)
+    save_file(RRDBNet(num_filters=16, num_blocks=1, scale=2).state_dict(), path)
+`,
+            ...paths,
+          ],
+          30_000,
+        );
+        const path = join(dir, "shot.json");
+        const controls = [];
+        const results = [];
+        const generationHashes = [];
+        for (const model of names) {
+          const manifest = await Bun.file(path).json();
+          manifest.upscale.model = model;
+          await Bun.write(path, JSON.stringify(manifest));
+          const { stages } = await localShot(dir, String(server.url), "run", "upscale");
+          generationHashes.push(stages.generation.inputHash);
+          const output = join(dir, stages.upscale.output, "..");
+          expect((await readdir(join(output, "frames"))).sort()).toEqual([
+            "00000.png",
+            "00001.png",
+          ]);
+          const pixels = async (folder: string) =>
+            probeCommand(
+              [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                join(output, folder, "00001.png"),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-threads",
+                "1",
+                "-",
+              ],
+              10_000,
+            );
+          controls.push(await pixels("control"));
+          results.push(await pixels("frames"));
+        }
+        expect(prompts).toHaveLength(2);
+        for (const graph of prompts) {
+          const classes = new Set(graph.map((node) => node.class_type));
+          expect([...classes].sort()).toEqual([
+            "ImageBatch",
+            "ImageScale",
+            "ImageUpscaleWithModel",
+            "LoadImage",
+            "SaveImage",
+            "UpscaleModelLoader",
+          ]);
+        }
+        expect(generationHashes[1]).toBe(generationHashes[0]);
+        expect(controls[1]).toEqual(controls[0]);
+        expect(results[1]).not.toEqual(results[0]);
+        expect(results[0]).toHaveLength(96 * 64 * 3);
+      } finally {
+        await Promise.all(paths.map((model) => rm(model, { force: true })));
+      }
+    }),
+  120_000,
+);
+
 test.skipIf(!Bun.env.COMFYUI_URL)(
   "two concurrent stand-in shots keep their own frame colours",
   async () => {

@@ -3,7 +3,13 @@ import { access, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import meridian from "../experiments/meridian/graph.json";
-import { comfyClient, graphIssues, type NodeSchemas } from "../src/comfy/client.ts";
+import {
+  advertisedChoices,
+  comfyClient,
+  graphIssues,
+  type NodeSchemas,
+} from "../src/comfy/client.ts";
+import { lanczosIssue } from "../src/comfy/upscale.ts";
 import { permissions } from "../src/preflight/permissions.ts";
 import { readinessReport, type Facts, type Frames } from "../src/preflight/report.ts";
 import { solvePreflight } from "../src/solve/solve.ts";
@@ -34,15 +40,6 @@ const finishing = {
   },
   save: { class_type: "SaveImage", inputs: { images: ["fit", 0], filename_prefix: "" } },
 };
-const menuChoices = z.union([
-  z
-    .tuple([z.array(z.string())])
-    .rest(z.unknown())
-    .transform(([names]) => names),
-  z
-    .tuple([z.literal("COMBO"), z.object({ options: z.array(z.string()) })])
-    .transform(([, { options }]) => options),
-]);
 type ComfyStage = "generation" | "finishing";
 
 function reason(error: unknown) {
@@ -121,11 +118,6 @@ async function localAsset(path: string | undefined, label: string): Promise<true
   return `Missing, empty or unreadable ${label}: ${path}.`;
 }
 
-function advertisedChoices(input: unknown) {
-  const choices = menuChoices.safeParse(input);
-  return choices.success ? choices.data : [];
-}
-
 function loaderIssues(nodes: NodeSchemas) {
   const issues = new Set<string>();
   for (const { loader, input, value } of generationLoaderInputs) {
@@ -146,6 +138,8 @@ function generationResult(nodes: NodeSchemas): true | string {
 
 function finishingResult(nodes: NodeSchemas): true | string {
   const issues = graphIssues(nodes, finishing);
+  const lanczos = lanczosIssue(nodes);
+  if (lanczos) issues.push(lanczos);
   if (issues.length) return issues.join("; ");
   return (
     advertisedChoices(

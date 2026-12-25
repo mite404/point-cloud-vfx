@@ -47,4 +47,11 @@ export const shotConfig = z.object({
   version: z.literal(1),
   source: z.string().min(1),
   meridian: meridianSettings.optional(),
+  upscale: z
+    .strictObject({
+      frames: z.string().min(1),
+      pairRecord: z.string().min(1).optional(),
+      model: comfyPath.optional(),
+    })
+    .optional(),
 });

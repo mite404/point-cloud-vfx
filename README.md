@@ -140,6 +140,7 @@ bun run shot resume shots/take-a
 
 Stages run in dependency order: `prepare`, `solve`, `masks`, `cloud`, `scene`, `coverage`, `guide`,
 then `pair` for Meridian conditions or `generation` for the local stand-in. `finish` is reserved.
+Run `upscale` separately after selecting the native or repaired frames you want to keep.
 `plan` and `run` target `finish` unless you name a stage. `resume` defaults to the last run's
 target. Use `cancel` from another terminal to request a stop at the next safe boundary. The runner
 accepts cancellation through final verification and refuses it once it starts saving completion.
@@ -148,6 +149,38 @@ reports `inputError` and marks published outputs stale. `run` and `resume` still
 The runner ignores uncommitted staging files left by unsuccessful runs. Keep
 `.shot/` and the runner-managed fields in `shot.json` intact so resume can verify results and
 account for attempts.
+
+## Upscale approved frames
+
+Export one approved native or repaired sequence into a shot-relative folder such as `approved/`.
+The folder must contain only consecutive PNGs starting at `00000.png` in plate order. Set
+`upscale.frames` in `shot.json` to that folder. The runner uses the shot's pair record when one
+exists. Set `upscale.pairRecord` to a shot-relative copy of the pair's `result.json` if you imported
+the sequence from a different working folder. Use the record that produced those frames. The runner
+removes the recorded bars before enlargement and drops any holds added at the end of the clip. With
+no pair, it fits the whole image to the plate, padding if needed to keep its shape.
+
+Set `upscale.model` to a filename already listed by the local ComfyUI `UpscaleModelLoader`, for
+example `approved_2x.safetensors`. Omit it for a Lanczos-only run. Use a new filename for updated
+weights so the stage can tell the models apart. The runner does not install or download weights.
+
+```sh
+bun run shot run shots/take-a upscale
+```
+
+The stage runs batches of up to four frames on loopback ComfyUI (`COMFYUI_URL`, default
+`http://127.0.0.1:8188`). The published folder contains lossless PNGs at the plate's size under
+`control/` (Lanczos) and, if a model was selected, `frames/` (model). Both use the same plate
+indexes. Use `resume` after a disconnect to collect the same recorded prompts. Changing
+`upscale.model` only invalidates this stage. It never queues generation.
+
+To test the real model graph without production weights, set `COMFYUI_PYTHON` to the Python from the
+ComfyUI environment and `COMFYUI_UPSCALE_MODELS` to its `models/upscale_models` directory. The test
+creates and removes two small random ESRGAN networks there.
+
+```sh
+COMFYUI_URL=http://127.0.0.1:8188 bun test src/shot/cli.test.ts -t 'upscale '
+```
 
 ## Run a stand-in on local ComfyUI
 
