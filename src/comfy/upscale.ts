@@ -3,6 +3,26 @@ import { advertisedChoices, type Graph, type NodeSchemas } from "./client.ts";
 type Size = { width: number; height: number };
 type Crop = Size & { x: number; y: number };
 const lanczos = "lanczos";
+/** Largest number of frames in one upscale prompt. */
+export const maxUpscaleBatch = 4;
+const batchBudget = 1024 ** 3;
+// ponytail: the model's real scale is unknown until ComfyUI loads it. Read it if 8x models matter.
+const assumedModelScale = 4;
+
+/**
+ * Counts the frames one prompt can hold within a 1 GiB budget of RGB float buffers.
+ *
+ * @throws If a single delivery frame exceeds the budget.
+ */
+export function upscaleBatchSize(plate: Size, crop: Size, model: boolean) {
+  // Four plate-sized buffers cover both branches and their scratch space.
+  const delivery = plate.width * plate.height * 12 * 4;
+  if (delivery > batchBudget)
+    throw new Error("A delivery frame exceeds the 1 GiB finishing buffer budget.");
+  // ImageUpscaleWithModel holds the enlarged batch twice while it clamps the values.
+  const enlarged = model ? crop.width * crop.height * assumedModelScale ** 2 * 12 * 2 : 0;
+  return Math.min(maxUpscaleBatch, Math.max(1, Math.floor(batchBudget / (delivery + enlarged))));
+}
 
 /** Reports a missing Lanczos option before any frames are sent. */
 export function lanczosIssue(nodes: NodeSchemas) {

@@ -798,21 +798,29 @@ test.skipIf(!Bun.env.COMFYUI_URL).each([false, true])(
   120_000,
 );
 
-test.skipIf(!Bun.env.COMFYUI_URL)(
-  "upscale resumes from validated frames after ComfyUI loses batch history",
-  () =>
+test.skipIf(!Bun.env.COMFYUI_URL).each([
+  ["ComfyUI loses batch history", 6],
+  ["a saved batch is damaged", 10],
+  ["a crash before the failure is recorded", 6],
+] as const)(
+  "upscale resumes without repeating finished jobs after %s",
+  (event, expectedViews) =>
     withShot(async (dir) => {
       await upscaleFixture(dir, 96, 64, 5);
       let prompts = 0;
       let views = 0;
       let forgetHistory = false;
+      let badFrame = "";
       const priorPrompts = new Set<string>();
       using server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
         async fetch(request) {
           const path = new URL(request.url);
-          if (path.pathname === "/view" && ++views === 5) return new Response("not a PNG");
+          if (path.pathname === "/view") {
+            if (++views === 5) badFrame = path.search;
+            if (path.search === badFrame) return new Response("not a PNG");
+          }
           if (forgetHistory && priorPrompts.has(path.pathname)) return Response.json({});
           const response = await fetch(new URL(path.pathname + path.search, Bun.env.COMFYUI_URL!), {
             method: request.method,
@@ -841,12 +849,23 @@ test.skipIf(!Bun.env.COMFYUI_URL)(
         reason: expect.stringContaining("PNG"),
       });
       expect(prompts).toBe(2);
-      forgetHistory = true;
+      if (event === "ComfyUI loses batch history") forgetHistory = true;
+      if (event === "a saved batch is damaged")
+        await Bun.write(
+          join(dir, ".shot", failed.attempts[0].batchOutput.directory, "control/00002.png"),
+          "damaged",
+        );
+      if (event === "a crash before the failure is recorded") {
+        const path = join(dir, "shot.json");
+        const manifest = await Bun.file(path).json();
+        manifest.attempts.at(-1).state = "completed";
+        await Bun.write(path, JSON.stringify(manifest));
+      }
       const resumed = await localShot(dir, server.url.href, "resume");
       expect(resumed.stages.upscale.state).toBe("verified");
       expect(resumed.stages.generation.state).toBe("pending");
       expect(prompts).toBe(3);
-      expect(views).toBe(6);
+      expect(views).toBe(expectedViews);
     }),
   120_000,
 );

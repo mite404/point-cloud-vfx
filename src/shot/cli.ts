@@ -29,7 +29,13 @@ import {
   type Graph,
 } from "../comfy/client.ts";
 import { checkMeridianInputs } from "../comfy/meridian.ts";
-import { lanczosIssue, upscaleGraph, upscaleWorkflow } from "../comfy/upscale.ts";
+import {
+  lanczosIssue,
+  maxUpscaleBatch,
+  upscaleBatchSize,
+  upscaleGraph,
+  upscaleWorkflow,
+} from "../comfy/upscale.ts";
 import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
 import {
   isMatteName,
@@ -232,8 +238,6 @@ const pairVersion = 3;
 const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.json`;
 const generationFrame = (frame: number) => `frames/${String(frame).padStart(5, "0")}.png`;
 const plateFrame = (index: number) => `${String(index).padStart(5, "0")}.png`;
-const maxUpscaleBatch = 4;
-const deliveryBudget = 1024 ** 3;
 const upscaleFolders = (model?: string) => (model ? ["control", "frames"] : ["control"]);
 const upscalePngs = (folders: string[], start: number, count: number) =>
   folders.flatMap((folder) =>
@@ -816,14 +820,6 @@ async function upscaleModelHash(model?: string) {
   return await fileHash(file);
 }
 
-function deliveryBatchSize(plate: Dimensions) {
-  // Budget four RGB float buffers per delivery frame, including both branches and fit scratch.
-  const bytesPerFrame = plate.width * plate.height * 48;
-  const count = Math.floor(deliveryBudget / bytesPerFrame);
-  if (!count) throw new Error("A delivery frame exceeds the 1 GiB finishing buffer budget.");
-  return Math.min(maxUpscaleBatch, count);
-}
-
 async function inspectUpscale(
   dir: string,
   manifest: Manifest,
@@ -847,7 +843,7 @@ async function inspectUpscale(
       canvas,
       crop,
       frames,
-      batchSize: deliveryBatchSize(plate),
+      batchSize: upscaleBatchSize(plate, crop, !!config.model),
       model: config.model,
       modelSha256,
     };
@@ -2063,6 +2059,7 @@ async function collectComfy(
 }
 
 const failureName = (id: string) => `generation-failure-${id}.json`;
+const upscaleFailureName = (id: string) => `upscale-failure-${id}.json`;
 class GenerationEvidenceError extends Error {}
 
 function invalidOutput(id: string) {
@@ -2271,6 +2268,11 @@ async function upscaleBatchAttempt(
   const recorded = manifest.attempts.findLast(
     (attempt) => attempt.stage === "upscale" && attempt.inputHash === batchHash,
   );
+  if (recorded?.state === "completed") {
+    // The evidence is saved before the state, so a crash between them leaves only the file.
+    await using failure = await checked(work, upscaleFailureName(recorded.id));
+    if (failure) recorded.state = "invalid-output";
+  }
   if (recorded && ["unknown", "completed"].includes(recorded.state)) return recorded;
   if (manifest.attempts.some((attempt) => attempt.state === "unknown"))
     throw unknownComfy(
@@ -2379,7 +2381,7 @@ async function collectUpscaleBatch(
     }
   } catch (error) {
     if (!(error instanceof InvalidComfyOutput)) throw error;
-    const evidence = `upscale-failure-${attempt.id}.json`;
+    const evidence = upscaleFailureName(attempt.id);
     await writeNew(
       join(work, evidence),
       JSON.stringify({ promptId: attempt.promptId, start, count, reason: error.message }),
@@ -2458,6 +2460,7 @@ async function checkpointUpscaleBatch(
   return attempt.batchOutput;
 }
 
+// Copies a saved batch into the candidate. Returns false and removes the copies if it was damaged.
 async function restoreUpscaleBatch(
   work: string,
   candidate: string,
@@ -2465,19 +2468,18 @@ async function restoreUpscaleBatch(
   files: string[],
 ) {
   await using batch = await checked(work, checkpoint.directory, true);
-  const error = () =>
-    new Error(`Upscale batch checkpoint ${checkpoint.directory} is missing or changed.`);
-  if (!batch) throw error();
-  for (const name of files) {
-    await using file = await checked(fdPath(batch), name);
-    if (!file) throw error();
+  for (const name of batch ? files : []) {
+    await using file = await checked(fdPath(batch!), name);
+    if (!file) break;
     await copyFile(
       fdPath(file),
       join(candidate, name),
       constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL,
     );
   }
-  if ((await outputHash(candidate, files)) !== checkpoint.sha256) throw error();
+  if ((await outputHash(candidate, files)) === checkpoint.sha256) return true;
+  await Promise.all(files.map((name) => rm(join(candidate, name), { force: true })));
+  return false;
 }
 
 async function writeUpscale(
@@ -2512,9 +2514,11 @@ async function writeUpscale(
       plan,
       batchHash,
     );
-    const cached =
-      attempt.batchOutput ??
-      (await checkpointUpscaleBatch(
+    const files = upscalePngs(folders, start, batch.length);
+    const restore = (saved: NonNullable<Attempt["batchOutput"]>) =>
+      restoreUpscaleBatch(work, candidate, saved, files);
+    if (!attempt.batchOutput || !(await restore(attempt.batchOutput))) {
+      const saved = await checkpointUpscaleBatch(
         root,
         work,
         manifest,
@@ -2524,8 +2528,10 @@ async function writeUpscale(
         plan,
         start,
         batch.length,
-      ));
-    await restoreUpscaleBatch(work, candidate, cached, upscalePngs(folders, start, batch.length));
+      );
+      if (!(await restore(saved)))
+        throw new Error(`Upscale batch ${saved.directory} changed while it was copied.`);
+    }
     await publishUpscalePrompt(work, candidate, attempt, start, nodes);
     promptIds.push(attempt.promptId);
   }

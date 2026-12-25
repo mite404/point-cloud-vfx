@@ -33,6 +33,10 @@ const outputTypes: Record<string, string[]> = {
   UpscaleModelLoader: ["UPSCALE_MODEL"],
   ImageUpscaleWithModel: ["IMAGE"],
   ImageScale: ["IMAGE"],
+  ImageBatch: ["IMAGE"],
+  ImageCrop: ["IMAGE"],
+  EmptyImage: ["IMAGE"],
+  ImageCompositeMasked: ["IMAGE"],
   SaveImage: ["IMAGE"],
 };
 const generationNodes: Record<string, { input: { required: Record<string, unknown[]> } }> =
@@ -72,6 +76,7 @@ test.each([
   "incompatible connection",
   "upscale model",
   "missing lanczos",
+  "missing batch node",
   "none",
   "generation only",
   "finishing only",
@@ -156,6 +161,7 @@ test.each([
     nodes.ImageUpscaleWithModel = {
       input: { required: { upscale_model: ["UPSCALE_MODEL"], image: ["IMAGE"] } },
     };
+    addBatchNodes(nodes, blocked);
     breakConnection(nodes, blocked);
     const inventory = {
       input: {
@@ -239,6 +245,20 @@ function encoderType(blocked: string): Record<string, unknown[]> {
   return { type: [[blocked === "encoder menu" ? "stable_diffusion" : "minimax"]] };
 }
 
+function addBatchNodes(nodes: typeof generationNodes, blocked: string) {
+  const area = { width: ["INT"], height: ["INT"] };
+  const offset = { x: ["INT"], y: ["INT"] };
+  const pictures = { destination: ["IMAGE"], source: ["IMAGE"] };
+  const inputs = {
+    ImageBatch: { image1: ["IMAGE"], image2: ["IMAGE"] },
+    ImageCrop: { image: ["IMAGE"], ...area, ...offset },
+    EmptyImage: { ...area, batch_size: ["INT"], color: ["INT"] },
+    ImageCompositeMasked: { ...pictures, ...offset, resize_source: ["BOOLEAN"] },
+  };
+  for (const [name, required] of Object.entries(inputs)) nodes[name] = { input: { required } };
+  if (blocked === "missing batch node") delete nodes.ImageBatch;
+}
+
 function breakConnection(nodes: typeof generationNodes, blocked: string) {
   const upscale = nodes.ImageUpscaleWithModel!.input.required;
   if (blocked === "finishing connection") delete upscale.image;
@@ -286,6 +306,7 @@ function expectBlocker(report: unknown, blocked: string) {
     "incompatible connection": ["finishing", "finishingNodes", "ImageUpscaleWithModel.image"],
     "upscale model": ["finishing", "finishingNodes"],
     "missing lanczos": ["finishing", "finishingNodes", "lanczos"],
+    "missing batch node": ["finishing", "finishingNodes", "ImageBatch"],
     "missing embedding": ["generation", "meridianAssets", "fixed_embed_243.pt"],
     "missing Pi3X": ["reconstruction", "pi3xCheckpoint", "pi3x.safetensors"],
     "missing SAM3": ["reconstruction", "sam3Checkpoint", "sam3.pt"],

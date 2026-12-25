@@ -173,11 +173,13 @@ bun run shot run shots/take-a upscale
 ```
 
 The stage runs batches of up to four frames on loopback ComfyUI (`COMFYUI_URL`, default
-`http://127.0.0.1:8188`). It uses smaller batches for larger plates to stay within a 1 GiB delivery
-buffer budget and checks dimensions against the installed nodes. The published folder contains
+`http://127.0.0.1:8188`). It uses smaller batches for larger plates, and for larger frames when a
+model is selected, to stay within a 1 GiB buffer budget. The budget assumes a 4x model. The runner
+checks dimensions against the installed nodes. The published folder contains
 lossless plate-sized PNGs under `control/` for Lanczos and `frames/` for any selected model. Both
 use the same plate indexes. `resume` verifies and reuses validated local batches even after
-ComfyUI loses its history. It checks unfinished prompts by ID and retries only a known invalid
+ComfyUI loses its history. If a saved batch is damaged, it fetches the same job's frames again
+without sending a new job. It checks unfinished prompts by ID and retries only a known invalid
 batch, keeping its failure report in `.shot/`. Changing the model only invalidates this stage.
 Neither action queues generation.
 
