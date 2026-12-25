@@ -139,7 +139,7 @@ bun run shot resume shots/take-a
 ```
 
 Stages run in dependency order: `prepare`, `solve`, `masks`, `cloud`, `scene`, `coverage`, `guide`,
-`generation`, `finish`.
+then `pair` for Meridian conditions or `generation` for the local stand-in. `finish` is reserved.
 `plan` and `run` target `finish` unless you name a stage. `resume` defaults to the last run's
 target. Use `cancel` from another terminal to request a stop at the next safe boundary. The runner
 accepts cancellation through final verification and refuses it once it starts saving completion.
@@ -609,6 +609,32 @@ radius renders, and guide publication. It excludes conform, cloud build, and cov
 For 0.75×, 1×, and 1.5× radius, frame one had 77.6%, 64.8%, and 34.8% holes, while its partial
 coverage rose from 17.0% to 22.1% to 30.1%. This measures the fixture, not reconstruction quality.
 
+## Prepare the Meridian condition pair
+
+After approving the camera coverage and rendering the guide, run:
+
+```sh
+bun run shot run shots/take-a pair
+```
+
+Open `stages.pair.output` for `result.json`. Beside it, `cond_source.mp4` and `cond_render.mp4`
+contain the conformed plate and clean guide at 24 fps. Open `wipe.mp4` to review the same moments
+with the source on the left, the guide on the right, and a zero-based plate index above them.
+The wipe is for review only. The runner decodes both condition clips before publishing and checks
+each frame's pixels, timestamp, size and limited-range Rec.709 tags.
+
+The stage keeps supported lengths unchanged. For a trim that falls between lengths, set
+`"pair": { "padTail": true }` in `shot.json` to hold both last frames up to the next allowed length.
+For example, 74 frames holds to 90. The stage never trims clips and refuses more than 243 frames.
+
+The report records the `content` rectangle on each canvas as `x`, `y`, `width` and `height` in
+pixels from the top left. A 16:9 plate uses an 832 × 480 condition canvas and a 1344 × 768 target.
+The whole plate fits inside both rectangles; a square plate needs no bars. For delivery, crop the
+generated frame to `target.content` before scaling back to `plate.width` and `plate.height`.
+Canvas raster rounding is within one pixel per axis for the six tested aspects. Cropping and
+scaling the test chart back recovered its marked edges and smooth interior within two 8-bit luma
+levels. This is a framing check, not a bound on resampling detail or model output.
+
 ## Script Blender through the contract
 
 [`runBakuScript`](src/baku/contract.ts) runs a Psychoscript program against a short list of
@@ -629,7 +655,8 @@ condition canvas for the two prepared clips. The dry run does not resize or reti
 **Footage is padded to fit the canvas, never trimmed.** This is needed because Meridian picks from
 nine default sizes and none is exactly 16:9, so a 1920 × 1080 shot gets thin bars on 1344 × 768.
 The bars come off before upscaling, which keeps your whole picture and its shape. Trimming would cut
-edges that the model then never generates. The padding step is not built yet.
+edges that the model then never generates. The [pair stage](#prepare-the-meridian-condition-pair)
+writes the padded inputs and reports the plate dimensions and final frame count to use below.
 
 ```json
 {
@@ -667,8 +694,9 @@ The output directory must be inside the shot's own directory. The dry run never 
 `shot.json` or loads weights.
 
 Meridian remains dry-run only. The Meridian generation input hash covers the `meridian` settings
-and the contents of the plate, guide and embedding files. Replacing a file under the same name
-changes the hash without invalidating the guide or earlier stages.
+and the contents of the plate, guide and embedding files. For conformed shots it also tracks the
+verified pair. Replacing an external file under the same name changes the hash without invalidating
+the guide or earlier stages.
 
 If you have an estimate from an approved route, add `generationEstimate` inside `meridian` with
 `route`, `amountMinor`, and a three-letter `currency` code. For example,

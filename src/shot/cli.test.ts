@@ -558,6 +558,37 @@ test("planning selects a named target without writing shot state", () =>
     expect((await readdir(dir)).sort()).toEqual(["shot.json", "take.mov"]);
   }));
 
+test("pair refuses an unsupported trim before building dependencies", () =>
+  withShot(async (dir) => {
+    await refused(dir, ["run", "pair"], /conform/i);
+    for (const [frameCount, reason] of [
+      [74, /90/],
+      [244, /243/],
+    ] as const) {
+      await Bun.write(
+        join(dir, "shot.json"),
+        JSON.stringify({
+          version: 1,
+          source: "take.mov",
+          conform: { startSeconds: 0, frameCount },
+        }),
+      );
+      await refused(dir, ["run", "pair"], reason);
+      expect(await shot(dir, "status")).toMatchObject({
+        target: "pair",
+        run: {
+          target: "pair",
+          stage: "pair",
+          state: "blocked",
+          reason: expect.stringMatching(/resume/i),
+        },
+        stages: { prepare: { state: "pending" }, guide: { state: "pending" } },
+      });
+      await refused(dir, ["resume"], reason);
+    }
+    expect((await readdir(dir)).sort()).toEqual(["shot.json", "take.mov"]);
+  }));
+
 test("planning and status inspect empty matte folders with a large declared frame count", () =>
   withShot(async (dir) => {
     await Bun.write(

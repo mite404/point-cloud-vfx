@@ -37,6 +37,7 @@ import {
   guideOptions,
   renderGuide,
 } from "../render/guide.ts";
+import { pairFiles, pairLength, pairPlan, writePair } from "../render/pair.ts";
 import { runCoverage } from "../scene/coverage.ts";
 import { runScene, sceneCacheFiles, sceneOptions } from "../scene/scene.ts";
 import {
@@ -63,6 +64,7 @@ const stages = {
   scene: { deps: ["prepare", "solve", "masks", "cloud"], files: [] },
   coverage: { deps: ["scene"], files: [] },
   guide: { deps: ["coverage"], files: ["camera.blend"] },
+  pair: { deps: ["prepare", "guide"], files: [] },
   generation: { deps: ["guide"], files: [] },
   finish: { deps: ["generation"], files: ["grade.json"] },
 } as const;
@@ -100,6 +102,7 @@ const manifestSchema = z.strictObject({
   cloud: cloudOptions.optional(),
   scene: sceneOptions.optional(),
   guide: guideOptions.optional(),
+  pair: z.strictObject({ padTail: z.boolean().default(false) }).optional(),
   standIn: standIn.optional(),
   sceneApproval: z
     .strictObject({ inputHash: hash, approvedBy: z.string().trim().min(1) })
@@ -185,6 +188,7 @@ const cloudVersion = 1;
 const sceneVersion = 9;
 const coverageVersion = 3;
 const guideVersion = 2;
+const pairVersion = 3;
 const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.json`;
 const generationFrame = (frame: number) => `frames/${String(frame).padStart(5, "0")}.png`;
 const standInUploadLimit = 100 * 1024 * 1024;
@@ -238,6 +242,7 @@ const conformArtifacts: Partial<
       [...frameFiles(frame), checkpointName(frame)].map((name) => `frames/${name}`),
     ),
   ],
+  pair: () => [...pairFiles],
 };
 function artifactNames(stage: Stage, manifest: Manifest) {
   const { conform, standIn } = manifest;
@@ -621,6 +626,25 @@ async function inspectGeneration(dir: string, manifest: Manifest, guide: Entry) 
   }
 }
 
+function inspectPair(manifest: Manifest, plan: Record<Stage, Entry>) {
+  const padTail = manifest.pair?.padTail ?? false;
+  const inputHash = digest(
+    JSON.stringify([
+      "pair",
+      pairVersion,
+      padTail,
+      stages.pair.deps.map((dep) => dependencyHash(dep, plan[dep])),
+    ]),
+  );
+  if (!manifest.conform) return { inputHash, inputError: "Pair requires a conformed plate." };
+  try {
+    pairLength(manifest.conform.frameCount, padTail);
+    return { inputHash };
+  } catch (error) {
+    return { inputHash, inputError: message(error) };
+  }
+}
+
 async function stageInputHash(
   dir: string,
   manifest: Manifest,
@@ -691,7 +715,8 @@ async function fixtureInputHash(
   name: Stage,
   plan: Record<Stage, Entry>,
 ) {
-  const { deps, files } = stages[name];
+  const { files } = stages[name];
+  const deps = stageDependencies(name, manifest);
   const inputs = await Promise.all(
     files.map(async (file) => {
       if (file === "source") return sourceHash;
@@ -720,9 +745,12 @@ async function inspect(dir: string, manifest: Manifest) {
   const sourceHash = await inspectSource(dir, manifest);
   const plan = {} as Record<Stage, Entry>;
   for (const name of names) {
-    const input = isStandIn(name, manifest)
-      ? await inspectGeneration(dir, manifest, plan.guide)
-      : await stageInputHash(dir, manifest, sourceHash, name, plan);
+    const input =
+      name === "pair"
+        ? inspectPair(manifest, plan)
+        : isStandIn(name, manifest)
+          ? await inspectGeneration(dir, manifest, plan.guide)
+          : await stageInputHash(dir, manifest, sourceHash, name, plan);
     const verified = manifest.verified[name];
     if (!verified) {
       plan[name] = { ...input, state: "pending" };
@@ -730,7 +758,7 @@ async function inspect(dir: string, manifest: Manifest) {
     }
     const ready =
       currentStage(manifest, name, input, verified.inputHash) &&
-      verifiedDependencies(name, plan) &&
+      verifiedDependencies(name, manifest, plan) &&
       (await verifiedFile(dir, name, manifest));
     plan[name] = {
       ...input,
@@ -760,12 +788,23 @@ function generationDisabled(manifest: Manifest, stage: Stage) {
   return stage === "finish" || (stage === "generation" && !manifest.standIn);
 }
 
-function verifiedDependencies(stage: Stage, plan: Record<Stage, Entry>) {
-  return stages[stage].deps.every((dep) => plan[dep].state === "verified");
+function stageDependencies(stage: Stage, manifest: Manifest): readonly Stage[] {
+  if (stage === "generation" && manifest.conform && manifest.meridian && !manifest.standIn)
+    return ["pair"];
+  return stages[stage].deps;
 }
 
-function ordered(target: Stage): Stage[] {
-  return [...new Set([...stages[target].deps.flatMap(ordered), target])];
+function verifiedDependencies(stage: Stage, manifest: Manifest, plan: Record<Stage, Entry>) {
+  return stageDependencies(stage, manifest).every((dep) => plan[dep].state === "verified");
+}
+
+function ordered(target: Stage, manifest: Manifest): Stage[] {
+  return [
+    ...new Set([
+      ...stageDependencies(target, manifest).flatMap((dep) => ordered(dep, manifest)),
+      target,
+    ]),
+  ];
 }
 
 function spendBlock(manifest: Manifest, inputHash: string, costCents: number) {
@@ -809,7 +848,7 @@ async function checkStageInputs(
   inputHash: string,
 ) {
   const { stages: latest } = await inspect(fdPath(root), manifest);
-  if (!verifiedDependencies(stage, latest)) {
+  if (!verifiedDependencies(stage, manifest, latest)) {
     throw new ShotStop(
       "blocked",
       "Stage dependencies lost verification. Use resume to rebuild them.",
@@ -1388,6 +1427,107 @@ async function writeGuideOutput(
   return expected;
 }
 
+async function snapshotPairBundle(
+  root: string,
+  scratch: string,
+  manifest: Manifest,
+  stage: "prepare" | "guide",
+) {
+  const verified = manifest.verified[stage];
+  if (!verified) throw new Error(`Pair requires verified ${stage}.`);
+  await using bundle = await checked(root, `${managed}/${outputDir(stage, verified.id)}`, true);
+  if (!bundle) throw new Error(`Missing verified ${stage} directory.`);
+  const hashes = [];
+  for (const name of artifactNames(stage, manifest)) {
+    await using input = await checked(fdPath(bundle), name);
+    if (!input) throw new Error(`Missing pair input ${stage}/${name}.`);
+    if ([artifact, "plate.mov"].includes(name) || name.endsWith("-colour.png")) {
+      const path = join(scratch, name === artifact ? `${stage}.json` : name);
+      await copyFile(fdPath(input), path, constants.COPYFILE_EXCL);
+      await using copy = await open(path, readFlags);
+      hashes.push(await fileHash(copy));
+    } else hashes.push(await fileHash(input));
+  }
+  if (outputDigest(hashes) !== verified.outputHash)
+    throw new Error(`Verified ${stage} changed before pairing.`);
+}
+
+async function readPairFrameMap(scratch: string, count: number) {
+  const plateRecord = z
+    .object({
+      fps: z.literal(24),
+      picture: maskShape.shape.plate,
+      frames: z.array(z.object({ outputIndex: z.int(), sourceIndex: z.int(), sourcePts: z.int() })),
+    })
+    .parse(await Bun.file(join(scratch, "prepare.json")).json());
+  if (
+    plateRecord.frames.length !== count ||
+    plateRecord.frames.some(({ outputIndex }, index) => outputIndex !== index)
+  )
+    throw new Error("Conform frame map does not cover each plate index in order.");
+  const guideRecord = maskShape.shape.plate
+    .extend({ frameCount: z.literal(count), fps: z.literal(24) })
+    .parse(await Bun.file(join(scratch, "guide.json")).json());
+  const guideFrames = [];
+  for (const { outputIndex } of plateRecord.frames) {
+    const path = join(scratch, "frames", frameFiles(outputIndex + 1)[0]!);
+    await using image = await open(path, readFlags);
+    const header = Buffer.alloc(24);
+    if (
+      (await image.read(header)).bytesRead !== header.length ||
+      header.readUInt32BE(16) !== guideRecord.width ||
+      header.readUInt32BE(20) !== guideRecord.height
+    )
+      throw new Error(`Unexpected guide size for plate index ${outputIndex}.`);
+    guideFrames.push(path);
+  }
+  return { plateRecord, guideFrames };
+}
+
+async function writePairOutput(
+  root: FileHandle,
+  staging: FileHandle,
+  manifest: Manifest,
+  count: number,
+  inputHash: string,
+  files: string[],
+  cancellation: () => Promise<void>,
+) {
+  const candidate = fdPath(staging, process.pid);
+  const scratch = await mkdtemp(join(candidate, "pair-inputs-"));
+  try {
+    await mkdir(join(scratch, "frames"));
+    for (const stage of stages.pair.deps) {
+      await snapshotPairBundle(fdPath(root), scratch, manifest, stage);
+      await cancellation();
+    }
+    const { plateRecord, guideFrames } = await readPairFrameMap(scratch, count);
+    const { width, height } = plateRecord.picture;
+    const plan = pairPlan(width, height, count, manifest.pair?.padTail ?? false);
+    const decodedSha256 = await writePair(
+      join(scratch, "plate.mov"),
+      { pattern: join(scratch, "frames/%05d-colour.png"), frames: guideFrames },
+      candidate,
+      plan,
+    );
+    await cancellation();
+    const frames = Array.from({ length: plan.frameCount }, (_, outputIndex) => {
+      const plateIndex = Math.min(outputIndex, count - 1);
+      const { sourceIndex, sourcePts } = plateRecord.frames[plateIndex]!;
+      return { outputIndex, plateIndex, sourceIndex, sourcePts };
+    });
+    await writeNew(
+      join(candidate, artifact),
+      `${JSON.stringify({ stage: "pair", inputHash, ...plan, frames, decodedSha256 }, null, 2)}\n`,
+    );
+    const expected = await outputHash(candidate, files, true);
+    if (!expected) throw new Error("Pair did not produce all expected artifacts.");
+    return expected;
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 function unknownComfy(reason: string) {
   return new ShotStop(
     "blocked",
@@ -1830,6 +1970,16 @@ async function writeStageOutput(
           files,
           cancellation,
         ),
+      pair: () =>
+        writePairOutput(
+          root,
+          staging,
+          manifest,
+          conform.frameCount,
+          inputHash,
+          files,
+          cancellation,
+        ),
     };
     const write = writers[stage];
     if (write) return write();
@@ -2037,7 +2187,18 @@ async function execute(root: FileHandle, manifest: Manifest, target: Stage, resu
   checkGenerationTarget(manifest, target);
   const dir = fdPath(root);
   const plan = await inspect(dir, manifest);
-  const queue = ordered(target).filter((stage) => plan.stages[stage].state !== "verified");
+  if (target === "pair" && plan.stages.pair.inputError) {
+    manifest.run = newRun(target, target);
+    return failRun(
+      root,
+      manifest,
+      manifest.run,
+      new ShotStop("blocked", `${plan.stages.pair.inputError} Correct the input and use resume.`),
+    );
+  }
+  const queue = ordered(target, manifest).filter(
+    (stage) => plan.stages[stage].state !== "verified",
+  );
   const first = queue[0];
   if (!first) {
     const completed = await completeCached(root, manifest, target, resume);

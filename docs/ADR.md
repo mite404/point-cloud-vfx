@@ -114,4 +114,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: The default stand-in binds the verified clean clip and its native dimensions.
 - Status: Implemented for conform shots.
 
+## Verify Meridian pairs against pixels before encoding
+
+- Decision: Pair the conform index with the verified guide PNG and hash each fitted frame.
+- Why: Two clips can share frame counts and timestamps while showing different moments.
+- Consequence: Publish only matching decoded hashes and record both crop rectangles.
+- Status: Implemented for local conditioning. Meridian remains dry-run only.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

@@ -41,7 +41,8 @@ const menu = z.union([
 
 const embeddingFile = (frames: number) => `fixed_embed_${frames}.pt`;
 
-function chooseCanvas(width: number, height: number) {
+/** Selects [target width, target height, condition width, condition height] by plate aspect. */
+export function chooseCanvas(width: number, height: number) {
   const distance = ([w, h]: (typeof canvases)[number]) =>
     Math.abs(Math.log((w / h) * (height / width)));
   return canvases.reduce((best, row) => (distance(row) < distance(best) ? row : best));

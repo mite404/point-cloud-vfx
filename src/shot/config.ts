@@ -12,12 +12,15 @@ const comfyPath = z
     { message: "Expected a relative ComfyUI path without traversal or filename substitutions" },
   );
 
+/** Approved Meridian embedding lengths in frames. */
+export const meridianLengths = [73, 90, 107, 124, 141, 158, 175, 243] as const;
+
 /** User-authored settings for the pinned Meridian graph. */
 export const meridianSettings = z
   .strictObject({
     width: z.int().positive(),
     height: z.int().positive(),
-    frames: z.literal([73, 90, 107, 124, 141, 158, 175, 243]),
+    frames: z.literal(meridianLengths),
     plate: comfyPath,
     guide: comfyPath,
     inputDir: absolutePath,
