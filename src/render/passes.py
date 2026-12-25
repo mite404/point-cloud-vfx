@@ -6,11 +6,15 @@ import numpy as np
 import OpenEXR
 
 
-def split(path, layer, hole_colour, prefix=None):
+def read_passes(path):
     with OpenEXR.File(path, separate_channels=True) as image:
-        channels = {
+        return {
             name: channel.pixels for part in image.parts for name, channel in part.channels.items()
         }
+
+
+def split(path, layer, hole_colour, prefix=None, sample_path=None):
+    channels = read_passes(path)
     alpha = channels[f"{layer}.Combined.A"]
     covered = alpha > 0
     if prefix is not None:
@@ -36,11 +40,18 @@ def split(path, layer, hole_colour, prefix=None):
                 raise OSError(f"Could not write {suffix} PNG")
         with OpenEXR.File({}, {"Z": depth}) as image:
             image.write(f"{prefix}-depth.exr")
-        native = covered & (channels[f"{layer}.F016Reflection.X"] == 0)
+        original = covered & (channels[f"{layer}.F016Reflection.X"] == 0)
+        del channels
+        single = read_passes(sample_path)
+        native = (
+            original
+            & (single[f"{layer}.Combined.A"] == 1)
+            & (single[f"{layer}.F016Reflection.X"] == 0)
+        )
         centres = {}
         for axis, colour in zip("XYZ", "RGB", strict=True):
             centre = np.full_like(alpha, np.nan)
-            centre[native] = channels[f"{layer}.F016PointCentre.{colour}"][native] / alpha[native]
+            centre[native] = single[f"{layer}.F016PointCentre.{colour}"][native]
             centres[axis] = centre
         with OpenEXR.File({}, centres) as image:
             image.write(f"{prefix}-repair.exr")

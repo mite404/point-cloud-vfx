@@ -33,6 +33,10 @@ camera.data.lens = 36;
 camera.data.shift_x = camera.data.shift_y = 0;
 if (params.width) s.render.resolution_x = params.width;
 s.view_settings.view_transform = 'AgX';
+if (params.boundary) {
+  s.cycles.use_layer_samples = 'USE';
+  s.view_layers.values().find(v => v.use).samples = 8;
+}
 const set = D.objects.get('Set'), subject = D.objects.get('Subject');
 const group = set.modifiers.get('Cloud Points').node_group;
 for (const obj of [set, subject]) {
@@ -49,8 +53,8 @@ function patch(mesh, i, co, rgb) {
 }
 const mesh = set.data;
 mesh.vertices.add(1);
-patch(mesh, 0, [-0.48, 2, 0], params.chart[0]);
-patch(mesh, 1, [1.44, 6, 0], params.chart[2]);
+patch(mesh, 0, [params.boundary ? -0.01 : -0.48, 2, 0], params.chart[0]);
+patch(mesh, 1, [params.boundary ? 0.4 : 1.44, 6, 0], params.chart[2]);
 mesh.update();
 for (const obj of D.objects.values().filter(o => /^Subject \\d/.test(o.name))) {
   const frame = Number(obj.name.slice('Subject '.length));
@@ -69,7 +73,9 @@ def approve(root):
     return key
 
 
-def edit(root, scene, offset=0, control=False, *, subject_z=0, width=None, mirror=False):
+def edit(
+    root, scene, offset=0, control=False, *, subject_z=0, width=None, mirror=False, boundary=False
+):
     shutil.copyfile(scene.with_name("plate.mov"), root / "plate.mov")
     session = str(uuid.uuid4())
     try:
@@ -85,6 +91,7 @@ def edit(root, scene, offset=0, control=False, *, subject_z=0, width=None, mirro
                 step=SUBJECT_STEP,
                 width=width,
                 mirror=mirror,
+                boundary=boundary,
             ),
             post=dict(save=str(root / "new-camera.blend")),
         )
@@ -257,6 +264,39 @@ def check(root):
     )
     np.testing.assert_array_equal(native[24, 12], plate[24, 12])
     np.testing.assert_array_equal(native[24, 35], [0, 0, 0])
+
+    edit(root, scene, subject_z=1.5, boundary=True)
+    approve(root)
+    boundary = root / shot(root, "run", "guide")["stages"]["guide"]["output"]
+    check_boundary(boundary.parent / "frames")
+
+
+def check_boundary(directory):
+    rgb = read(directory / "00001-colour.png")[..., ::-1] / 255
+    colours = np.asarray([CHART[0], CHART[2]]) / 255
+    linear = np.where(colours <= 0.04045, colours / 12.92, ((colours + 0.055) / 1.055) ** 2.4)
+    plate_depth = np.zeros((48, 48), dtype=np.float16)
+    for hits in range(1, 8):
+        mix = (linear[0] * hits + linear[1] * (8 - hits)) / 8
+        expected = np.where(mix <= 0.0031308, 12.92 * mix, 1.055 * mix ** (1 / 2.4) - 0.055)
+        mixed = np.max(np.abs(rgb - expected), axis=-1) <= 1 / 255
+        plate_depth[mixed] = (2 * hits + 6 * (8 - hits)) / 8
+    assert np.count_nonzero(plate_depth), "fixture must render a rail/wall mixed pixel"
+    native = np.zeros((48, 48, 3), dtype=np.uint8)
+    blend(
+        native,
+        (plate_depth > 0).astype(np.uint8),
+        0,
+        np.full_like(native, 219),
+        plate_depth,
+        np.eye(3),
+        np.array([48, 48, 24, 24]),
+        point_centres(directory, 1)[..., [0, 2, 1]],
+        [-0.5, 0.5, -0.5, 0.5],
+        np.diag([1, -1, -1, 1]),
+        (0, 0, 48, 48),
+    )
+    assert not native.any(), "unrelated intermediate-depth plate colour entered the repair"
 
 
 def check_repair(root, guide, count):

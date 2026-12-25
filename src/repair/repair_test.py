@@ -10,7 +10,8 @@ def check():
     plate = np.stack((x * 5, y * 7, 40 + (x >= 31) * 170), axis=-1).astype(np.uint8)
     cv2.rectangle(plate, (16, 6), (26, 18), (40, 70, 170), -1)
     cv2.putText(plate, "E", (17, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (240, 240, 240), 1)
-    lens = np.array([40, 40, width / 2, height / 2])
+    solve_to_plate = np.array([[2, 0, 2], [0, 2, 1], [0, 0, 1]])
+    lens = np.array([20, 20, (width / 2 - 2) / 2, (height / 2 - 1) / 2])
     rays = [-width / 80, width / 80, -height / 80, height / 80]
     centres = np.zeros((height, width, 3))
     centres[..., 2] = 4
@@ -27,9 +28,9 @@ def check():
         source_depth[:] = 4
         if offset == 3:
             source_depth[4:7, 10:12] = 3.95
-        hidden = (source_depth[y // 2, ((x + offset) // 2).clip(0, width // 2 - 1)] < 4) & (
-            matte != 0
-        )
+        hidden = (y >= 9) & (y < 15) & (source_x >= 22) & (source_x < 26) & (matte != 0)
+        if offset != 3:
+            hidden[:] = False
         # Blender local Y points up and -Z forward; the source solve uses Y down and +Z forward.
         transform = np.diag([1.0, -1.0, -1.0, 1.0])
         transform[0, 3] = offset / 10
@@ -40,7 +41,7 @@ def check():
             2,
             plate,
             source_depth,
-            np.diag([2, 2, 1]),
+            solve_to_plate,
             lens,
             centres,
             rays,

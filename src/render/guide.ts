@@ -123,6 +123,16 @@ if (params.setup) return layer.name;
 const bpy = await import('bpy');
 if (![...bpy.ops.render.render({write_still:true})].includes('FINISHED'))
   throw new Error('Guide render did not finish');
+// A multisample AOV can average two point centres into a surface that does not exist.
+if (params.radius === 1) {
+  const layerSamples = layer.samples;
+  s.cycles.samples = 1;
+  layer.samples = 1;
+  r.filepath = params.samplePath;
+  if (![...bpy.ops.render.render({write_still:true})].includes('FINISHED'))
+    throw new Error('Repair correspondence render did not finish');
+  layer.samples = layerSamples;
+}
 const camera = work.evaluated_get(C.evaluated_depsgraph_get());
 if (camera.data.type !== 'PERSP') return {layer: layer.name, camera: null};
 const frame = [...camera.data.view_frame({scene:s})];
@@ -165,6 +175,7 @@ export async function renderGuide(
   if (!frames.length) return;
   await withReviewedScene(root, async (call) => {
     const path = join(root, "raw.exr");
+    const samplePath = join(root, "sample.exr");
     const configured = join(root, "guide.blend");
     // Baku must reload geometry edits before Cycles evaluates the changed graph.
     await call("script_run", {
@@ -182,11 +193,11 @@ export async function renderGuide(
     for (const frame of frames) {
       const variants = [];
       for (const radius of frame === 1 ? [0.75, 1, 1.5] : [1]) {
-        await rm(path, { force: true });
+        await Promise.all([path, samplePath].map((file) => rm(file, { force: true })));
         const reply = await call("script_run", {
           ...reviewedScriptSettings,
           code: render,
-          params: { frame, radius, plate, percentage, path },
+          params: { frame, radius, plate, percentage, path, samplePath },
           timeout_ms: 300_000,
         });
         const { layer, camera } = z
@@ -207,7 +218,7 @@ export async function renderGuide(
             path,
             layer,
             JSON.stringify(holeColour),
-            ...(radius === 1 ? [join(root, String(frame).padStart(5, "0"))] : []),
+            ...(radius === 1 ? [join(root, String(frame).padStart(5, "0")), samplePath] : []),
           ],
           60_000,
         );

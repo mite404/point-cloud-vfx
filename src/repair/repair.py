@@ -75,7 +75,8 @@ def blend(image, matte, feather, plate, source_depth, pixel, lens, centres, rays
         counts["outsidePlate"] += int((~in_front).sum())
         x, y, z = x[in_front], y[in_front], z[in_front]
         source = direction[in_front, :2] * distance[in_front, None] + pose[:2, 3]
-        xy = source / z[:, None] * lens[:2] + lens[2:] - 0.5
+        solve_centres = source / z[:, None] * lens[:2] + lens[2:]
+        xy = solve_centres * pixel.diagonal()[:2] + pixel[:2, 2] - 0.5
         inside, visible, colour = plate_taps(xy, z, plate, source_depth, pixel)
         counts["outsidePlate"] += int((~inside).sum())
         counts["depthMismatch"] += int((inside & ~visible).sum())

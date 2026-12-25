@@ -182,7 +182,8 @@ Save one 8-bit grayscale PNG at native canvas size for each accepted frame (`000
 `00014.png` above). Use 255 inside the defect and 0 outside. Accepted mattes cannot overlap.
 `feather` is the inward blend width in native pixels; `0` uses a hard edge. Pixels in padding,
 without a point centre, outside the source view, or without matching plate depth stay untouched.
-Repair projects against the cloud point centre instead of the front of its rendered sphere.
+Repair projects against one sampled cloud point centre instead of averaging different surfaces
+or using the front of a rendered sphere.
 Every bilinear colour tap must match that depth at the solve's half-float precision. Reflected
 samples have no confirmed plate correspondence and stay untouched even when their depth matches.
 Repair uses perspective working cameras and routes other camera types to a new camera.
