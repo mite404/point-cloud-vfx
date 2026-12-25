@@ -135,4 +135,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: Only upscale reruns when weights change. The workflow can move with the shot.
 - Status: Implemented for local finishing. Checkpoint snapshots stay in the local model directory.
 
+## Keep validated upscale batches in the shot
+
+- Decision: Checkpoint decoded PNGs and their digest before collecting the next batch.
+- Why: ComfyUI history can vanish even after the runner has verified a batch.
+- Consequence: Resume verifies and copies local frames without repeating completed prompts.
+- Status: Implemented for upscale. The runner still holds prompts whose outcome is unknown.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

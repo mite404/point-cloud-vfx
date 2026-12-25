@@ -153,6 +153,12 @@ const manifestSchema = z.strictObject({
         cancelRequested: z.literal(true).optional(),
         stage: z.literal("upscale").optional(),
         promptSha256: hash.optional(),
+        batchOutput: z
+          .strictObject({
+            directory: z.string().regex(/^upscale-batch-[a-zA-Z0-9]+$/),
+            sha256: hash,
+          })
+          .optional(),
       }),
     )
     .default([]),
@@ -166,10 +172,11 @@ const videoDimensions = z.object({
   height: z.int().min(1).max(4096),
 });
 type Dimensions = z.infer<typeof videoDimensions>;
+const deliveryDimensions = z.object({ width: z.int().positive(), height: z.int().positive() });
 const upscaleCount = z.int().min(1).max(10_000);
 const upscalePair = z.object({
   stage: z.literal("pair"),
-  plate: videoDimensions,
+  plate: deliveryDimensions,
   frameCount: upscaleCount,
   inputFrameCount: upscaleCount,
   target: videoDimensions.extend({
@@ -182,6 +189,7 @@ type UpscalePlan = {
   canvas: Dimensions;
   crop: z.infer<typeof upscalePair>["target"]["content"];
   frames: { path: string; sha256: string }[];
+  batchSize: number;
   model?: string;
   modelSha256?: string;
 };
@@ -224,18 +232,21 @@ const pairVersion = 3;
 const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.json`;
 const generationFrame = (frame: number) => `frames/${String(frame).padStart(5, "0")}.png`;
 const plateFrame = (index: number) => `${String(index).padStart(5, "0")}.png`;
-const upscaleBatchSize = 4;
+const maxUpscaleBatch = 4;
+const deliveryBudget = 1024 ** 3;
 const upscaleFolders = (model?: string) => (model ? ["control", "frames"] : ["control"]);
-const upscaleFiles = (count: number, model?: string) => [
+const upscalePngs = (folders: string[], start: number, count: number) =>
+  folders.flatMap((folder) =>
+    Array.from({ length: count }, (_, index) => `${folder}/${plateFrame(start + index)}`),
+  );
+const upscaleFiles = (count: number, batchSize: number, model?: string) => [
   artifact,
   "workflow.json",
   ...Array.from(
-    { length: Math.ceil(count / upscaleBatchSize) },
-    (_, i) => `prompts/${checkpointName(i * upscaleBatchSize)}`,
+    { length: Math.ceil(count / batchSize) },
+    (_, i) => `prompts/${checkpointName(i * batchSize)}`,
   ),
-  ...upscaleFolders(model).flatMap((folder) =>
-    Array.from({ length: count }, (_, index) => `${folder}/${plateFrame(index)}`),
-  ),
+  ...upscalePngs(upscaleFolders(model), 0, count),
 ];
 const standInUploadLimit = 100 * 1024 * 1024;
 const standInPixelLimit = 96 * 1024 * 1024;
@@ -564,27 +575,32 @@ async function generationInput(dir: string, path: string) {
   if (!input || !bytes || bytes > standInUploadLimit)
     throw new Error(`Missing, empty or oversized guide clip: ${path}`);
   const sha256 = await fileHash(input);
-  return { path, sha256, dimensions: await squareVideoSize(input) };
+  return { path, sha256, dimensions: videoDimensions.parse((await squareVideoInfo(input)).size) };
 }
 
-async function squareVideoSize(file: FileHandle) {
+async function squareVideoInfo(file: FileHandle, countFrames = false) {
   const probe = await probeGuide(fdPath(file, process.pid), [
+    ...(countFrames ? ["-count_frames"] : []),
     "-show_entries",
-    "stream=width,height,sample_aspect_ratio:stream_side_data=rotation",
+    "stream=width,height,sample_aspect_ratio,nb_read_frames:stream_side_data=rotation",
   ]);
   const {
     streams: [stream],
   } = z
     .object({
       streams: z.tuple([
-        videoDimensions.extend({
+        deliveryDimensions.extend({
+          nb_read_frames: z.string().optional(),
           sample_aspect_ratio: z.enum(["1:1", "N/A"]).optional(),
           side_data_list: z.array(z.object({ rotation: z.literal(0).optional() })).optional(),
         }),
       ]),
     })
     .parse(probe);
-  return videoDimensions.parse(stream);
+  return {
+    size: deliveryDimensions.parse(stream),
+    frameCount: countFrames ? upscaleCount.parse(Number(stream.nb_read_frames)) : undefined,
+  };
 }
 
 async function probeGuide(path: string, fields: string[]) {
@@ -708,13 +724,14 @@ async function readUpscalePair(dir: string, manifest: Manifest, pair: Entry) {
   return upscalePair.parse(JSON.parse(await file.readFile("utf8")));
 }
 
-async function upscalePlate(dir: string, manifest: Manifest, prepare: Entry) {
+async function upscalePlate(dir: string, manifest: Manifest, prepare: Entry, knownCount?: number) {
   if (manifest.conform && prepare.state !== "verified")
     throw new Error("Upscale requires a verified plate or a pair framing record.");
   const path = manifest.conform ? join(prepare.output!, "../plate.mov") : manifest.source;
   await using file = await checked(dir, path);
   if (!file) throw new Error(`Missing upscale plate: ${path}`);
-  return await squareVideoSize(file);
+  const { size, frameCount } = await squareVideoInfo(file, knownCount === undefined);
+  return { plate: size, deliveryCount: knownCount ?? frameCount! };
 }
 
 async function approvedFrame(sequence: string, name: string) {
@@ -731,7 +748,7 @@ async function approvedFrame(sequence: string, name: string) {
 
 async function upscaleFrameNames(
   sequenceDir: string,
-  deliveryCount?: number,
+  deliveryCount: number,
   paddedCount = deliveryCount,
 ) {
   const entries = (await readdir(sequenceDir)).sort();
@@ -740,19 +757,18 @@ async function upscaleFrameNames(
     throw new Error(
       "Upscale expects consecutive zero-based PNG names (00000.png, 00001.png, ...).",
     );
-  const take = deliveryCount ?? count;
-  if (![take, paddedCount].includes(count))
+  if (![deliveryCount, paddedCount].includes(count))
     throw new Error(
-      `Expected ${take} approved frames${paddedCount !== take && paddedCount ? ` or ${paddedCount} with recorded holds` : ""}; found ${count}.`,
+      `Expected ${deliveryCount} approved frames${paddedCount !== deliveryCount ? ` or ${paddedCount} with recorded holds` : ""}; found ${count}.`,
     );
-  return entries.slice(0, take);
+  return entries.slice(0, deliveryCount);
 }
 
 async function upscaleSequence(
   dir: string,
   folder: string,
   pair: z.infer<typeof upscalePair> | undefined,
-  deliveryCount?: number,
+  deliveryCount: number,
 ) {
   if (managedPath.test(folder)) throw new Error("Upscale frames must use an external shot folder.");
   await using sequence = await checked(dir, folder, true);
@@ -797,6 +813,14 @@ async function upscaleModelHash(model?: string) {
   return await fileHash(file);
 }
 
+function deliveryBatchSize(plate: Dimensions) {
+  // Budget four RGB float buffers per delivery frame, including both branches and fit scratch.
+  const bytesPerFrame = plate.width * plate.height * 48;
+  const count = Math.floor(deliveryBudget / bytesPerFrame);
+  if (!count) throw new Error("A delivery frame exceeds the 1 GiB finishing buffer budget.");
+  return Math.min(maxUpscaleBatch, count);
+}
+
 async function inspectUpscale(
   dir: string,
   manifest: Manifest,
@@ -808,15 +832,10 @@ async function inspectUpscale(
     if (!config) throw new Error("Configure upscale.frames with an approved PNG sequence.");
     const address = comfyClient(process.env.COMFYUI_URL || "http://127.0.0.1:8188").address;
     const pair = await readUpscalePair(dir, manifest, plan.pair);
-    const plate = await upscalePlate(dir, manifest, plan.prepare);
-    const deliveryCount = manifest.conform?.frameCount;
+    const knownCount = manifest.conform?.frameCount ?? pair?.inputFrameCount;
+    const { plate, deliveryCount } = await upscalePlate(dir, manifest, plan.prepare, knownCount);
     if (pair) checkUpscalePair(pair, plate, deliveryCount);
-    const { canvas, frames } = await upscaleSequence(
-      dir,
-      config.frames,
-      pair,
-      deliveryCount ?? pair?.inputFrameCount,
-    );
+    const { canvas, frames } = await upscaleSequence(dir, config.frames, pair, deliveryCount);
     const crop = pair?.target.content ?? { ...canvas, x: 0, y: 0 };
     const modelSha256 = await upscaleModelHash(config.model);
     const upscale: UpscalePlan = {
@@ -825,11 +844,12 @@ async function inspectUpscale(
       canvas,
       crop,
       frames,
+      batchSize: deliveryBatchSize(plate),
       model: config.model,
       modelSha256,
     };
     return {
-      inputHash: digest(JSON.stringify(["upscale", 2, upscaleBatchSize, sourceHash, upscale])),
+      inputHash: digest(JSON.stringify(["upscale", 3, sourceHash, upscale])),
       upscale,
     };
   } catch (error) {
@@ -1138,10 +1158,10 @@ async function publishedUpscaleFiles(candidate: string, model?: string) {
   await using result = await checked(candidate, artifact);
   if (!result) return;
   try {
-    const { frameCount } = z
-      .object({ frameCount: upscaleCount })
+    const { frameCount, batchSize } = z
+      .object({ frameCount: upscaleCount, batchSize: z.int().min(1).max(maxUpscaleBatch) })
       .parse(JSON.parse(await result.readFile("utf8")));
-    return upscaleFiles(frameCount, model);
+    return upscaleFiles(frameCount, batchSize, model);
   } catch {
     return;
   }
@@ -2359,6 +2379,70 @@ async function publishUpscalePrompt(
   }
 }
 
+async function checkpointUpscaleBatch(
+  root: FileHandle,
+  work: string,
+  manifest: Manifest,
+  active: Run,
+  client: ComfyClient,
+  attempt: Attempt,
+  plan: UpscalePlan,
+  start: number,
+  count: number,
+) {
+  const temp = await mkdtemp(join(work, "upscale-batch-"));
+  await using batch = await open(temp, directoryFlags);
+  const path = fdPath(batch);
+  const folders = upscaleFolders(plan.model);
+  for (const folder of folders) await mkdir(join(path, folder), { mode: 0o700 });
+  await collectUpscaleBatch(
+    root,
+    work,
+    batch,
+    manifest,
+    active,
+    client,
+    attempt,
+    plan,
+    start,
+    count,
+  );
+  const sha256 = await outputHash(path, upscalePngs(folders, start, count), true);
+  if (!sha256) throw new Error("Cannot checkpoint incomplete upscale batch.");
+  for (const folder of folders) {
+    await using sequence = await checked(path, folder, true);
+    await sequence!.sync();
+  }
+  await batch.sync();
+  await using parent = await open(`${work}/.`, directoryFlags);
+  await parent.sync();
+  attempt.batchOutput = { directory: basename(temp), sha256 };
+  await save(root, manifest);
+  return attempt.batchOutput;
+}
+
+async function restoreUpscaleBatch(
+  work: string,
+  candidate: string,
+  checkpoint: NonNullable<Attempt["batchOutput"]>,
+  files: string[],
+) {
+  await using batch = await checked(work, checkpoint.directory, true);
+  const error = () =>
+    new Error(`Upscale batch checkpoint ${checkpoint.directory} is missing or changed.`);
+  if (!batch) throw error();
+  for (const name of files) {
+    await using file = await checked(fdPath(batch), name);
+    if (!file) throw error();
+    await copyFile(
+      fdPath(file),
+      join(candidate, name),
+      constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL,
+    );
+  }
+  if ((await outputHash(candidate, files)) !== checkpoint.sha256) throw error();
+}
+
 async function writeUpscale(
   root: FileHandle,
   work: string,
@@ -2368,7 +2452,7 @@ async function writeUpscale(
   { inputHash, upscale }: Entry,
 ) {
   const plan = upscale!;
-  const { address, plate, crop, frames, model } = plan;
+  const { address, plate, crop, frames, model, batchSize } = plan;
   const candidate = fdPath(staging);
   const client = comfyClient(address);
   const checkpoint = await pinUpscaleModel(plan);
@@ -2377,8 +2461,8 @@ async function writeUpscale(
   for (const folder of [...folders, "prompts"])
     await mkdir(join(candidate, folder), { mode: 0o700 });
   const promptIds = [];
-  for (let start = 0; start < frames.length; start += upscaleBatchSize) {
-    const batch = frames.slice(start, start + upscaleBatchSize);
+  for (let start = 0; start < frames.length; start += batchSize) {
+    const batch = frames.slice(start, start + batchSize);
     const batchHash = digest(JSON.stringify([inputHash, start]));
     const attempt = await upscaleBatchAttempt(
       root,
@@ -2391,18 +2475,20 @@ async function writeUpscale(
       plan,
       batchHash,
     );
-    await collectUpscaleBatch(
-      root,
-      work,
-      staging,
-      manifest,
-      active,
-      client,
-      attempt,
-      plan,
-      start,
-      batch.length,
-    );
+    const cached =
+      attempt.batchOutput ??
+      (await checkpointUpscaleBatch(
+        root,
+        work,
+        manifest,
+        active,
+        client,
+        attempt,
+        plan,
+        start,
+        batch.length,
+      ));
+    await restoreUpscaleBatch(work, candidate, cached, upscalePngs(folders, start, batch.length));
     await publishUpscalePrompt(work, candidate, attempt, start, nodes);
     promptIds.push(attempt.promptId);
   }
@@ -2422,13 +2508,14 @@ async function writeUpscale(
         modelSha256: plan.modelSha256,
         checkpoint,
         frameCount: frames.length,
+        batchSize,
         promptIds,
       },
       null,
       2,
     )}\n`,
   );
-  const expected = await outputHash(candidate, upscaleFiles(frames.length, model), true);
+  const expected = await outputHash(candidate, upscaleFiles(frames.length, batchSize, model), true);
   if (!expected) throw new Error("ComfyUI did not produce all upscale artifacts.");
   return expected;
 }

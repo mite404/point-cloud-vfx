@@ -158,7 +158,9 @@ The folder must contain only consecutive PNGs starting at `00000.png` in plate o
 exists. Set `upscale.pairRecord` to a shot-relative copy of the pair's `result.json` if you imported
 the sequence from a different working folder. Use the record that produced those frames. The runner
 removes the recorded bars before enlargement and drops any holds added at the end of the clip. With
-no pair, it fits the whole image to the plate, padding if needed to keep its shape.
+no pair, it fits the whole image to the plate, padding if needed to keep its shape. The frame count
+must match the trim. If neither a conform nor a pair record supplies the count, the runner counts
+decoded frames in the source plate.
 
 Set `upscale.model` to a filename already listed by the local ComfyUI `UpscaleModelLoader`, for
 example `approved_2x.safetensors`. Set `COMFYUI_UPSCALE_MODELS` to the writable model directory on
@@ -171,11 +173,13 @@ bun run shot run shots/take-a upscale
 ```
 
 The stage runs batches of up to four frames on loopback ComfyUI (`COMFYUI_URL`, default
-`http://127.0.0.1:8188`). The published folder contains lossless PNGs at the plate's size under
-`control/` (Lanczos) and, if a model was selected, `frames/` (model). Both use the same plate
-indexes. Use `resume` after a disconnect to collect the same recorded prompts. Changing
-the model only invalidates this stage. If ComfyUI returns invalid frames, `resume` retries that
-batch and retains a failure report in `.shot/`. Neither action queues generation.
+`http://127.0.0.1:8188`). It uses smaller batches for larger plates to stay within a 1 GiB delivery
+buffer budget and checks dimensions against the installed nodes. The published folder contains
+lossless plate-sized PNGs under `control/` for Lanczos and `frames/` for any selected model. Both
+use the same plate indexes. `resume` verifies and reuses validated local batches even after
+ComfyUI loses its history. It checks unfinished prompts by ID and retries only a known invalid
+batch, keeping its failure report in `.shot/`. Changing the model only invalidates this stage.
+Neither action queues generation.
 
 Open `workflow.json` in ComfyUI to edit the first finishing batch. `prompts/` records every exact
 API request by the batch's first plate index, with the uploaded filenames, original paths and

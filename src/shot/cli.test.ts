@@ -521,7 +521,7 @@ async function upscaleFixture(
     10_000,
   );
   await mkdir(join(dir, "approved"));
-  const factor = pair ? 30 : 2;
+  const factor = width === 5120 ? 80 : pair ? 30 : 2;
   const content = {
     width: width / factor,
     height: height / factor,
@@ -714,8 +714,107 @@ test.each(["missing final frame", "wrong pair dimensions", "wrong pair count"])(
   30_000,
 );
 
+test.each([-1, 1])(
+  "upscale uses the source plate count for a signed mismatch of %i",
+  (extra) =>
+    withShot(async (dir) => {
+      await upscaleFixture(dir, 96, 64, 3);
+      const folder = join(dir, "approved");
+      if (extra < 0) await rm(join(folder, "00002.png"));
+      else await Bun.write(join(folder, "00003.png"), Bun.file(join(folder, "00002.png")));
+      let calls = 0;
+      using server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          calls++;
+          return Response.json({});
+        },
+      });
+      await expect(localShot(dir, server.url.href, "run", "upscale")).rejects.toThrow(
+        /Expected 3 approved frames/,
+      );
+      expect(calls).toBe(0);
+    }),
+  30_000,
+);
+
+test.skipIf(!Bun.env.COMFYUI_URL).each([false, true])(
+  "upscale delivers a 5120 x 2880 plate within budget (pair record: %s)",
+  (pair) =>
+    withShot(async (dir) => {
+      await upscaleFixture(dir, 5120, 2880, 2, pair);
+      const { stages } = await localShot(dir, Bun.env.COMFYUI_URL!, "run", "upscale");
+      const published = join(dir, stages.upscale.output, "..");
+      for (const name of ["00000.png", "00001.png"]) {
+        const header = Buffer.from(
+          await Bun.file(join(published, "control", name))
+            .slice(0, 24)
+            .bytes(),
+        );
+        expect([header.readUInt32BE(16), header.readUInt32BE(20)]).toEqual([5120, 2880]);
+      }
+      const result = await Bun.file(join(published, "result.json")).json();
+      expect(result.promptIds).toHaveLength(2);
+    }),
+  120_000,
+);
+
+test.skipIf(!Bun.env.COMFYUI_URL)(
+  "upscale resumes from validated frames after ComfyUI loses batch history",
+  () =>
+    withShot(async (dir) => {
+      await upscaleFixture(dir, 96, 64, 5);
+      let prompts = 0;
+      let views = 0;
+      let forgetHistory = false;
+      const priorPrompts = new Set<string>();
+      using server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const path = new URL(request.url);
+          if (path.pathname === "/view" && ++views === 5) return new Response("not a PNG");
+          if (forgetHistory && priorPrompts.has(path.pathname)) return Response.json({});
+          const response = await fetch(new URL(path.pathname + path.search, Bun.env.COMFYUI_URL!), {
+            method: request.method,
+            headers: request.headers,
+            body: request.body,
+            redirect: "error",
+          });
+          if (request.method === "POST" && path.pathname === "/prompt") {
+            const { prompt_id } = await response.clone().json();
+            prompts++;
+            if (!forgetHistory) priorPrompts.add(`/history/${prompt_id}`);
+          }
+          return response;
+        },
+      });
+      await expect(localShot(dir, server.url.href, "run", "upscale")).rejects.toThrow(
+        /invalid.*resume/i,
+      );
+      const failed = await localShot(dir, server.url.href, "status");
+      const invalid = failed.attempts.at(-1);
+      expect(invalid.state).toBe("invalid-output");
+      expect(
+        await Bun.file(join(dir, `.shot/upscale-failure-${invalid.id}.json`)).json(),
+      ).toMatchObject({
+        promptId: invalid.promptId,
+        reason: expect.stringContaining("PNG"),
+      });
+      expect(prompts).toBe(2);
+      forgetHistory = true;
+      const resumed = await localShot(dir, server.url.href, "resume");
+      expect(resumed.stages.upscale.state).toBe("verified");
+      expect(resumed.stages.generation.state).toBe("pending");
+      expect(prompts).toBe(3);
+      expect(views).toBe(6);
+    }),
+  120_000,
+);
+
 test.skipIf(!Bun.env.COMFYUI_URL || !Bun.env.COMFYUI_PYTHON || !Bun.env.COMFYUI_UPSCALE_MODELS)(
-  "upscale replaces a real ESRGAN checkpoint in place and retries only an invalid batch",
+  "upscale replaces a real ESRGAN checkpoint in place without generation",
   () =>
     withShot(async (dir) => {
       await upscaleFixture(dir, 96, 64, 2);
@@ -726,7 +825,6 @@ test.skipIf(!Bun.env.COMFYUI_URL || !Bun.env.COMFYUI_PYTHON || !Bun.env.COMFYUI_
         prompt: Record<string, { class_type: string; inputs: Record<string, unknown> }>;
       }[] = [];
       const pinned: string[] = [];
-      let spoilAtView = 0;
       using server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -734,9 +832,6 @@ test.skipIf(!Bun.env.COMFYUI_URL || !Bun.env.COMFYUI_PYTHON || !Bun.env.COMFYUI_
           const path = new URL(request.url);
           if (request.method === "POST" && path.pathname === "/prompt") {
             prompts.push(await request.clone().json());
-          }
-          if (path.pathname === "/view" && --spoilAtView === 0) {
-            return new Response("not a PNG");
           }
           return fetch(new URL(path.pathname + path.search, Bun.env.COMFYUI_URL!), {
             method: request.method,
@@ -848,25 +943,6 @@ for seed, path in enumerate(sys.argv[1:]):
         expect((await localShot(dir, String(server.url), "status")).stages.upscale.state).toBe(
           "stale",
         );
-        const manifest = await Bun.file(path).json();
-        delete manifest.upscale.model;
-        await Bun.write(path, JSON.stringify(manifest));
-        const frame = Bun.file(join(dir, "approved/00001.png"));
-        for (const i of [2, 3, 4]) await Bun.write(join(dir, `approved/0000${i}.png`), frame);
-        spoilAtView = 5;
-        await expect(localShot(dir, String(server.url), "run", "upscale")).rejects.toThrow(
-          /invalid.*resume/i,
-        );
-        const failed = await localShot(dir, String(server.url), "status");
-        const attempt = failed.attempts.at(-1);
-        expect(attempt.state).toBe("invalid-output");
-        expect(
-          await Bun.file(join(dir, `.shot/upscale-failure-${attempt.id}.json`)).json(),
-        ).toMatchObject({ promptId: attempt.promptId, reason: expect.stringContaining("PNG") });
-        const resumed = await localShot(dir, String(server.url), "resume");
-        expect(resumed.stages.upscale.state).toBe("verified");
-        expect(resumed.stages.generation.state).toBe("pending");
-        expect(prompts).toHaveLength(5);
       } finally {
         await Promise.all([...paths, ...pinned].map((model) => rm(model, { force: true })));
       }
