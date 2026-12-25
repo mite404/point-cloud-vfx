@@ -307,6 +307,29 @@ def check_repair(root, guide, count):
     for index, name in enumerate(names):
         image = read(guide / "frames" / f"{index + 1:05}-colour.png")
         assert cv2.imwrite(str(native.parent / name), np.pad(image, [(0, 0), (4, 4), (0, 0)]))
+    generation = shot(root, "plan", "generation")["stages"]["generation"]
+    plan = generation["dryRun"]
+    job = dict(
+        id=str(uuid.uuid4()),
+        inputHash=generation["inputHash"],
+        state="succeeded",
+        address=plan["address"],
+        promptId="fixture-prompt",
+        costCents=0,
+    )
+    (native.parent / "result.json").write_text(
+        json.dumps(
+            dict(
+                stage="generation",
+                label="stand-in",
+                inputHash=job["inputHash"],
+                clientId=job["id"],
+                promptId=job["promptId"],
+                output=plan["output"],
+            )
+        )
+    )
+    write_manifest(root, attempts=[job])
     generated = seed(root, "generation", ["result.json", *names])
     untouched = stamp([generated / name for name in names])
     folder = root / "repair-mattes"
@@ -326,7 +349,9 @@ def check_repair(root, guide, count):
         decision="accept",
     )
     write_manifest(root, repair=[defect])
-    first = root / shot(root, "run", "repair")["stages"]["repair"]["output"]
+    with patch.dict(os.environ):
+        os.environ.pop("COMFYUI_URL", None)
+        first = root / shot(root, "run", "repair")["stages"]["repair"]["output"]
     report = json.loads(first.read_text())
     assert report["fit"] == dict(x=4, y=0, width=48, height=48)
     (row,) = report["frames"]
@@ -346,7 +371,11 @@ def check_repair(root, guide, count):
     defect["decision"] = "decline"
     write_manifest(root, repair=[defect])
     mask.unlink()
-    second = root / shot(root, "run", "repair")["stages"]["repair"]["output"]
+    with patch.dict(os.environ, COMFYUI_URL="http://127.0.0.1:2"):
+        generation = shot(root, "plan", "generation")["stages"]["generation"]
+        assert generation["state"] == "stale" and generation["inputHash"] != job["inputHash"]
+        second = root / shot(root, "run", "repair")["stages"]["repair"]["output"]
+    assert json.loads((root / "shot.json").read_text())["attempts"] == [job]
     assert second != first
     assert json.loads(second.read_text())["defects"] == [defect]
     assert json.loads(second.read_text())["frames"] == []
@@ -354,6 +383,13 @@ def check_repair(root, guide, count):
     assert [p.read_bytes() for p in sorted((second.parent / "frames").iterdir())] == [
         p.read_bytes() for p in original
     ]
+    with patch.dict(os.environ, COMFYUI_URL="http://127.0.0.1:2"):
+        message = "Repair requires verified generation output from the current guide and canvas"
+        write_manifest(root, standIn=dict(width=64, height=48, frameCount=count))
+        assert refused(root, message, "repair")["attempts"] == [job]
+        write_manifest(root, standIn=dict(width=56, height=48, frameCount=count))
+        original[0].write_bytes(b"invalid native frame")
+        assert refused(root, message, "repair")["attempts"] == [job]
 
 
 def check_tall(root):

@@ -146,7 +146,14 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 
 - Decision: Checkpoint each guide camera and visible point centres; exclude mirror copies.
 - Why: Sphere fronts bias depth, and a mirrored point can match unrelated plate depth.
-- Consequence: Repair checks each plate tap at solve precision before publishing a new version.
+- Consequence: Repair checks the guide footprint and each plate tap against one local surface.
 - Status: Implemented for the registered local stand-in. Real generated shot review is open.
+
+## Verify published generation independently of dispatch
+
+- Decision: Replay the published generation plan with its recorded endpoint for local repair.
+- Why: Access to the original server is unnecessary once the frames have been verified and saved.
+- Consequence: Repair checks provenance and frame digests without using the live dispatch address.
+- Status: Implemented for the local stand-in. Generation approvals still bind the dispatch address.
 
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

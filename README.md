@@ -155,8 +155,9 @@ account for attempts.
 
 Use a verified generation made from the shot's own guide (leave `standIn.guide` unset). It must
 have one native frame for each conformed plate frame. If your guide predates the repair EXR pass,
-refresh its approval and rebuild the guide and generation before repair. Repair never
-submits a generation or downloads a model.
+refresh its approval and rebuild the guide and generation before repair. Repair verifies the
+saved generation locally, even if `COMFYUI_URL` is unset or has changed. It never submits a
+generation or downloads a model.
 
 Add a `repair` array to `shot.json`. Each entry names a defect, its likely pipeline stage, its
 inclusive zero-based plate range, and the shot-relative folder that holds its mattes:
@@ -182,10 +183,10 @@ Save one 8-bit grayscale PNG at native canvas size for each accepted frame (`000
 `00014.png` above). Use 255 inside the defect and 0 outside. Accepted mattes cannot overlap.
 `feather` is the inward blend width in native pixels; `0` uses a hard edge. Pixels in padding,
 without a point centre, outside the source view, or without matching plate depth stay untouched.
-Repair projects against one sampled cloud point centre instead of averaging different surfaces
-or using the front of a rendered sphere.
-Every bilinear colour tap must match that depth at the solve's half-float precision. Reflected
-samples have no confirmed plate correspondence and stay untouched even when their depth matches.
+Repair projects against the sampled cloud point centre, using a local slope when neighbouring
+centres support it. All contributing guide taps must agree with that surface, and each plate tap
+must match its own expected depth at the solve's half-float precision. Reflected samples have no
+confirmed plate correspondence and prevent repair even if they contribute only part of a pixel.
 Repair uses perspective working cameras and routes other camera types to a new camera.
 
 Run `bun run shot run shots/take-a repair`. Find the new zero-based PNG sequence in `frames/` beside

@@ -75,7 +75,7 @@ const stages = {
   guide: { deps: ["coverage"], files: ["camera.blend"] },
   pair: { deps: ["prepare", "guide"], files: [] },
   generation: { deps: ["guide"], files: [] },
-  repair: { deps: ["prepare", "solve", "guide", "generation"], files: [] },
+  repair: { deps: ["prepare", "solve", "guide"], files: [] },
   upscale: { deps: [], files: [] },
   finish: { deps: ["generation"], files: ["grade.json"] },
 } as const;
@@ -699,12 +699,17 @@ function standInGraph(
   return { graph, upload, save };
 }
 
-async function inspectGeneration(dir: string, manifest: Manifest, guide: Entry) {
+async function inspectGeneration(
+  dir: string,
+  manifest: Manifest,
+  guide: Entry,
+  endpoint = Bun.env.COMFYUI_URL ?? "",
+) {
   const settings = manifest.standIn!;
   const dependency = dependencyHash("guide", guide);
   try {
     const { width, height, frameCount } = settings;
-    const address = comfyClient(Bun.env.COMFYUI_URL ?? "").address;
+    const address = comfyClient(endpoint).address;
     const input = await generationInput(dir, generationGuidePath(manifest, guide));
     const dryRun: GenerationPlan = {
       label: "stand-in",
@@ -796,10 +801,29 @@ async function repairMattes(dir: string, defects: z.infer<typeof defectList>, ca
   return mattes;
 }
 
+async function repairGeneration(dir: string, manifest: Manifest, guide: Entry) {
+  const verified = manifest.verified.generation;
+  // Replay the published plan for provenance only. Dispatch still requires the live plan.
+  const attempt = manifest.attempts.findLast(
+    (job) => !job.stage && job.state === "succeeded" && job.inputHash === verified?.inputHash,
+  );
+  if (verified && attempt?.address) {
+    const saved = await inspectGeneration(dir, manifest, guide, attempt.address);
+    if (
+      saved.dryRun &&
+      saved.inputHash === verified.inputHash &&
+      (await verifiedFile(dir, "generation", manifest))
+    ) {
+      return { guide: saved.dryRun.inputs[0].dimensions, outputHash: verified.outputHash };
+    }
+  }
+  throw new Error("Repair requires verified generation output from the current guide and canvas.");
+}
+
 async function inspectRepair(dir: string, manifest: Manifest, stagesPlan: Record<Stage, Entry>) {
   const dependencies = stages.repair.deps.map((dep) => dependencyHash(dep, stagesPlan[dep]));
   const defects = manifest.repair;
-  const inputs = ["repair", 1, dependencies, defects];
+  const inputs = ["repair", 2, dependencies, defects];
   try {
     const { conform, standIn } = manifest;
     if (!conform || !standIn || standIn.guide || standIn.frameCount !== conform.frameCount)
@@ -809,18 +833,18 @@ async function inspectRepair(dir: string, manifest: Manifest, stagesPlan: Record
     if (!defects) throw new Error("Set the repair defect list in shot.json.");
     if (!verifiedDependencies("repair", manifest, stagesPlan))
       throw new Error(
-        "Repair requires verified prepare, solve, guide and generation outputs. Run those stages separately.",
+        "Repair requires verified prepare, solve and guide outputs. Run those stages separately.",
       );
     const invalid = defects.find(
       ({ firstFrame, lastFrame }) => firstFrame > lastFrame || lastFrame >= conform.frameCount,
     );
     if (invalid) throw new Error(`Repair ${invalid.id}: invalid inclusive frame range.`);
     const canvas = { width: standIn.width, height: standIn.height };
-    const guide = stagesPlan.generation.dryRun!.inputs[0].dimensions;
+    const { guide, outputHash } = await repairGeneration(dir, manifest, stagesPlan.guide);
     const fit = standInFit(guide, canvas);
     const mattes = await repairMattes(dir, defects, canvas);
     const repair = { canvas, guide, fit, mattes };
-    return { repair, inputHash: digest(JSON.stringify([...inputs, repair])) };
+    return { repair, inputHash: digest(JSON.stringify([...inputs, outputHash, repair])) };
   } catch (error) {
     const inputError = message(error);
     return { inputError, inputHash: digest(JSON.stringify([...inputs, inputError])) };
