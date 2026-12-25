@@ -3472,7 +3472,7 @@ async function captureBlock(
 ) {
   const verified = manifest.verified.assess;
   if (target === "assess" || !verified) return;
-  if ((verified.sourceHash ?? manifest.sourceHash) !== sourceHash) return;
+  if (verified.sourceHash !== undefined && verified.sourceHash !== sourceHash) return;
   const bytes = await verifiedAssessmentBytes(dir, verified);
   if (!bytes) {
     return `Assessment evidence is missing or damaged. Run assess before resuming ${target}.`;
@@ -3505,9 +3505,16 @@ function targetInputBlock(target: Stage, { inputError }: Entry) {
 async function execute(root: FileHandle, manifest: Manifest, target: Stage, resume: boolean) {
   const dir = fdPath(root);
   const plan = await inspect(dir, manifest);
-  const block =
-    (await captureBlock(dir, manifest, target, plan)) ??
-    targetInputBlock(target, plan.stages[target]);
+  const cut = await captureBlock(dir, manifest, target, plan).catch((error: unknown) => {
+    manifest.run = newRun(target, target);
+    return failRun(
+      root,
+      manifest,
+      manifest.run,
+      new Error(`${message(error)} Correct the input and use resume.`, { cause: error }),
+    );
+  });
+  const block = cut ?? targetInputBlock(target, plan.stages[target]);
   if (block) {
     manifest.run = newRun(target, target);
     return failRun(root, manifest, manifest.run, new ShotStop("blocked", block));

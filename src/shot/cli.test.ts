@@ -174,6 +174,54 @@ test(
   60_000,
 );
 
+test(
+  "plain resume selects solve after an out-of-bounds trim is corrected",
+  () =>
+    withAssessedCut(async (dir) => {
+      const path = join(dir, "shot.json");
+      const manifest = await Bun.file(path).json();
+      manifest.conform = { startSeconds: 0, frameCount: 200 };
+      await Bun.write(path, JSON.stringify(manifest));
+      await refused(dir, ["run", "solve"], /trim extends beyond/i);
+      expect((await shot(dir, "status")).run).toMatchObject({
+        state: "failed",
+        target: "solve",
+        reason: expect.stringMatching(/trim extends beyond.*resume/i),
+      });
+
+      const failed = await Bun.file(path).json();
+      failed.conform.frameCount = 3;
+      await Bun.write(path, JSON.stringify(failed));
+      const [code, , stderr] = await start(dir, ["resume"], {
+        VISTA4D_ROOT: "",
+        VISTA4D_PYTHON: "",
+        PI3X_CHECKPOINT: "",
+      }).result;
+      expect(code).not.toBe(0);
+      expect(stderr).toMatch(/Vista4D checkout and Python are not configured/);
+      const status = await shot(dir, "status");
+      expect(status.stages.prepare.state).toBe("verified");
+      expect(status.run).toMatchObject({ target: "solve", stage: "solve", state: "blocked" });
+    }),
+  60_000,
+);
+
+test(
+  "a verified legacy assessment blocks a cut without either source hash field",
+  () =>
+    withAssessedCut(async (dir) => {
+      const path = join(dir, "shot.json");
+      const manifest = await Bun.file(path).json();
+      delete manifest.sourceHash;
+      delete manifest.verified.assess.sourceHash;
+      await Bun.write(path, JSON.stringify(manifest));
+      expect((await shot(dir, "status")).stages.assess.state).toBe("verified");
+      await refused(dir, ["run", "solve"], /cut.*frames 22.*23.*new trim/i);
+      expect((await shot(dir, "status")).stages.prepare.state).toBe("pending");
+    }),
+  60_000,
+);
+
 async function approve(dir: string, ceilingCents: number) {
   const { stages } = await shot(dir, "plan", "generation");
   const path = join(dir, "shot.json");
