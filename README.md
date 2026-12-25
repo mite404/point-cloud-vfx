@@ -906,6 +906,32 @@ in memory. It checks the reference order and upscale path without loading weight
 The model filename and asset directory are examples.
 Check the [licence](experiments/meridian/LICENSE) before using weights.
 
+## Prepare a Vista4D trial
+
+Conform exactly 49 frames, review and approve the working camera, then run `guide`. Keep the
+scene geometry unedited. Export checks geometry even outside the working camera's view, then
+replays the approved camera on the original geometry and checks the guide passes before publishing.
+An enabled mirror is refused. Choose a new output folder inside the shot directory.
+Add this setting to `shot.json` and choose `720p` if needed:
+
+```json
+"vista4d": { "size": "384p", "prompt": "A person walks past a shop.", "seed": 42 }
+```
+
+```sh
+bun run vista4d shots/my-shot/shot.json shots/my-shot/trial-384p
+```
+
+The new folder contains the plate and point guide as 24 fps MP4s, four PNG mask sequences,
+and `cameras_tgt.npz`. It pads both videos without cropping. On a 16:9 plate, the default
+672 × 384 canvas adds three black rows at the top and bottom. The 1280 × 720 canvas adds none.
+Guide holes and padding are black. Both alpha masks exclude padding.
+
+After approval for the GPU trial and footage transfer, place the folder in the root of the pinned
+[Vista4D] checkout without renaming it. From that root, run the `command` in `recipe.json` with
+the files listed in `modelFiles` already in place. The recipe also records the canvas, seed, and
+padding. The export itself runs locally and does not download weights or run inference.
+
 ## Research snapshots
 
 [Temporary files](research/temp/) include the earlier PRD export, working notes, page captures,

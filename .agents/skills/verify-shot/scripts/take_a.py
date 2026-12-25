@@ -1,0 +1,126 @@
+"""Drives real footage through the shot runner, then judges the point cloud picture.
+
+Run from the repository root:
+  PYTHONPATH=. uv run --locked --offline python -B .agents/skills/verify-shot/scripts/take_a.py \
+    run <new-evidence-dir>
+  PYTHONPATH=. uv run --locked --offline python -B .agents/skills/verify-shot/scripts/take_a.py \
+    judge <guide-frames-dir> <plate.mov> <sheet.jpg>
+"""
+
+import json
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import OpenEXR
+
+from scripts.measure_cloud import COUNT, HEIGHT, WIDTH, make_up_geometry, prepare
+from src.scene.inputs import SRGB
+from src.scene.reshoot_test import write_manifest
+from src.scene.scene_test import seed, shot
+
+TAKE_A = Path("shots/source/mixkit-43213.mp4")
+# The dancer stays inside this box of the cropped plate for all 73 frames.
+DANCER = np.s_[240:590, 470:680]
+# The windows grow 2.9% over the shot: a slow push-in towards a wall 4 units away.
+PUSH_IN = np.array([0.00017, 0.000245, 0.00157])
+SAMPLES = (0, 20, 44, 72)
+MAX_ERROR = 6  # Mean 8-bit levels. Measured: readable 0.5 to 3.6, wrong camera speed 11.7 to 17.2.
+
+
+def stand_in_solve(root):
+    """Replaces the GPU solve and mattes with a flat set and one matte that covers the dancer."""
+    make_up_geometry(root)
+    with np.load(root / "solve/cameras.npz") as saved:
+        cameras = dict(saved)
+    cameras["cam_c2w"][:, :3, 3] = np.arange(COUNT)[:, None] * PUSH_IN
+    np.savez(root / "solve/cameras.npz", **cameras)
+    matte = np.zeros((HEIGHT, WIDTH), np.uint8)
+    matte[DANCER] = 255
+    for i in range(COUNT):
+        depth = np.where(matte, 2, 4 - i * PUSH_IN[2]).astype(np.float16)
+        with OpenEXR.File({}, {"Y": depth}) as exr:
+            exr.write(str(root / f"solve/depths/{i:05}.exr"))
+        assert cv2.imwrite(str(root / f"masks/subject/{i:05}.png"), matte)
+        assert cv2.imwrite(str(root / f"masks/sky/{i:05}.png"), np.zeros_like(matte))
+    names = [f"{i:05}" for i in range(COUNT)]
+    depths = [f"depths/{name}.exr" for name in names]
+    seed(root, "solve", ["result.json", "solve.log", "video.mp4", "cameras.npz", *depths])
+    layers = [f"{layer}/{name}.png" for layer in ("subject", "sky", "overlays") for name in names]
+    seed(root, "masks", ["result.json", *layers])
+
+
+def plate_frames(path, size):
+    video = cv2.VideoCapture(str(path))
+    try:
+        while True:
+            ok, image = video.read()
+            if not ok:
+                return
+            # The guide stores sRGB; the plate is BT.709.
+            yield cv2.resize(SRGB[image], size, interpolation=cv2.INTER_AREA)
+    finally:
+        video.release()
+
+
+def judge(frames, plate, sheet):
+    """Fails unless the source-camera cloud looks like the plate, frame for frame."""
+    first = cv2.imread(str(frames / "00001-colour.png"))
+    size = first.shape[1::-1]
+    source = list(plate_frames(plate, size))
+    errors, late, rows = [], [], []
+    for i in SAMPLES:
+        cloud = cv2.imread(str(frames / f"{i + 1:05}-colour.png"))
+        covered = cv2.imread(str(frames / f"{i + 1:05}-coverage.png"), cv2.IMREAD_GRAYSCALE) > 127
+
+        def error(index, cloud=cloud, covered=covered):
+            # A small blur compares the picture, not the gaps between points.
+            pair = [cv2.GaussianBlur(p, (0, 0), 2).astype(float) for p in (cloud, source[index])]
+            return float(np.abs(pair[0] - pair[1])[covered].mean())
+
+        errors.append(round(error(i), 1))
+        near = [j for j in (i - 9, i, i + 9) if 0 <= j < len(source)]
+        if min(near, key=error) != i:
+            late.append(i)
+        rows.append(np.hstack([source[i], cloud]))
+    cv2.imwrite(str(sheet), np.vstack(rows), [cv2.IMWRITE_JPEG_QUALITY, 90])
+    result = dict(meanError=errors, limit=MAX_ERROR, wrongFrame=late, sheet=str(sheet))
+    print(json.dumps(result), flush=True)
+    if late or max(errors) > MAX_ERROR:
+        raise SystemExit("FAIL: the point cloud does not look like the plate. Open the sheet.")
+
+
+def run(evidence):
+    evidence.mkdir(parents=True)
+    root = evidence / "shot"
+    root.mkdir()
+    prepare(TAKE_A, root)
+    stand_in_solve(root)
+    write_manifest(root, guide=dict(percentage=50))
+    key = shot(root, "run", "coverage")["stages"]["guide"]["inputHash"]
+    write_manifest(root, sceneApproval=dict(inputHash=key, approvedBy="verify-shot"))
+    for stage in ("guide", "pair"):
+        started = time.monotonic()
+        stages = shot(root, "run", stage)["stages"]
+        assert stages[stage]["state"] == "verified", stages[stage]
+        print(json.dumps(dict(stage=stage, seconds=round(time.monotonic() - started, 1))))
+    before = (root / stages["guide"]["output"]).stat().st_mtime_ns
+    resumed = shot(root, "resume", "guide")["stages"]["guide"]
+    assert (root / resumed["output"]).stat().st_mtime_ns == before, "a verified guide ran again"
+    pair = json.loads((root / stages["pair"]["output"]).read_text())
+    assert pair["frameCount"] == COUNT, pair["frameCount"]
+    plate = (root / stages["prepare"]["output"]).with_name("plate.mov")
+    judge((root / stages["guide"]["output"]).with_name("frames"), plate, evidence / "sheet.jpg")
+    print("PASS")
+
+
+if __name__ == "__main__":
+    match sys.argv[1:]:
+        case ["run", evidence]:
+            run(Path(evidence).resolve())
+        case ["judge", frames, plate, sheet]:
+            judge(Path(frames), Path(plate), Path(sheet))
+        case _:
+            raise SystemExit(__doc__)

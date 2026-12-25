@@ -13,10 +13,13 @@ def read_passes(path):
         }
 
 
-def split(path, layer, hole_colour, prefix=None, sample_path=None):
+def split(path, layer, hole_colour, prefix=None, sample_path=None, reference=None):
     channels = read_passes(path)
     alpha = channels[f"{layer}.Combined.A"]
     covered = alpha > 0
+    stats = dict(
+        holeShare=float((~covered).mean()), softEdgeShare=float((covered & (alpha < 0.999)).mean())
+    )
     if prefix is not None:
         linear = np.stack([channels[f"{layer}.Combined.{c}"] for c in "BGR"], axis=-1)
         linear[covered] /= alpha[covered, None]
@@ -36,8 +39,22 @@ def split(path, layer, hole_colour, prefix=None, sample_path=None):
             ("coverage", covered.astype(np.uint8) * 255),
             ("subject", np.rint(matte * 255).astype(np.uint8)),
         ):
+            if reference is not None:
+                mode = cv2.IMREAD_COLOR if suffix == "colour" else cv2.IMREAD_GRAYSCALE
+                if not np.array_equal(cv2.imread(f"{reference}-{suffix}.png", mode), pixels):
+                    return dict(mismatch=suffix)
+                continue
             if not cv2.imwrite(f"{prefix}-{suffix}.png", pixels):
                 raise OSError(f"Could not write {suffix} PNG")
+        if reference is not None:
+            with OpenEXR.File(f"{reference}-depth.exr") as image:
+                approved = image.channels()["Z"].pixels
+            # A replayed quaternion can move a ray by a few float32 rounding steps.
+            if approved.shape != depth.shape or not np.allclose(
+                depth, approved, atol=1e-6, rtol=1e-5
+            ):
+                return dict(mismatch="depth")
+            return stats
         with OpenEXR.File({}, {"Z": depth}) as image:
             image.write(f"{prefix}-depth.exr")
         original = covered & (channels[f"{layer}.F016Reflection.X"] == 0)
@@ -63,9 +80,7 @@ def split(path, layer, hole_colour, prefix=None, sample_path=None):
             centres[f"mean{axis}"] = average
         with OpenEXR.File({}, centres) as image:
             image.write(f"{prefix}-repair.exr")
-    return dict(
-        holeShare=float((~covered).mean()), softEdgeShare=float((covered & (alpha < 0.999)).mean())
-    )
+    return stats
 
 
 if __name__ == "__main__":

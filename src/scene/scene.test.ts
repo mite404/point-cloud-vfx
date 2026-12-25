@@ -10,6 +10,16 @@ test("the shot runner publishes a portable scene with a pixel-aligned keyed came
   expect(exit).toBe(0);
 }, 180_000);
 
+test("Vista4D exports both padded canvases with masks and the evaluated camera", async () => {
+  const child = Bun.spawn(
+    ["uv", "run", "--locked", "--offline", "python", "-B", "-m", "src.vista4d.export_test"],
+    { stderr: "pipe" },
+  );
+  const [exit, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+  expect(error).toBe("");
+  expect(exit).toBe(0);
+}, 420_000);
+
 test("working camera moves, frame coverage and guide approval survive reopening", async () => {
   const child = Bun.spawn(
     ["uv", "run", "--locked", "--offline", "python", "-B", "-m", "src.scene.reshoot_test"],

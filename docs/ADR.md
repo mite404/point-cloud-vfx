@@ -142,6 +142,13 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: Resume verifies and copies local frames without repeating completed prompts.
 - Status: Implemented for upscale. The runner still holds prompts whose outcome is unknown.
 
+## Export Vista4D inputs from the approved guide
+
+- Decision: Compare scene geometry independently of the camera, then replay the Working Camera.
+- Why: The source plate can show edits that the Working Camera cannot see.
+- Consequence: Export both padded videos, all four masks, calibrated cameras and a pinned recipe.
+- Status: Implemented as a local dry run for 49-frame shots with unedited geometry.
+
 ## Repair from the verified guide camera and plate
 
 - Decision: Checkpoint each guide camera and visible point centres; exclude mirror copies.

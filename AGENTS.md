@@ -5,6 +5,7 @@
   `.node-version` and `.python-version`.
 - Start each behaviour with a failing test. Prefer the live Baku tests over fakes for anything
   Blender does.
+- Before landing a change to a shot stage, follow the `verify-shot` skill and show its stills.
 - Tickets are ETH-170 to ETH-191 in the Linear project point-cloud-vfx. The
   [PRD](docs/point-cloud-prd.md) sets their order.
 - The software factory implements tickets. Its settings are in `factory/config/`, its queue in
