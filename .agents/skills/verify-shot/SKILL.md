@@ -61,7 +61,8 @@ dancer with sharp edges, in the same pose on both sides.
 
 [The feature map](features/README.md) sets what to cover, not whichever command is convenient.
 
-To judge a guide that another run made, with the camera unmoved:
+To judge a guide that another run made, with the camera unmoved. Pass `preview-master.mov` instead
+of the frames folder to judge a neutral master:
 
 ```sh
 PYTHONPATH=. uv run --locked --offline python -B "$VERIFY" \

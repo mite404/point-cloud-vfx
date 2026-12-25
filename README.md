@@ -293,13 +293,17 @@ Published generation provenance can be checked without a live generation endpoin
 
 ### Rehearse Take A on the CPU orb
 
-Use a local checksum-pinned Take A, Baku and loopback ComfyUI 0.50.0. The fixture uses made-up
-depth and camera poses, hand-drawn dancer mattes on three frames, the no-model generation graph,
-an explicit decline of regional repair, and the Lanczos upscale control. It kills the coverage
-run before publication and resumes from the verified scene. It verifies both Meridian condition
-clips against that guide, then upscales the approved repair frames using the repair's fit. It
-changes only the grade and checks that upstream outputs stay the same. It requests no weights or
-paid compute.
+Use a local checksum-pinned Take A, Baku and loopback ComfyUI 0.50.0. The fixture uses a made-up
+flat room, one box around the dancer in every frame, a measured push-in, the no-model generation
+graph, an explicit decline of regional repair, and the Lanczos upscale control. It kills the
+coverage run before publication and resumes from the verified scene. It verifies both Meridian
+condition clips against that guide, then upscales the approved repair frames using the repair's
+fit. It changes only the grade and checks that upstream outputs stay the same. It requests no
+weights or paid compute.
+
+The rehearsal fails if the guide or the neutral master does not look like the plate. It scores the
+central 1280 × 720. Near columns and floor drift towards the edges, because the made-up room is one
+flat wall. A real solve has real depth there.
 
 ```sh
 scripts/fetch-clips.sh
@@ -307,23 +311,25 @@ mkdir -p .amp/in/artifacts/take-a-preview
 COMFYUI_URL=http://127.0.0.1:8188 \
 TEST_SOLVE_TAKE_A=shots/source/mixkit-43213.mp4 \
 TEST_TAKE_A_PREVIEW=.amp/in/artifacts/take-a-preview \
-  /usr/bin/time -v bun test src/solve/solve.test.ts -t "Take A's pinned"
+  /usr/bin/time -v bun test src/solve/solve.test.ts -t "stays recognisable"
 ```
 
 The command prints the path to a fresh shot directory inside the evidence directory. Its
-`rehearsal.json` points to the neutral export report (`neutralFinish`) and the current grade's
-stage outputs. The reports sit beside their respective movies. To regrade the retained shot,
-edit its `grade.json` and run `bun run shot run <shot-directory> finish`.
+`guide.jpg` and `master.jpg` show the plate on the left and the result on the right.
+`rehearsal.json` holds their scores and points to the neutral export report (`neutralFinish`) and
+the current grade's stage outputs. The reports sit beside their respective movies. To regrade the
+retained shot, edit its `grade.json` and run `bun run shot run <shot-directory> finish`.
 
 The separate finish tests decode wide, tall and square pictures. They allow six 8-bit RGB code
 values of error on the neutral patches, check frame order after dropping a tail hold, and locate
 a click within one frame of its expected position. They also check digital silence.
 
 On 2026-12-25, one CPU rehearsal with Baku 0.7.5, ComfyUI 0.50.0 and FFmpeg 7.1.6 took
-**14 minutes 35 seconds** while repository checks shared the orb. The run included the pair,
-interruption, resume and regrade. `/usr/bin/time` reported **787,684 KiB** maximum resident
+**8 minutes 30 seconds** on a two-core orb, with a 768 × 432 guide. The run included the pair,
+interruption, resume and regrade. `/usr/bin/time` reported **775,216 KiB** maximum resident
 memory for the timed job, excluding the already-running ComfyUI service. Published outputs and
-approved frames used **1.26 GiB** on disk, excluding ComfyUI's cache. Both files decoded at
+approved frames used **1.74 GiB** on disk, excluding ComfyUI's cache. The guide scored 0.5 to 3.4
+and the neutral master 2.3 to 4.6, against a limit of 6. Both files decoded at
 **1920 × 1080, 24 fps and 73 frames** with digital silence because Take A has no source audio.
 
 ## Run a stand-in on local ComfyUI

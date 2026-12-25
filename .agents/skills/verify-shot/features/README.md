@@ -18,10 +18,9 @@ A feature with no line is not covered. Do not count a feature as verified throug
 - [Footage to guide](footage-to-guide.md) covers prepare, cloud, scene, coverage, guide and pair.
 - [Run control](run-control.md) covers plan, status, approval, cancel and resume.
 - [Vista4D export](vista4d-export.md) covers the 49-frame trial folder.
+- [Edit master](edit-master.md) covers upscale and finish, with their approvals.
 
 ## Not mapped yet
 
-- `assess`, local stand-in generation, `repair` and `upscale` have automated tests only.
-- `finish` is not on `main` yet. Add it here with ETH-188, and judge its master as well as its
-  guide.
+- `assess`, local stand-in generation and `repair` have automated tests only.
 - A real `solve`, SAM3 masks and generation need an NVIDIA GPU and the owner's approval.

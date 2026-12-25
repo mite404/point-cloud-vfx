@@ -20,7 +20,6 @@ async function fixture(
   const parent = evidence ?? scratch;
   await mkdir(parent, { recursive: true });
   const dir = await mkdtemp(join(parent, "solve-test-"));
-  let complete = false;
   const vista = join(dir, "vista");
   const script = join(vista, "scripts/preprocess/recon_and_seg_single.py");
   const model = join(dir, "Pi3X");
@@ -116,11 +115,10 @@ exec '${python}' "$@"
       VISTA4D_PYTHON: interpreter,
       PI3X_CHECKPOINT: join(model, "model.safetensors"),
     });
-    complete = true;
   } finally {
-    if (!evidence || !complete) await rm(dir, { recursive: true, force: true });
+    if (evidence) console.log(`Reusable Take A shot: ${dir}`);
+    else await rm(dir, { recursive: true, force: true });
   }
-  if (evidence) console.log(`Reusable Take A shot: ${dir}`);
 }
 
 async function approve(dir: string, fromShot = false, sam3 = false) {
@@ -1028,7 +1026,50 @@ test.skipIf(!process.env.COMFYUI_URL)(
   120_000,
 );
 
+// One box covers the dancer in every frame. src/solve/fixture.py puts the same box at depth 2.
+async function takeAMattes(dir: string) {
+  const drawn = Bun.spawnSync([
+    python,
+    "-c",
+    `
+import cv2, numpy as np, sys
+from pathlib import Path
+for kind in ('subject', 'sky'):
+    folder = Path(sys.argv[1]) / 'mattes' / kind
+    folder.mkdir(parents=True)
+    matte = np.zeros((1080, 1920), np.uint8)
+    if kind == 'subject':
+        matte[420:770, 790:1000] = 255
+    for i in range(73):
+        assert cv2.imwrite(str(folder / f'{i:05}.png'), matte)
+`,
+    dir,
+  ]);
+  expect(drawn.stderr.toString()).toBe("");
+  expect(drawn.exitCode).toBe(0);
+}
+
+// The verify-shot judge fails when a guide or master does not look like the plate, frame for frame.
+function judge(dir: string, result: string, plate: string, sheet: string) {
+  const judged = Bun.spawnSync(
+    [
+      python,
+      "-B",
+      ".agents/skills/verify-shot/scripts/take_a.py",
+      "judge",
+      join(dir, result),
+      join(dir, plate, "../plate.mov"),
+      join(dir, sheet),
+    ],
+    { cwd: repo, env: { ...process.env, PYTHONPATH: repo } },
+  );
+  const report = judged.stdout.toString();
+  if (judged.exitCode !== 0) throw new Error(report + judged.stderr.toString());
+  return JSON.parse(report);
+}
+
 async function finishTakeA(dir: string, env: Record<string, string>) {
+  await takeAMattes(dir);
   const config = Bun.file(join(dir, "shot.json"));
   const update = async (values: object) =>
     Bun.write(config, JSON.stringify({ ...(await config.json()), ...values }));
@@ -1036,9 +1077,8 @@ async function finishTakeA(dir: string, env: Record<string, string>) {
   if (url.hostname !== "127.0.0.1") throw new Error("Take A preview requires loopback ComfyUI.");
   const system = await fetch(new URL("/system_stats", url)).then((res) => res.json());
   await update({
-    cloud: { density: "preview", pointSpacing: 0.25 },
-    guide: { percentage: 25 },
-    standIn: { width: 480, height: 270, frameCount: 73 },
+    guide: { percentage: 40 },
+    standIn: { width: 768, height: 432, frameCount: 73 },
     repair: [
       {
         id: "rehearsal",
@@ -1053,8 +1093,8 @@ async function finishTakeA(dir: string, env: Record<string, string>) {
     ],
     finishNotes: {
       standIns: [
-        "Made-up depth and camera poses from the offline solve fixture",
-        "Hand-drawn subject mattes on frames 0, 36 and 72; other subject and all sky mattes are empty",
+        "Made-up depth: a flat set at 4 units, one box around the dancer at 2 and a measured push-in",
+        "One box matte covers the dancer in every frame; all sky mattes are empty",
         "Regional repair declined on made-up geometry",
         "Lanczos control upscale without a model",
       ],
@@ -1077,6 +1117,8 @@ async function finishTakeA(dir: string, env: Record<string, string>) {
     },
   });
   const guide = await shot(dir, env, "run", "guide");
+  const plate = guide.stages.prepare.output;
+  const judgedGuide = judge(dir, join(guide.stages.guide.output, "../frames"), plate, "guide.jpg");
   const paired = await shot(dir, env, "run", "pair");
   const pair = await Bun.file(join(dir, paired.stages.pair.output)).json();
   expect(pair).toMatchObject({ fps: 24, inputFrameCount: 73, frameCount: 73 });
@@ -1116,6 +1158,8 @@ async function finishTakeA(dir: string, env: Record<string, string>) {
     standIns: expect.arrayContaining(["Local ComfyUI generation without model inference"]),
   });
   const { finish: previousFinish, ...previous } = result.stages;
+  const master = join(previousFinish.output, "../preview-master.mov");
+  const judgedMaster = judge(dir, master, plate, "master.jpg");
   await Bun.write(join(dir, "grade.json"), '{"grain":4}\n');
   const regrade = await shot(dir, local, "run", "finish");
   const { finish: nextFinish, ...upstream } = regrade.stages;
@@ -1148,6 +1192,8 @@ async function finishTakeA(dir: string, env: Record<string, string>) {
           .map((row) => Number(row.split("\t")[0])),
         comfyui: system.system.comfyui_version,
         guide: await Bun.file(join(dir, guide.stages.guide.output)).json(),
+        judgedGuide,
+        judgedMaster,
         pair,
         neutralFinish: previousFinish.output,
         stages: restored.stages,
@@ -1161,14 +1207,13 @@ async function finishTakeA(dir: string, env: Record<string, string>) {
 test.skipIf(!takeA)(
   "Take A's pinned 73-frame conform runs through solve and imports hand-drawn mattes",
   () =>
-    fixture(
-      async (dir, env) => {
-        await approve(dir);
-        await verified(dir, env, 73, 1920, 1080);
-        const sample = Bun.spawnSync([
-          python,
-          "-c",
-          `
+    fixture(async (dir, env) => {
+      await approve(dir);
+      await verified(dir, env, 73, 1920, 1080);
+      const sample = Bun.spawnSync([
+        python,
+        "-c",
+        `
 import cv2, numpy as np, sys
 from pathlib import Path
 root = Path(sys.argv[1]) / 'mattes'
@@ -1198,44 +1243,52 @@ for kind in ('subject', 'sky'):
             cv2.fillPoly(matte, [2 * np.array(polygons[i], np.int32)], 255)
         assert cv2.imwrite(str(root / kind / f'{i:05}.png'), matte)
 `,
-          dir,
+        dir,
+      ]);
+      expect(sample.stderr.toString()).toBe("");
+      expect(sample.exitCode).toBe(0);
+      const after = await shot(dir, {}, "run", "masks");
+      const result = join(dir, after.stages.masks.output);
+      expect(await Bun.file(result).json()).toMatchObject({
+        width: 1920,
+        height: 1080,
+        frameCount: 73,
+        generation: null,
+        noSubject: Array.from({ length: 73 }, (_, i) => i).filter((i) => ![0, 36, 72].includes(i)),
+      });
+      const evidence = join(scratch, "artifacts/f006-take-a");
+      await mkdir(evidence, { recursive: true });
+      for (const frame of ["00000", "00036", "00072"]) {
+        const preview = Bun.spawnSync([
+          "ffmpeg",
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          join(dirname(result), "overlays", `${frame}.png`),
+          "-vf",
+          "crop=240:320:760:440",
+          "-frames:v",
+          "1",
+          join(evidence, `${frame}.png`),
         ]);
-        expect(sample.stderr.toString()).toBe("");
-        expect(sample.exitCode).toBe(0);
-        const after = await shot(dir, {}, "run", "masks");
-        const result = join(dir, after.stages.masks.output);
-        expect(await Bun.file(result).json()).toMatchObject({
-          width: 1920,
-          height: 1080,
-          frameCount: 73,
-          generation: null,
-          noSubject: Array.from({ length: 73 }, (_, i) => i).filter(
-            (i) => ![0, 36, 72].includes(i),
-          ),
-        });
-        if (previewEvidence) await finishTakeA(dir, env);
-        const evidence = join(scratch, "artifacts/f006-take-a");
-        await mkdir(evidence, { recursive: true });
-        for (const frame of ["00000", "00036", "00072"]) {
-          const preview = Bun.spawnSync([
-            "ffmpeg",
-            "-v",
-            "error",
-            "-y",
-            "-i",
-            join(dirname(result), "overlays", `${frame}.png`),
-            "-vf",
-            "crop=240:320:760:440",
-            "-frames:v",
-            "1",
-            join(evidence, `${frame}.png`),
-          ]);
-          expect(preview.stderr.toString()).toBe("");
-          expect(preview.exitCode).toBe(0);
-        }
+        expect(preview.stderr.toString()).toBe("");
+        expect(preview.exitCode).toBe(0);
+      }
+    }, true),
+  240_000,
+);
+
+test.skipIf(!takeA || !previewEvidence)(
+  "Take A stays recognisable from its point cloud to the preview master",
+  () =>
+    fixture(
+      async (dir, env) => {
+        await approve(dir);
+        await finishTakeA(dir, { ...env, TEST_SOLVE_MODE: "take-a" });
       },
       true,
-      previewEvidence ? resolve(previewEvidence) : undefined,
+      resolve(previewEvidence!),
     ),
-  previewEvidence ? 900_000 : 240_000,
+  1_800_000,
 );

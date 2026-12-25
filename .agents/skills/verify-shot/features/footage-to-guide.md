@@ -35,3 +35,5 @@ Preconditions: none beyond the map's.
   17.2.
 - The guide stores sRGB and the plate is BT.709. Comparing them without converting adds about 12.
 - `judge` assumes an unmoved camera. After a camera move, look at the stills instead.
+- `judge` scores the central 1280 x 720 of the plate. In a full 1920 x 1080 frame, look at the edges
+  yourself. The stand-in's flat wall lets near columns and floor drift there.

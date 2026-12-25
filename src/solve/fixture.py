@@ -9,6 +9,9 @@ from pathlib import Path
 import numpy as np
 import OpenEXR
 
+# Units per frame, measured from the windows growing 2.9% over Take A's 73 frames.
+TAKE_A_PUSH_IN = np.array([0.00017, 0.000245, 0.00157])
+
 parser = argparse.ArgumentParser()
 for option in ("video_path", "output_folder", "pi3_model_id", "recon_method", "scene_scale"):
     parser.add_argument(f"--{option}", required=True)
@@ -66,6 +69,10 @@ for index in range(n):
     if mode == "gap" and index == 1:
         continue
     depth = np.full((h, w), index + 1, dtype=np.float16)
+    if mode == "take-a":
+        # A flat set 4 units away and one box around the dancer, so the real clip stays readable.
+        depth[:] = 4 - index * TAKE_A_PUSH_IN[2]
+        depth[420 * h // 1080 : 770 * h // 1080, 790 * w // 1920 : 1000 * w // 1920] = 2
     if mode == "nan" and index == 1:
         depth[0, 0] = np.nan
     if mode == "unusable" and index == 1:
@@ -78,6 +85,9 @@ if mode == "extra":
 poses = np.repeat(np.eye(4)[None], n, axis=0)
 poses[:, 0, 3] = np.arange(n) * 0.25
 intrinsics = np.tile([w * 1.1, h * 1.2, w / 2, h / 2], (n, 1))
+if mode == "take-a":
+    poses[:, :3, 3] = np.arange(n)[:, None] * TAKE_A_PUSH_IN
+    intrinsics[:, :2] = [w * 1120 / 1920, h]
 if mode == "focal":
     intrinsics[1, 0] *= -1
 if mode == "principal":

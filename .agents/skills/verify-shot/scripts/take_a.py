@@ -4,7 +4,7 @@ Run from the repository root:
   PYTHONPATH=. uv run --locked --offline python -B .agents/skills/verify-shot/scripts/take_a.py \
     run <new-evidence-dir>
   PYTHONPATH=. uv run --locked --offline python -B .agents/skills/verify-shot/scripts/take_a.py \
-    judge <guide-frames-dir> <plate.mov> <sheet.jpg>
+    judge <guide-frames-dir | preview-master.mov> <plate.mov> <sheet.jpg>
 """
 
 import json
@@ -65,20 +65,51 @@ def plate_frames(path, size):
         video.release()
 
 
-def judge(frames, plate, sheet):
-    """Fails unless the source-camera cloud looks like the plate, frame for frame."""
-    first = cv2.imread(str(frames / "00001-colour.png"))
-    size = first.shape[1::-1]
+def judged_area(plate, size):
+    """The central 1280 x 720 of the plate, where MAX_ERROR was measured.
+
+    The stand-in set is one flat wall. Towards the edges of the full frame the real floor and near
+    columns move up to 90 pixels further than that wall, which says nothing about the runner.
+    """
+    video = cv2.VideoCapture(str(plate))
+    full = [video.get(key) for key in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT)]
+    video.release()
+    x, y = (
+        max(0, round(side * (1 - kept / whole) / 2))
+        for side, kept, whole in zip(size, (WIDTH, HEIGHT), full, strict=True)
+    )
+    return np.s_[y : size[1] - y, x : size[0] - x]
+
+
+def guide_frames(folder):
+    """Maps each sampled index to the guide's picture and the pixels its points cover."""
+    return {
+        i: (
+            cv2.imread(str(folder / f"{i + 1:05}-colour.png")),
+            cv2.imread(str(folder / f"{i + 1:05}-coverage.png"), cv2.IMREAD_GRAYSCALE) > 127,
+        )
+        for i in SAMPLES
+    }
+
+
+def judge(result, plate, sheet):
+    """Fails unless the source-camera guide or neutral master looks like the plate."""
+    if result.is_dir():
+        pictures = guide_frames(result)
+    else:
+        master = plate_frames(result, (768, 432))
+        pictures = {i: (p, np.full(p.shape[:2], True)) for i, p in enumerate(master)}
+    size = pictures[0][0].shape[1::-1]
+    area = judged_area(plate, size)
     source = list(plate_frames(plate, size))
     errors, late, rows = [], [], []
     for i in SAMPLES:
-        cloud = cv2.imread(str(frames / f"{i + 1:05}-colour.png"))
-        covered = cv2.imread(str(frames / f"{i + 1:05}-coverage.png"), cv2.IMREAD_GRAYSCALE) > 127
+        cloud, covered = pictures[i]
 
         def error(index, cloud=cloud, covered=covered):
             # A small blur compares the picture, not the gaps between points.
             pair = [cv2.GaussianBlur(p, (0, 0), 2).astype(float) for p in (cloud, source[index])]
-            return float(np.abs(pair[0] - pair[1])[covered].mean())
+            return float(np.abs(pair[0] - pair[1])[area][covered[area]].mean())
 
         errors.append(round(error(i), 1))
         near = [j for j in (i - 9, i, i + 9) if 0 <= j < len(source)]
@@ -86,10 +117,10 @@ def judge(frames, plate, sheet):
             late.append(i)
         rows.append(np.hstack([source[i], cloud]))
     cv2.imwrite(str(sheet), np.vstack(rows), [cv2.IMWRITE_JPEG_QUALITY, 90])
-    result = dict(meanError=errors, limit=MAX_ERROR, wrongFrame=late, sheet=str(sheet))
-    print(json.dumps(result), flush=True)
+    report = dict(meanError=errors, limit=MAX_ERROR, wrongFrame=late, sheet=str(sheet))
+    print(json.dumps(report), flush=True)
     if late or max(errors) > MAX_ERROR:
-        raise SystemExit("FAIL: the point cloud does not look like the plate. Open the sheet.")
+        raise SystemExit("FAIL: the picture does not look like the plate. Open the sheet.")
 
 
 def run(evidence):
@@ -120,7 +151,7 @@ if __name__ == "__main__":
     match sys.argv[1:]:
         case ["run", evidence]:
             run(Path(evidence).resolve())
-        case ["judge", frames, plate, sheet]:
-            judge(Path(frames), Path(plate), Path(sheet))
+        case ["judge", result, plate, sheet]:
+            judge(Path(result), Path(plate), Path(sheet))
         case _:
             raise SystemExit(__doc__)
