@@ -12,10 +12,10 @@ def check():
     cv2.putText(plate, "E", (17, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (240, 240, 240), 1)
     lens = np.array([40, 40, width / 2, height / 2])
     rays = [-width / 80, width / 80, -height / 80, height / 80]
-    depth = np.full((height, width), 4.0)
-    coverage = np.full((height, width), 255, dtype=np.uint8)
+    centres = np.zeros((height, width, 3))
+    centres[..., 2] = 4
     # Solve at half resolution; this foreground object appears only in the source camera.
-    source_depth = np.full((height // 2, width // 2), 4.0)
+    source_depth = np.full((height // 2, width // 2), 4.0, dtype=np.float16)
     for offset in (0, 3, 7):
         expected = plate[y, (x + offset).clip(0, width - 1)]
         source_x = x + offset
@@ -26,8 +26,8 @@ def check():
         damaged[matte != 0] = [10, 20, 30]
         source_depth[:] = 4
         if offset == 3:
-            source_depth[4:7, 10:12] = 2
-        hidden = (source_depth[y // 2, ((x + offset) // 2).clip(0, width // 2 - 1)] == 2) & (
+            source_depth[4:7, 10:12] = 3.95
+        hidden = (source_depth[y // 2, ((x + offset) // 2).clip(0, width // 2 - 1)] < 4) & (
             matte != 0
         )
         # Blender local Y points up and -Z forward; the source solve uses Y down and +Z forward.
@@ -42,8 +42,7 @@ def check():
             source_depth,
             np.diag([2, 2, 1]),
             lens,
-            depth,
-            coverage,
+            centres,
             rays,
             transform,
             (0, 0, width, height),

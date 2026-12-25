@@ -36,6 +36,14 @@ def split(path, layer, hole_colour, prefix=None):
                 raise OSError(f"Could not write {suffix} PNG")
         with OpenEXR.File({}, {"Z": depth}) as image:
             image.write(f"{prefix}-depth.exr")
+        native = covered & (channels[f"{layer}.F016Reflection.X"] == 0)
+        centres = {}
+        for axis, colour in zip("XYZ", "RGB", strict=True):
+            centre = np.full_like(alpha, np.nan)
+            centre[native] = channels[f"{layer}.F016PointCentre.{colour}"][native] / alpha[native]
+            centres[axis] = centre
+        with OpenEXR.File({}, centres) as image:
+            image.write(f"{prefix}-repair.exr")
     return dict(
         holeShare=float((~covered).mean()), softEdgeShare=float((covered & (alpha < 0.999)).mean())
     )

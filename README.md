@@ -154,8 +154,8 @@ account for attempts.
 ## Repair a marked region
 
 Use a verified generation made from the shot's own guide (leave `standIn.guide` unset). It must
-have one native frame for each conformed plate frame. If your guide predates per-frame camera
-records, refresh its approval and rebuild the guide and generation before repair. Repair never
+have one native frame for each conformed plate frame. If your guide predates the repair EXR pass,
+refresh its approval and rebuild the guide and generation before repair. Repair never
 submits a generation or downloads a model.
 
 Add a `repair` array to `shot.json`. Each entry names a defect, its likely pipeline stage, its
@@ -181,8 +181,10 @@ inclusive zero-based plate range, and the shot-relative folder that holds its ma
 Save one 8-bit grayscale PNG at native canvas size for each accepted frame (`00012.png` through
 `00014.png` above). Use 255 inside the defect and 0 outside. Accepted mattes cannot overlap.
 `feather` is the inward blend width in native pixels; `0` uses a hard edge. Pixels in padding,
-without guide depth, outside the source view, or without matching plate depth stay untouched.
-Visibility requires every bilinear colour tap to agree with the projected depth within 3%.
+without a point centre, outside the source view, or without matching plate depth stay untouched.
+Repair projects against the cloud point centre instead of the front of its rendered sphere.
+Every bilinear colour tap must match that depth at the solve's half-float precision. Reflected
+samples have no confirmed plate correspondence and stay untouched even when their depth matches.
 Repair uses perspective working cameras and routes other camera types to a new camera.
 
 Run `bun run shot run shots/take-a repair`. Find the new zero-based PNG sequence in `frames/` beside

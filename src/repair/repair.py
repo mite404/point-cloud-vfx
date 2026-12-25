@@ -12,7 +12,6 @@ from src.conform.plate import decoded_pictures
 from src.scene.inputs import world_from_solve
 from src.solve.validate import cameras, read_depth
 
-DEPTH_TOLERANCE = 0.03
 ROUTES = dict(noGuideDepth="new mask", outsidePlate="new camera", depthMismatch="paid repair")
 
 
@@ -27,26 +26,27 @@ def plate_taps(xy, z, plate, depth, solve_to_plate):
     fraction = xy - lo
     colour = np.zeros((len(z), 3))
     visible = inside.copy()
+    # The solve stores half-float Z. A distinguishable foreground tap is never a match.
+    with np.errstate(over="ignore"):
+        stored_z = z.astype(depth.dtype)
     for i, j in ((0, 0), (1, 0), (0, 1), (1, 1)):
         px, py = (hi if i else lo)[:, 0], (hi if j else lo)[:, 1]
         u = np.floor((px + 0.5 - solve_to_plate[0, 2]) / solve_to_plate[0, 0]).astype(int)
         v = np.floor((py + 0.5 - solve_to_plate[1, 2]) / solve_to_plate[1, 1]).astype(int)
         known = (u >= 0) & (v >= 0) & (u < depth.shape[1]) & (v < depth.shape[0])
         reference = depth[v.clip(0, depth.shape[0] - 1), u.clip(0, depth.shape[1] - 1)]
-        visible &= known & (reference > 0) & (np.abs(reference - z) <= DEPTH_TOLERANCE * z)
+        visible &= known & (reference > 0) & np.isfinite(reference) & (reference == stored_z)
         wx, wy = fraction[:, 0], fraction[:, 1]
         weight = (wx if i else 1 - wx) * (wy if j else 1 - wy)
         colour += plate[py, px] * weight[:, None]
     return inside, visible, colour
 
 
-def blend(
-    image, matte, feather, plate, source_depth, pixel, lens, depth, coverage, rays, pose, fit
-):
+def blend(image, matte, feather, plate, source_depth, pixel, lens, centres, rays, pose, fit):
     counts = dict(repaired=0, **dict.fromkeys(ROUTES, 0))
     x0, y0, width, height = fit
     left, right, bottom, top = rays
-    guide_height, guide_width = depth.shape
+    guide_height, guide_width = centres.shape[:2]
     weights = None
     if feather:
         distance = cv2.distanceTransform(np.pad(matte, 1), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
@@ -59,19 +59,23 @@ def blend(
         content = (u >= 0) & (v >= 0) & (u < 1) & (v < 1)
         gx = (u * guide_width).astype(int).clip(0, guide_width - 1)
         gy = (v * guide_height).astype(int).clip(0, guide_height - 1)
-        z = depth[gy, gx]
-        keep = content & (coverage[gy, gx] != 0) & np.isfinite(z) & (z > 0)
+        z = centres[gy, gx, 2]
+        keep = content & np.isfinite(z) & (z > 0)
         counts["noGuideDepth"] += int((~keep).sum())
         x, y, u, v, z = (a[keep] for a in (x, y, u, v, z))
         local = np.column_stack(
             (left + u * (right - left), top - v * (top - bottom), -np.ones(len(z)))
         )
-        source = (local * z[:, None]) @ pose[:3, :3].T + pose[:3, 3]
-        in_front = np.isfinite(source).all(axis=1) & (source[:, 2] > 0)
+        # Intersect each working ray with the source-camera Z plane through the point centre.
+        # Sampling the ray rather than the centre preserves plate detail across a point splat.
+        direction = local @ pose[:3, :3].T
+        with np.errstate(divide="ignore", invalid="ignore"):
+            distance = (z - pose[2, 3]) / direction[:, 2]
+        in_front = np.isfinite(distance) & (distance > 0)
         counts["outsidePlate"] += int((~in_front).sum())
-        x, y, source = x[in_front], y[in_front], source[in_front]
-        z = source[:, 2]
-        xy = source[:, :2] / z[:, None] * lens[:2] + lens[2:] - 0.5
+        x, y, z = x[in_front], y[in_front], z[in_front]
+        source = direction[in_front, :2] * distance[in_front, None] + pose[:2, 3]
+        xy = source / z[:, None] * lens[:2] + lens[2:] - 0.5
         inside, visible, colour = plate_taps(xy, z, plate, source_depth, pixel)
         counts["outsidePlate"] += int((~inside).sum())
         counts["depthMismatch"] += int((inside & ~visible).sum())
@@ -103,11 +107,11 @@ def repair_frame(
     path = root.parent / "frames" / f"{frame:05}.png"
     image = pixels(path, canvas, (3, 4))
     if camera is not None:
-        with OpenEXR.File(f"{prefix}-depth.exr") as exr:
-            depth = exr.channels()["Z"].pixels
-        if depth.shape != guide:
-            raise ValueError("Guide depth dimensions do not match the guide clip")
-        coverage = pixels(f"{prefix}-coverage.png", guide)
+        with OpenEXR.File(f"{prefix}-repair.exr", separate_channels=True) as exr:
+            world = np.stack([exr.channels()[key].pixels for key in "XYZ"], axis=-1)
+        if world.shape[:2] != guide:
+            raise ValueError("Repair pass dimensions do not match the guide clip")
+        centres = world @ solve_from_world[:3, :3].T + solve_from_world[:3, 3]
         pose = solve_from_world @ np.asarray(camera["worldFromCamera"])
     claimed = np.zeros(canvas, dtype=bool)
     reports = []
@@ -134,8 +138,7 @@ def repair_frame(
                 source_depth,
                 pixel,
                 lens,
-                depth,
-                coverage,
+                centres,
                 camera["rays"],
                 pose,
                 fit,
@@ -197,11 +200,7 @@ if __name__ == "__main__":
     try:
         plan = json.loads((root / "plan.json").read_text())
         print(
-            json.dumps(
-                dict(
-                    routes=ROUTES, relativeDepthTolerance=DEPTH_TOLERANCE, frames=repair(root, plan)
-                )
-            )
+            json.dumps(dict(routes=ROUTES, depthMatch="solve precision", frames=repair(root, plan)))
         )
     except (OSError, ValueError, RuntimeError) as error:
         print(json.dumps(dict(error=str(error))))

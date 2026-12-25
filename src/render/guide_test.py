@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 import OpenEXR
 
+from src.repair.repair import blend
 from src.scene.reshoot_test import open_working_copy, refused, write_manifest
 from src.scene.scene_test import ba, inputs, seed, shot
 
@@ -39,6 +40,7 @@ for (const obj of [set, subject]) {
     group.interface.items_tree.get(key).identifier];
   value('Density').value = 'Preview';
   value('Radius').value = 0.16;
+  if (obj === set && params.mirror) value('Mirror Enabled').value = true;
   obj.update_tag();
 }
 function patch(mesh, i, co, rgb) {
@@ -67,7 +69,7 @@ def approve(root):
     return key
 
 
-def edit(root, scene, offset=0, control=False, *, subject_z=0, width=None):
+def edit(root, scene, offset=0, control=False, *, subject_z=0, width=None, mirror=False):
     shutil.copyfile(scene.with_name("plate.mov"), root / "plate.mov")
     session = str(uuid.uuid4())
     try:
@@ -77,7 +79,12 @@ def edit(root, scene, offset=0, control=False, *, subject_z=0, width=None):
             "script.run",
             code=EDIT,
             params=dict(
-                offset=offset, chart=CHART, subjectZ=subject_z, step=SUBJECT_STEP, width=width
+                offset=offset,
+                chart=CHART,
+                subjectZ=subject_z,
+                step=SUBJECT_STEP,
+                width=width,
+                mirror=mirror,
             ),
             post=dict(save=str(root / "new-camera.blend")),
         )
@@ -109,6 +116,11 @@ def read(path):
     return cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
 
 
+def point_centres(directory, frame):
+    with OpenEXR.File(str(directory / f"{frame:05}-repair.exr"), separate_channels=True) as image:
+        return np.stack([image.channels()[key].pixels for key in "XYZ"], axis=-1)
+
+
 def check_passes(directory, size, count, offset=0, *, subject_z=0, fy_over_fx=1):
     height, width = size
     for frame in range(1, count + 1):
@@ -137,6 +149,8 @@ def check_passes(directory, size, count, offset=0, *, subject_z=0, fy_over_fx=1)
         )
         # The outer sphere distinguishes camera-space Z from distance along the ray.
         np.testing.assert_allclose(z[y[2], x[2]], 6 - 0.16, atol=0.05)
+        centres = point_centres(directory, frame)
+        np.testing.assert_allclose(centres[y[0], x[0]], [-0.48, 2, 0], atol=1e-5)
         np.testing.assert_allclose(rgb[y, x].astype(int), CHART, atol=2)
         np.testing.assert_allclose(z[y, x], [2 - 0.16, 4 - 0.16, 6 - 0.16], atol=0.2)
         np.testing.assert_array_equal(matte[y, x], [0, 255, 0])
@@ -211,6 +225,38 @@ def check(root):
     check_passes(moved.parent / "frames", (48, 48), count, offset=0.08)
     with patch.dict(os.environ, COMFYUI_URL="http://127.0.0.1:1"):
         check_repair(root, moved.parent, count)
+
+    edit(root, scene, mirror=True)
+    approve(root)
+    mirrored = root / shot(root, "run", "guide")["stages"]["guide"]["output"]
+    directory = mirrored.parent / "frames"
+    rgb = read(directory / "00001-colour.png")[24, [12, 35], ::-1]
+    # The duplicate's lettering wins over the differently coloured point behind it.
+    np.testing.assert_allclose(rgb, [CHART[0], CHART[0]], atol=2)
+    centres = point_centres(directory, 1)
+    np.testing.assert_allclose(centres[24, 12], [-0.48, 2, 0], atol=1e-5)
+    # Both plate taps have Z=2, but only the left tap belongs to the original lettering.
+    plate = np.empty((48, 48, 3), dtype=np.uint8)
+    plate[:, :24] = [180, 92, 25]
+    plate[:, 24:] = [45, 177, 88]
+    native = np.zeros_like(plate)
+    matte = np.zeros((48, 48), dtype=np.uint8)
+    matte[24, [12, 35]] = 255
+    blend(
+        native,
+        matte,
+        0,
+        plate,
+        np.full((48, 48), 2, dtype=np.float16),
+        np.eye(3),
+        np.array([48, 48, 24, 24]),
+        centres[..., [0, 2, 1]],
+        [-0.5, 0.5, -0.5, 0.5],
+        np.diag([1, -1, -1, 1]),
+        (0, 0, 48, 48),
+    )
+    np.testing.assert_array_equal(native[24, 12], plate[24, 12])
+    np.testing.assert_array_equal(native[24, 35], [0, 0, 0])
 
 
 def check_repair(root, guide, count):

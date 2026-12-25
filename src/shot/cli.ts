@@ -251,7 +251,7 @@ const masksVersion = 1;
 const cloudVersion = 1;
 const sceneVersion = 9;
 const coverageVersion = 3;
-const guideVersion = 3;
+const guideVersion = 4;
 const pairVersion = 3;
 const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.json`;
 const generationFrame = (frame: number) => `frames/${String(frame).padStart(5, "0")}.png`;
@@ -1876,7 +1876,7 @@ async function writeRepairOutput(
   const geometry = new Set(
     [...frames].flatMap((frame) =>
       frameFiles(frame + 1)
-        .filter((name) => /-(depth\.exr|coverage\.png|camera\.json)$/.test(name))
+        .filter((name) => /-(repair\.exr|camera\.json)$/.test(name))
         .map((name) => `frames/${name}`),
     ),
   );
