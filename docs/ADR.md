@@ -128,4 +128,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: Both output sequences use the same unpadded input and retain the plate indexes.
 - Status: Implemented with a Lanczos control. Production model selection is still open.
 
+## Pin checkpoints by digest and retain finishing prompts
+
+- Decision: Submit a digest-named checkpoint and retain the exact request for each upscale batch.
+- Why: ComfyUI caches loaders by name, and prompt history may disappear before a shot is reopened.
+- Consequence: Only upscale reruns when weights change. The workflow can move with the shot.
+- Status: Implemented for local finishing. Checkpoint snapshots stay in the local model directory.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

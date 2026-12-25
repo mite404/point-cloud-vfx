@@ -18,6 +18,7 @@
     "format:check": "prettier --check \"{src,scripts}/**/*.ts\" \"*.yml\" \".github/**/*.yml\" && uv run ruff format --check",
     "fallow": "fallow --ci",
     "test": "bun test src",
+    "test:upscale": "bash scripts/verify-upscale.sh",
     "check": "bun run format:check && bun run lint && bun run typecheck && bun run fallow && CI=true bun run test"
   },
   "dependencies": {

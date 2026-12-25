@@ -69,3 +69,55 @@ export function upscaleGraph(
   }
   return graph;
 }
+
+/** Converts a finishing prompt to the editable ComfyUI workflow format. */
+export function upscaleWorkflow(graph: Graph, schemas: NodeSchemas) {
+  const ids = new Map(Object.keys(graph).map((name, index) => [name, index + 1]));
+  const links: [number, number, number, number, number, string][] = [];
+  const nodes = Object.entries(graph).map(([name, node], index) => {
+    const id = ids.get(name)!;
+    const schema = schemas[node.class_type]!;
+    const fields = { ...schema.input.required, ...schema.input.optional };
+    const inputs = [];
+    const widgets_values = [];
+    for (const [input, field] of Object.entries(fields)) {
+      const value = node.inputs[input];
+      if (Array.isArray(value)) {
+        const [origin, slot] = value as [string, number];
+        const type = String(field[0]);
+        const link = links.length + 1;
+        links.push([link, ids.get(origin)!, slot, id, inputs.length, type]);
+        inputs.push({ name: input, type, link });
+      } else if (value !== undefined) widgets_values.push(value);
+    }
+    return {
+      id,
+      type: node.class_type,
+      order: index,
+      mode: 0,
+      flags: {},
+      pos: [40 + (index % 5) * 350, 40 + Math.floor(index / 5) * 300],
+      size: [310, 230],
+      inputs,
+      widgets_values,
+      properties: { "Node name for S&R": node.class_type },
+      outputs: (schema.output ?? []).map((type, slot_index) => ({
+        name: type,
+        type,
+        slot_index,
+        links: [] as number[],
+      })),
+    };
+  });
+  for (const [link, origin, slot] of links) nodes[origin - 1]!.outputs[slot]!.links.push(link);
+  return {
+    version: 0.4,
+    last_node_id: nodes.length,
+    last_link_id: links.length,
+    nodes,
+    links,
+    groups: [],
+    config: {},
+    extra: {},
+  };
+}

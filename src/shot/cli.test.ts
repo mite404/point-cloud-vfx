@@ -511,9 +511,9 @@ async function upscaleFixture(
       "-f",
       "lavfi",
       "-i",
-      `color=black:s=${width}x${height}`,
+      `color=black:s=${width}x${height}:r=24`,
       "-frames:v",
-      "1",
+      String(count),
       "-threads",
       "1",
       plate,
@@ -679,22 +679,64 @@ test("upscale refuses a missing model before uploading or queueing", () =>
     expect(posts).toEqual([]);
   }));
 
+test.each(["missing final frame", "wrong pair dimensions", "wrong pair count"])(
+  "upscale refuses %s before contacting ComfyUI",
+  (scenario) =>
+    withShot(async (dir) => {
+      const hasPair = scenario !== "missing final frame";
+      await upscaleFixture(dir, hasPair ? 120 : 96, hasPair ? 120 : 64, 3, hasPair);
+      const path = join(dir, "shot.json");
+      const manifest = await Bun.file(path).json();
+      manifest.conform = { startSeconds: 0, frameCount: 3 };
+      await Bun.write(path, JSON.stringify(manifest));
+      await shot(dir, "run", "prepare");
+      if (hasPair) {
+        const pairPath = join(dir, "pair.json");
+        const pair = await Bun.file(pairPath).json();
+        if (scenario === "wrong pair dimensions") pair.plate.width = 240;
+        else pair.inputFrameCount = 2;
+        await Bun.write(pairPath, JSON.stringify(pair));
+      } else await rm(join(dir, "approved/00002.png"));
+      let calls = 0;
+      using server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          calls++;
+          return Response.json({});
+        },
+      });
+      await expect(localShot(dir, server.url.href, "run", "upscale")).rejects.toThrow(
+        hasPair ? /pair.*do(?:es)? not match.*plate/i : /expected 3.*frames/i,
+      );
+      expect(calls).toBe(0);
+    }),
+  30_000,
+);
+
 test.skipIf(!Bun.env.COMFYUI_URL || !Bun.env.COMFYUI_PYTHON || !Bun.env.COMFYUI_UPSCALE_MODELS)(
-  "upscale changes a real ESRGAN model without a generation prompt",
+  "upscale replaces a real ESRGAN checkpoint in place and retries only an invalid batch",
   () =>
     withShot(async (dir) => {
       await upscaleFixture(dir, 96, 64, 2);
       const names = [1, 2].map(() => `f017-test-${crypto.randomUUID()}.safetensors`);
       const paths = names.map((name) => join(Bun.env.COMFYUI_UPSCALE_MODELS!, name));
-      const prompts: { class_type: string }[][] = [];
+      const prompts: {
+        client_id: string;
+        prompt: Record<string, { class_type: string; inputs: Record<string, unknown> }>;
+      }[] = [];
+      const pinned: string[] = [];
+      let spoilAtView = 0;
       using server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
         async fetch(request) {
           const path = new URL(request.url);
           if (request.method === "POST" && path.pathname === "/prompt") {
-            const { prompt } = await request.clone().json();
-            prompts.push(Object.values(prompt));
+            prompts.push(await request.clone().json());
+          }
+          if (path.pathname === "/view" && --spoilAtView === 0) {
+            return new Response("not a PNG");
           }
           return fetch(new URL(path.pathname + path.search, Bun.env.COMFYUI_URL!), {
             method: request.method,
@@ -713,7 +755,7 @@ test.skipIf(!Bun.env.COMFYUI_URL || !Bun.env.COMFYUI_PYTHON || !Bun.env.COMFYUI_
 from safetensors.torch import save_file
 from spandrel.architectures.ESRGAN.__arch.RRDB import RRDBNet
 for seed, path in enumerate(sys.argv[1:]):
-    torch.manual_seed(seed)
+    torch.manual_seed(int.from_bytes(path.encode()[-29:-16], 'little') % (2**32) + seed)
     save_file(RRDBNet(num_filters=16, num_blocks=1, scale=2).state_dict(), path)
 `,
             ...paths,
@@ -724,13 +766,41 @@ for seed, path in enumerate(sys.argv[1:]):
         const controls = [];
         const results = [];
         const generationHashes = [];
-        for (const model of names) {
+        const hashes = await Promise.all(
+          paths.map(async (model) =>
+            new Bun.CryptoHasher("sha256").update(await Bun.file(model).bytes()).digest("hex"),
+          ),
+        );
+        pinned.push(
+          ...hashes.map((sha) =>
+            join(Bun.env.COMFYUI_UPSCALE_MODELS!, `shot-upscale-${sha}.safetensors`),
+          ),
+        );
+        for (const sha256 of hashes) {
           const manifest = await Bun.file(path).json();
-          manifest.upscale.model = model;
+          manifest.upscale.model = names[0];
           await Bun.write(path, JSON.stringify(manifest));
           const { stages } = await localShot(dir, String(server.url), "run", "upscale");
           generationHashes.push(stages.generation.inputHash);
           const output = join(dir, stages.upscale.output, "..");
+          expect(await Bun.file(join(output, "result.json")).json()).toMatchObject({
+            model: names[0],
+            modelSha256: sha256,
+          });
+          const exported = await Bun.file(join(output, "prompts/00000.json")).json();
+          expect(exported.request).toEqual(prompts.at(-1));
+          expect(exported.uploads.map(({ path }: { path: string }) => path)).toEqual([
+            "approved/00000.png",
+            "approved/00001.png",
+          ]);
+          const workflow = await Bun.file(join(output, "workflow.json")).json();
+          expect(workflow.version).toBe(0.4);
+          expect(workflow.nodes.map(({ type }: { type: string }) => type).sort()).toEqual(
+            Object.values(exported.request.prompt)
+              .map((node) => (node as { class_type: string }).class_type)
+              .sort(),
+          );
+          expect(workflow.links.length).toBeGreaterThan(4);
           expect((await readdir(join(output, "frames"))).sort()).toEqual([
             "00000.png",
             "00001.png",
@@ -755,10 +825,11 @@ for seed, path in enumerate(sys.argv[1:]):
             );
           controls.push(await pixels("control"));
           results.push(await pixels("frames"));
+          if (sha256 === hashes[0]) await rename(paths[1]!, paths[0]!);
         }
         expect(prompts).toHaveLength(2);
-        for (const graph of prompts) {
-          const classes = new Set(graph.map((node) => node.class_type));
+        for (const { prompt } of prompts) {
+          const classes = new Set(Object.values(prompt).map((node) => node.class_type));
           expect([...classes].sort()).toEqual([
             "ImageBatch",
             "ImageScale",
@@ -772,8 +843,32 @@ for seed, path in enumerate(sys.argv[1:]):
         expect(controls[1]).toEqual(controls[0]);
         expect(results[1]).not.toEqual(results[0]);
         expect(results[0]).toHaveLength(96 * 64 * 3);
+        const status = await localShot(dir, String(server.url), "status");
+        await Bun.write(join(dir, status.stages.upscale.output, "../workflow.json"), "{}");
+        expect((await localShot(dir, String(server.url), "status")).stages.upscale.state).toBe(
+          "stale",
+        );
+        const manifest = await Bun.file(path).json();
+        delete manifest.upscale.model;
+        await Bun.write(path, JSON.stringify(manifest));
+        const frame = Bun.file(join(dir, "approved/00001.png"));
+        for (const i of [2, 3, 4]) await Bun.write(join(dir, `approved/0000${i}.png`), frame);
+        spoilAtView = 5;
+        await expect(localShot(dir, String(server.url), "run", "upscale")).rejects.toThrow(
+          /invalid.*resume/i,
+        );
+        const failed = await localShot(dir, String(server.url), "status");
+        const attempt = failed.attempts.at(-1);
+        expect(attempt.state).toBe("invalid-output");
+        expect(
+          await Bun.file(join(dir, `.shot/upscale-failure-${attempt.id}.json`)).json(),
+        ).toMatchObject({ promptId: attempt.promptId, reason: expect.stringContaining("PNG") });
+        const resumed = await localShot(dir, String(server.url), "resume");
+        expect(resumed.stages.upscale.state).toBe("verified");
+        expect(resumed.stages.generation.state).toBe("pending");
+        expect(prompts).toHaveLength(5);
       } finally {
-        await Promise.all(paths.map((model) => rm(model, { force: true })));
+        await Promise.all([...paths, ...pinned].map((model) => rm(model, { force: true })));
       }
     }),
   120_000,

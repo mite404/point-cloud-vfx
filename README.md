@@ -161,8 +161,10 @@ removes the recorded bars before enlargement and drops any holds added at the en
 no pair, it fits the whole image to the plate, padding if needed to keep its shape.
 
 Set `upscale.model` to a filename already listed by the local ComfyUI `UpscaleModelLoader`, for
-example `approved_2x.safetensors`. Omit it for a Lanczos-only run. Use a new filename for updated
-weights so the stage can tell the models apart. The runner does not install or download weights.
+example `approved_2x.safetensors`. Set `COMFYUI_UPSCALE_MODELS` to the writable model directory on
+that same machine. The runner hashes the selected file and keeps a digest-named local copy so
+ComfyUI cannot reuse a cached model after replacement under the same filename. Omit the model for
+a Lanczos-only run. The runner does not download weights.
 
 ```sh
 bun run shot run shots/take-a upscale
@@ -172,14 +174,20 @@ The stage runs batches of up to four frames on loopback ComfyUI (`COMFYUI_URL`, 
 `http://127.0.0.1:8188`). The published folder contains lossless PNGs at the plate's size under
 `control/` (Lanczos) and, if a model was selected, `frames/` (model). Both use the same plate
 indexes. Use `resume` after a disconnect to collect the same recorded prompts. Changing
-`upscale.model` only invalidates this stage. It never queues generation.
+the model only invalidates this stage. If ComfyUI returns invalid frames, `resume` retries that
+batch and retains a failure report in `.shot/`. Neither action queues generation.
+
+Open `workflow.json` in ComfyUI to edit the first finishing batch. `prompts/` records every exact
+API request by the batch's first plate index, with the uploaded filenames, original paths and
+input hashes. To replay on another instance, copy the frames to its input directory under those
+uploaded names and install the same checkpoint bytes under the name recorded in `result.json`.
 
 To test the real model graph without production weights, set `COMFYUI_PYTHON` to the Python from the
 ComfyUI environment and `COMFYUI_UPSCALE_MODELS` to its `models/upscale_models` directory. The test
 creates and removes two small random ESRGAN networks there.
 
 ```sh
-COMFYUI_URL=http://127.0.0.1:8188 bun test src/shot/cli.test.ts -t 'upscale '
+COMFYUI_URL=http://127.0.0.1:8188 bun run test:upscale
 ```
 
 ## Run a stand-in on local ComfyUI
