@@ -80,6 +80,7 @@ def refused(root, reason, stage="guide"):
     reply = subprocess.run(
         ["bun", "src/shot/cli.ts", "run", str(root), stage],
         capture_output=True,
+        env=os.environ | {"COMFYUI_URL": "http://127.0.0.1:1"},
         text=True,
         check=False,
     )
@@ -159,7 +160,9 @@ def check_repair(root, session):
     inputs(root, 160, 90, 3, False, False, markers=True)
     first = shot(root, "run", "coverage")["stages"]
     write_manifest(
-        root, sceneApproval=dict(inputHash=first["guide"]["inputHash"], approvedBy="test")
+        root,
+        sceneApproval=dict(inputHash=first["guide"]["inputHash"], approvedBy="test"),
+        standIn=dict(width=160, height=90, frameCount=3),
     )
     refused(root, "Spend approval required.", "generation")
     old = shot(root, "plan", "guide")["stages"]["guide"]
