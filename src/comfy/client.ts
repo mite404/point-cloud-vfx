@@ -21,15 +21,30 @@ const promptReply = z.object({
   prompt_id: z.string().regex(/^[\w-]+$/),
   node_errors: z.record(z.string(), z.never()),
 });
+const rejection = z.object({ error: z.object({ message: z.string().min(1) }) });
+const promptIdentity = z
+  .tuple([z.number(), z.string(), z.unknown(), z.object({ client_id: z.string() })])
+  .rest(z.unknown());
+const queueReply = z.object({
+  queue_running: z.array(z.array(z.unknown())),
+  queue_pending: z.array(z.array(z.unknown())),
+});
+const history = z.record(z.string(), z.unknown());
 const historyEntry = z.object({
-  status: z.object({ status_str: z.string(), completed: z.boolean() }),
+  status: z.object({
+    status_str: z.string(),
+    completed: z.boolean(),
+    messages: z.array(z.unknown()).optional(),
+  }),
   outputs: z.record(z.string(), z.unknown()),
 });
-const saveOutput = z.object({
-  images: z.tuple([
-    z.object({ filename: z.string(), subfolder: z.literal(""), type: z.literal("output") }),
-  ]),
+const savedImage = z.object({
+  filename: z.string(),
+  subfolder: z.literal(""),
+  type: z.literal("output"),
 });
+const saveOutput = z.object({ images: z.tuple([savedImage]) });
+const savedFrames = z.object({ images: z.array(savedImage) });
 
 export type NodeSchemas = z.infer<typeof objectInfo>;
 export type Graph = Record<
@@ -164,34 +179,48 @@ export function graphIssues(nodes: NodeSchemas, graph: Graph) {
   return [...issues].sort();
 }
 
-async function readProbePng(response: Response) {
+async function readPng(response: Response, width: number, height: number, limit: number) {
   const reader = response.body?.getReader();
   if (!reader) throw new Error("ComfyUI /view returned no image body.");
-  const png = Buffer.alloc(maxPngBytes);
-  let offset = 0;
+  const chunks = [];
+  let size = 0;
   try {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (offset + value.length > png.length) {
-        throw new Error(`ComfyUI /view exceeds the ${maxPngBytes}-byte limit.`);
+      size += value.length;
+      if (size > limit) {
+        throw new Error(`ComfyUI /view exceeds the ${limit}-byte limit.`);
       }
-      png.set(value, offset);
-      offset += value.length;
+      chunks.push(value);
     }
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+  const png = Buffer.concat(chunks, size);
   if (
-    offset < 33 ||
+    size < 33 ||
     !png.subarray(0, pngHeader.length).equals(pngHeader) ||
-    png.readUInt32BE(16) !== 2 ||
-    png.readUInt32BE(20) !== 2
+    png.readUInt32BE(16) !== width ||
+    png.readUInt32BE(20) !== height
   ) {
-    throw new Error("ComfyUI /view must be a 2 × 2 PNG.");
+    throw new Error(`ComfyUI /view must be a ${width} × ${height} PNG.`);
   }
-  return new Blob([png.subarray(0, offset)]);
+  return png;
+}
+
+function assertIdentity(item: unknown, promptId: string, clientId: string) {
+  const identity = promptIdentity.safeParse(item);
+  if (!identity.success || identity.data[1] !== promptId || identity.data[3].client_id !== clientId)
+    throw new Error(`ComfyUI prompt identity does not match job ${clientId}.`);
+}
+
+function executionFailure(messages: unknown[] | undefined) {
+  const events = z.array(z.tuple([z.string(), z.unknown()])).safeParse(messages);
+  const event = events.data?.find(([name]) => name === "execution_error");
+  const detail = z.object({ exception_message: z.string() }).safeParse(event?.[1]);
+  return detail.data?.exception_message.slice(0, 500) || "ComfyUI execution failed.";
 }
 
 /**
@@ -215,15 +244,28 @@ export function comfyClient(address: string) {
   const base = parsed;
   if (base.hostname === "localhost") base.hostname = "127.0.0.1";
 
-  async function request(path: string, init: RequestInit = {}) {
+  async function request(path: string, init: RequestInit = {}, allowRejected = false) {
     const response = await fetch(new URL(path, base), {
       signal: AbortSignal.timeout(5000),
       ...init,
       redirect: "error",
       proxy: "",
     });
-    if (!response.ok) throw new Error(`${path} returned HTTP ${response.status}.`);
+    if (!response.ok && !(allowRejected && response.status === 400))
+      throw new Error(`${path} returned HTTP ${response.status}.`);
     return response;
+  }
+
+  function post(path: string, body: unknown, allowRejected = false) {
+    return request(
+      path,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      allowRejected,
+    );
   }
 
   async function waitForImage(promptId: string, signal: AbortSignal) {
@@ -244,6 +286,7 @@ export function comfyClient(address: string) {
   }
 
   return {
+    address: base.origin,
     async nodes() {
       return objectInfo.parse(await (await request("/object_info")).json());
     },
@@ -251,6 +294,87 @@ export function comfyClient(address: string) {
       const { devices } = systemStats.parse(await (await request("/system_stats")).json());
       const primary = devices[0];
       return primary?.type === "cuda" ? primary.vram_free : undefined;
+    },
+    async upload(clip: Blob, filename: string) {
+      const form = new FormData();
+      form.set("image", clip, filename);
+      const upload = uploadReply.parse(
+        await (
+          await request("/upload/image", {
+            method: "POST",
+            body: form,
+            signal: AbortSignal.timeout(60_000),
+          })
+        ).json(),
+      );
+      if (upload.name !== filename) throw new Error("ComfyUI changed the job input filename.");
+    },
+    async submit(prompt: Graph, clientId: string) {
+      const response = await post("/prompt", { prompt, client_id: clientId }, true);
+      const body: unknown = await response.json();
+      if (!response.ok) return { rejected: rejection.parse(body).error.message } as const;
+      return { promptId: promptReply.parse(body).prompt_id } as const;
+    },
+    async job(promptId: string, clientId: string) {
+      const queue = queueReply.parse(await (await request("/queue")).json());
+      for (const [state, items] of [
+        ["running", queue.queue_running],
+        ["queued", queue.queue_pending],
+      ] as const) {
+        const item = items.find((entry) => entry[1] === promptId);
+        if (item) {
+          assertIdentity(item, promptId, clientId);
+          return { state } as const;
+        }
+      }
+      const entries = history.parse(await (await request(`/history/${promptId}`)).json());
+      if (Object.keys(entries).length === 0) return { state: "missing" } as const;
+      if (!Object.hasOwn(entries, promptId))
+        throw new Error("Unexpected ComfyUI history identity.");
+      const entry = z.object({ prompt: z.unknown() }).and(historyEntry).parse(entries[promptId]);
+      assertIdentity(entry.prompt, promptId, clientId);
+      const { status, outputs } = entry;
+      if (status.status_str === "error")
+        return { state: "failed", reason: executionFailure(status.messages) } as const;
+      if (!status.completed || status.status_str !== "success")
+        throw new Error(`Unrecognized ComfyUI status for ${promptId}.`);
+      return { state: "complete", outputs } as const;
+    },
+    async stopJob(promptId: string, state: "queued" | "running") {
+      if (state === "queued") {
+        await post("/queue", { delete: [promptId] });
+      } else {
+        const { system } = z
+          .object({ system: z.object({ comfyui_version: z.literal("0.50.0") }) })
+          .parse(await (await request("/system_stats")).json());
+        if (system.comfyui_version === "0.50.0") await post("/interrupt", { prompt_id: promptId });
+      }
+    },
+    async frames(
+      output: unknown,
+      prefix: string,
+      size: { width: number; height: number; frameCount: number },
+      write: (index: number, png: Uint8Array) => Promise<void>,
+    ) {
+      const { images } = savedFrames.parse(output);
+      if (images.length !== size.frameCount)
+        throw new Error("ComfyUI frame count differs from the approved count.");
+      for (const [index, image] of images.entries()) {
+        if (image.filename !== `${prefix}_${String(index + 1).padStart(5, "0")}_.png`)
+          throw new Error("ComfyUI frame order or filename does not match the approved job.");
+      }
+      for (const [index, image] of images.entries()) {
+        const response = await request(`/view?${new URLSearchParams(image)}`);
+        await write(
+          index + 1,
+          await readPng(
+            response,
+            size.width,
+            size.height,
+            64 * 1024 + 4 * size.width * size.height,
+          ),
+        );
+      }
     },
     async roundtrip(nodes: NodeSchemas, timeout = 12_000) {
       const issues = graphIssues(nodes, testGraph);
@@ -335,7 +459,7 @@ export function comfyClient(address: string) {
           "pipe:1",
         ],
         5000,
-        await readProbePng(response),
+        new Blob([await readPng(response, 2, 2, maxPngBytes)]),
       );
       if (!pam.equals(output)) throw new Error("ComfyUI roundtrip pixels or dimensions differ.");
       return { promptId, width: 2, height: 2 };

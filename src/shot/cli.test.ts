@@ -11,6 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { probeCommand } from "../subprocess.ts";
 import { runShotCommand } from "./cli.ts";
 
 const repo = join(import.meta.dir, "../..");
@@ -84,6 +85,367 @@ async function waitFor<T>(read: () => Promise<T | undefined>, description: strin
   }
   throw new Error(`Never observed ${description}`);
 }
+
+async function localShot(dir: string, url: string, command: string, stage?: string) {
+  const [code, stdout, stderr] = await start(dir, stage ? [command, stage] : [command], {
+    COMFYUI_URL: url,
+  }).result;
+  if (code !== 0) throw new Error(stderr);
+  return JSON.parse(stdout);
+}
+
+async function standIn(dir: string, color = "red") {
+  const path = join(dir, "shot.json");
+  const manifest = await Bun.file(path).json();
+  manifest.standIn = { guide: "guide.mp4", width: 32, height: 20, frameCount: 2 };
+  await Bun.write(path, JSON.stringify(manifest));
+  await probeCommand(
+    [
+      "ffmpeg",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      `color=${color}:s=16x16:r=24`,
+      "-frames:v",
+      "2",
+      "-threads",
+      "1",
+      join(dir, "guide.mp4"),
+    ],
+    5000,
+  );
+}
+
+async function approveStandIn(dir: string, url: string) {
+  const { stages } = await localShot(dir, url, "plan", "generation");
+  const path = join(dir, "shot.json");
+  const manifest = await Bun.file(path).json();
+  manifest.approval = { inputHash: stages.generation.inputHash, ceilingCents: 0 };
+  await Bun.write(path, JSON.stringify(manifest));
+  return stages.generation;
+}
+
+const coreInfo = {
+  LoadVideo: { input: { required: { file: ["COMBO"] } }, output: ["VIDEO"] },
+  GetVideoComponents: { input: { required: { video: ["VIDEO"] } }, output: ["IMAGE"] },
+  ImageScale: {
+    input: {
+      required: {
+        image: ["IMAGE"],
+        width: ["INT"],
+        height: ["INT"],
+        upscale_method: [["bilinear"]],
+        crop: [["disabled"]],
+      },
+    },
+    output: ["IMAGE"],
+  },
+  SaveImage: { input: { required: { images: ["IMAGE"], filename_prefix: ["STRING"] } } },
+};
+
+function droppedReply() {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(stream) {
+        stream.enqueue(Uint8Array.of(123));
+        setTimeout(() => stream.error("simulated ComfyUI disconnect"), 20);
+      },
+    }),
+  );
+}
+
+test.each([
+  "disconnect",
+  "no reply",
+  "rejected",
+  "out of memory",
+  "missing frame",
+  "reversed",
+  "foreign history",
+  "cancel",
+  "cancel offline",
+])(
+  "ComfyUI %s preserves the exact attempt and never publishes bad frames",
+  (scenario) =>
+    withShot(async (dir) => {
+      await standIn(dir);
+      const promptId = crypto.randomUUID();
+      let submissions = 0;
+      let views = 0;
+      let cancelled = false;
+      let disconnected = false;
+      const cancels = scenario === "cancel" || scenario === "cancel offline";
+      let prompt: { client_id: string; prompt: Record<string, { inputs: Record<string, string> }> };
+      const png = await probeCommand(
+        [
+          "ffmpeg",
+          "-v",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=red:s=32x20",
+          "-frames:v",
+          "1",
+          "-threads",
+          "1",
+          "-c:v",
+          "png",
+          "-f",
+          "image2pipe",
+          "pipe:1",
+        ],
+        5000,
+      );
+      const identity = () => [
+        0,
+        promptId,
+        prompt.prompt,
+        { client_id: scenario === "foreign history" ? "other job" : prompt.client_id },
+      ];
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        routes: {
+          "/object_info": () => Response.json(coreInfo),
+          "/upload/image": async (request) => {
+            const clip = (await request.formData()).get("image");
+            if (!(clip instanceof File) || !clip.size) return new Response(null, { status: 400 });
+            return Response.json({ name: clip.name, subfolder: "", type: "input" });
+          },
+          "/prompt": async (request) => {
+            submissions++;
+            prompt = await request.json();
+            if (scenario === "rejected")
+              return Response.json(
+                { error: { message: "bad node" }, node_errors: {} },
+                { status: 400 },
+              );
+            if (scenario === "no reply") return droppedReply();
+            return Response.json({ prompt_id: promptId, node_errors: {} });
+          },
+          "/queue": {
+            POST: async (request) => {
+              cancelled =
+                JSON.stringify(await request.json()) === JSON.stringify({ delete: [promptId] });
+              return new Response();
+            },
+            GET: () =>
+              Response.json({
+                queue_pending: scenario === "cancel" && !cancelled ? [identity()] : [],
+                queue_running: scenario === "cancel offline" && !cancelled ? [identity()] : [],
+              }),
+          },
+          "/system_stats": () => Response.json({ system: { comfyui_version: "0.50.0" } }),
+          "/interrupt": {
+            POST: async (request) => {
+              cancelled =
+                JSON.stringify(await request.json()) === JSON.stringify({ prompt_id: promptId });
+              return new Response();
+            },
+          },
+          [`/history/${promptId}`]: () => {
+            if (scenario === "disconnect" && !disconnected) {
+              disconnected = true;
+              return droppedReply();
+            }
+            if (scenario === "cancel") return Response.json({});
+            if (scenario === "cancel offline")
+              return Response.json({
+                [promptId]: {
+                  prompt: identity(),
+                  status: { status_str: "error", completed: false },
+                  outputs: {},
+                },
+              });
+            const [node, save] = Object.entries(prompt.prompt).find(
+              ([, n]) => n.inputs.filename_prefix,
+            )!;
+            const images = [1, 2].map((index) => ({
+              filename: `${save.inputs.filename_prefix}_0000${index}_.png`,
+              subfolder: "",
+              type: "output",
+            }));
+            return Response.json({
+              [promptId]: {
+                prompt: identity(),
+                status:
+                  scenario === "out of memory"
+                    ? {
+                        status_str: "error",
+                        completed: false,
+                        messages: [["execution_error", { exception_message: "out of memory" }]],
+                      }
+                    : { status_str: "success", completed: true },
+                outputs: {
+                  [node]: {
+                    images:
+                      scenario === "missing frame"
+                        ? images.slice(0, 1)
+                        : scenario === "reversed"
+                          ? images.reverse()
+                          : images,
+                  },
+                },
+              },
+            });
+          },
+          "/view": () => {
+            views++;
+            return new Response(png);
+          },
+        },
+        fetch: () => new Response(null, { status: 404 }),
+      });
+      const url = server.url.origin;
+      try {
+        const plan = await approveStandIn(dir, url);
+        expect(plan.dryRun).toMatchObject({
+          label: "stand-in",
+          address: url,
+          costCents: 0,
+          inputs: [{ path: "guide.mp4", sha256: expect.stringMatching(/^[a-f0-9]{64}$/) }],
+          output: { width: 32, height: 20, frameCount: 2 },
+          graph: expect.any(Object),
+        });
+        if (cancels) {
+          const running = start(dir, ["run", "generation"], { COMFYUI_URL: url }, true);
+          try {
+            await waitFor(async () => {
+              const status = await localShot(dir, url, "status");
+              return status.attempts[0]?.progress === (scenario === "cancel" ? "queued" : "running")
+                ? true
+                : undefined;
+            }, "active ComfyUI job");
+            if (scenario === "cancel offline") {
+              running.child.kill("SIGKILL");
+              await running.result;
+              await waitFor(
+                async () =>
+                  (await localShot(dir, url, "status")).run.state === "interrupted"
+                    ? true
+                    : undefined,
+                "runner lock release",
+              );
+            }
+            await rename(join(dir, "take.mov"), join(dir, "offline.mov"));
+            await localShot(dir, "http://127.0.0.1:1", "cancel");
+            if (scenario === "cancel") expect((await running.result)[2]).toMatch(/cancelled/i);
+            expect(cancelled).toBe(true);
+          } finally {
+            running.child.kill();
+            await running.result;
+          }
+        } else {
+          const reasons = {
+            disconnect: /provider status|disconnect/i,
+            "no reply": /operator decision/i,
+            rejected: /bad node/i,
+            "out of memory": /out of memory/i,
+            "missing frame": /frame count/i,
+            reversed: /frame order/i,
+            "foreign history": /identity/i,
+          };
+          await expect(localShot(dir, url, "run", "generation")).rejects.toThrow(reasons[scenario]);
+        }
+        const status = await localShot(dir, url, "status");
+        expect(status.stages.generation.state).toBe("pending");
+        expect(status.attempts).toMatchObject([
+          { costCents: 0, ...(["rejected", "no reply"].includes(scenario) ? {} : { promptId }) },
+        ]);
+        if (cancels) expect(status.attempts[0].state).toBe("cancelled");
+        expect(views).toBe(0);
+        if (scenario === "disconnect") {
+          await localShot(dir, url, "resume");
+          expect(views).toBe(2);
+          expect((await localShot(dir, url, "status")).stages.generation.state).toBe("verified");
+        }
+        if (scenario === "no reply")
+          await expect(localShot(dir, url, "resume")).rejects.toThrow(/operator decision/i);
+        expect(submissions).toBe(1);
+      } finally {
+        await server.stop(true);
+      }
+    }),
+  15000,
+);
+
+test(
+  "stand-in requires a new approval when its graph, guide, address or ceiling changes",
+  () =>
+    withShot(async (dir) => {
+      const url = "http://127.0.0.1:1";
+      const path = join(dir, "shot.json");
+      await standIn(dir);
+      await approveStandIn(dir, url);
+      await expect(localShot(dir, "http://127.0.0.1:2", "run", "generation")).rejects.toThrow(
+        /stale approval/i,
+      );
+      const manifest = await Bun.file(path).json();
+      for (const changed of [
+        { ...manifest, standIn: { ...manifest.standIn, width: 34 } },
+        { ...manifest, approval: { ...manifest.approval, ceilingCents: 1 } },
+      ]) {
+        await Bun.write(path, JSON.stringify(changed));
+        await expect(localShot(dir, url, "run", "generation")).rejects.toThrow(/stale approval/i);
+      }
+      await Bun.write(path, JSON.stringify(manifest));
+      await writeFile(join(dir, "guide.mp4"), "different bytes");
+      await expect(localShot(dir, url, "run", "generation")).rejects.toThrow(/stale approval/i);
+      expect((await localShot(dir, url, "status")).attempts).toEqual([]);
+    }),
+  10000,
+);
+
+test.skipIf(!Bun.env.COMFYUI_URL)(
+  "two concurrent stand-in shots keep their own frame colours",
+  async () => {
+    const url = Bun.env.COMFYUI_URL!;
+    await Promise.all(
+      ["red", "blue"].map((color, channel) =>
+        withShot(async (dir) => {
+          await standIn(dir, color);
+          await approveStandIn(dir, url);
+          const { stages } = await localShot(dir, url, "run", "generation");
+          const resultPath = join(dir, stages.generation.output);
+          expect(await Bun.file(resultPath).json()).toMatchObject({
+            label: "stand-in",
+            output: { width: 32, height: 20, frameCount: 2 },
+          });
+          const pattern = join(resultPath, "../frames/%05d.png");
+          const pixels = await probeCommand(
+            [
+              "ffmpeg",
+              "-v",
+              "error",
+              "-start_number",
+              "1",
+              "-i",
+              pattern,
+              "-threads",
+              "1",
+              "-f",
+              "rawvideo",
+              "-pix_fmt",
+              "rgb24",
+              "pipe:1",
+            ],
+            5000,
+          );
+          expect(pixels.length).toBe(32 * 20 * 3 * 2);
+          for (let i = 0; i < pixels.length; i += 3) {
+            if (pixels[i + channel * 2]! < 230 || pixels[i + (1 - channel) * 2]! > 20)
+              throw new Error(`Frame contains a pixel from the wrong shot (${color})`);
+          }
+          await expect(localShot(dir, url, "run", "finish")).rejects.toThrow(/stand-in.*finish/i);
+        }),
+      ),
+    );
+  },
+  30000,
+);
 
 test("planning selects a named target without writing shot state", () =>
   withShot(async (dir) => {
@@ -178,16 +540,15 @@ test.each(["input/plate.mov", "input/guide.mov", "assets/fixed_embed_73.pt"])(
         JSON.stringify({ version: 1, source: "take.mov", meridian }),
       );
       await approve(dir, 1600);
-      expect((await shot(dir, "run", "generation")).stages.generation.state).toBe("verified");
+      await refused(dir, ["run", "generation"], /Meridian.*dry-run only/i);
       await Bun.write(join(dir, name), "other bytes");
-      expect((await shot(dir, "status")).stages.generation.state).toBe("stale");
       await refused(dir, ["run", "generation"], /Stale approval/);
       await rm(join(dir, name));
       await approve(dir, 1600);
       const { generation } = (await shot(dir, "plan", "generation")).stages;
       expect(generation.inputError).toContain(name);
       await refused(dir, ["run", "generation"], new RegExp(name));
-      expect((await shot(dir, "status")).attempts).toHaveLength(1);
+      expect((await shot(dir, "status")).attempts).toHaveLength(0);
     }),
 );
 

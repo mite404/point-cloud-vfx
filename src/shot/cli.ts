@@ -12,10 +12,11 @@ import {
   type FileHandle,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
 import { cloudFiles, cloudOptions, cloudSettings, runCloud } from "../cloud/cloud.ts";
+import { comfyClient, graphIssues, type Graph } from "../comfy/client.ts";
 import { checkMeridianInputs } from "../comfy/meridian.ts";
 import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
 import {
@@ -42,6 +43,7 @@ import {
   solveRecord,
 } from "../solve/solve.ts";
 import { shotConfig } from "./config.ts";
+import { probeCommand } from "../subprocess.ts";
 
 const stages = {
   assess: { deps: [], files: ["source"], costCents: 0 },
@@ -73,6 +75,12 @@ const run = z.strictObject({
   updatedAt: z.iso.datetime(),
   reason: z.string().optional(),
 });
+const standIn = z.strictObject({
+  guide: z.string().min(1).optional(),
+  width: z.int().min(1).max(4096),
+  height: z.int().min(1).max(4096),
+  frameCount: z.int().min(1).max(10_000),
+});
 const manifestSchema = z.strictObject({
   ...shotConfig.shape,
   sourceHash: hash.optional(),
@@ -83,6 +91,7 @@ const manifestSchema = z.strictObject({
   cloud: cloudOptions.optional(),
   scene: sceneOptions.optional(),
   guide: guideOptions.optional(),
+  standIn: standIn.optional(),
   sceneApproval: z
     .strictObject({ inputHash: hash, approvedBy: z.string().trim().min(1) })
     .optional(),
@@ -103,14 +112,33 @@ const manifestSchema = z.strictObject({
       z.strictObject({
         id: z.uuid(),
         inputHash: hash,
-        costCents: z.int().positive(),
-        state: z.enum(["unknown", "failed", "succeeded"]),
+        costCents: z.int().nonnegative(),
+        state: z.enum(["unknown", "failed", "succeeded", "cancelled"]),
+        address: z.string().optional(),
+        promptId: z
+          .string()
+          .regex(/^[\w-]+$/)
+          .optional(),
+        progress: z.enum(["queued", "running", "fetching"]).optional(),
+        runId: z.uuid().optional(),
+        cancelRequested: z.literal(true).optional(),
       }),
     )
     .default([]),
   run: run.optional(),
 });
 type Manifest = z.infer<typeof manifestSchema>;
+type Attempt = Manifest["attempts"][number];
+type ComfyClient = ReturnType<typeof comfyClient>;
+type GenerationPlan = {
+  label: "stand-in";
+  address: string;
+  graph: Graph;
+  inputs: [{ path: string; sha256: string }];
+  output: { width: number; height: number; frameCount: number };
+  costCents: 0;
+  ceilingCents: 0;
+};
 type Run = z.infer<typeof run>;
 type State = "pending" | "stale" | "verified";
 type Entry = {
@@ -119,6 +147,7 @@ type Entry = {
   state: State;
   output?: string;
   outputHash?: string;
+  dryRun?: GenerationPlan;
 };
 
 const manifestPath = "shot.json";
@@ -134,6 +163,8 @@ const sceneVersion = 9;
 const coverageVersion = 3;
 const guideVersion = 2;
 const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.json`;
+const generationFrame = (frame: number) => `frames/${String(frame).padStart(5, "0")}.png`;
+const standInUploadLimit = 100 * 1024 * 1024;
 const frameRange = (count: number) => Array.from({ length: count }, (_, i) => i + 1);
 const matteFolder = "mattes";
 const maskShape = z.object({
@@ -183,10 +214,15 @@ const conformArtifacts: Partial<
     ),
   ],
 };
-function artifactNames(stage: Stage, conform: Manifest["conform"]) {
+function artifactNames(stage: Stage, manifest: Manifest) {
+  const { conform, standIn } = manifest;
   if (stage === "assess") return [artifact, contactSheet];
+  if (stage === "generation" && standIn)
+    return [artifact, ...frameRange(standIn.frameCount).map(generationFrame)];
   return [artifact, ...(conform ? (conformArtifacts[stage]?.(conform) ?? []) : [])];
 }
+const isStandIn = (stage: Stage, manifest: Manifest) =>
+  stage === "generation" && Boolean(manifest.standIn);
 const outputDigest = (hashes: string[]) =>
   hashes.length === 1 ? hashes[0]! : digest(JSON.stringify(hashes));
 const cancelFile = (id: string) => `cancel-${id}`;
@@ -271,7 +307,7 @@ async function verifiedFile(dir: string, stage: Stage, manifest: Manifest) {
   await using output = await checked(dir, `${managed}/${outputDir(stage, verified.id)}`, true);
   if (!output) return false;
   const path = fdPath(output);
-  if ((await stageOutputHash(path, stage, manifest.conform)) !== verified.outputHash) return false;
+  if ((await stageOutputHash(path, stage, manifest)) !== verified.outputHash) return false;
   if (stage !== "guide" || !manifest.conform) return true;
   return await currentGuideReference(path, manifest.verified.coverage);
 }
@@ -432,13 +468,75 @@ async function reviewHash(
   );
 }
 
+function generationGuidePath(manifest: Manifest, guide: Entry) {
+  const clip = manifest.standIn!.guide;
+  if (clip && managedPath.test(clip)) throw new Error("Stand-in guide cannot be a managed path.");
+  const path =
+    clip ??
+    (manifest.conform && guide.state === "verified"
+      ? `${managed}/${outputDir("guide", manifest.verified.guide!.id)}/preview.mp4`
+      : undefined);
+  if (!path) throw new Error("Verify the guide first or set standIn.guide to a local clip.");
+  if (![".mp4", ".mov", ".mkv", ".webm"].includes(extname(path).toLowerCase()))
+    throw new Error("Stand-in guide must be an MP4, MOV, Matroska or WebM clip.");
+  return path;
+}
+
+async function generationInput(dir: string, path: string) {
+  await using input = await checked(dir, path);
+  const bytes = (await input?.stat())?.size;
+  if (!input || !bytes || bytes > standInUploadLimit)
+    throw new Error(`Missing, empty or oversized guide clip: ${path}`);
+  return { path, sha256: await fileHash(input) };
+}
+
+async function inspectGeneration(dir: string, manifest: Manifest, guide: Entry) {
+  const settings = manifest.standIn!;
+  const dependency = dependencyHash("guide", guide);
+  try {
+    const { width, height, frameCount } = settings;
+    const address = comfyClient(Bun.env.COMFYUI_URL ?? "").address;
+    const graph: Graph = {
+      load: { class_type: "LoadVideo", inputs: { file: "$guide" } },
+      frames: { class_type: "GetVideoComponents", inputs: { video: ["load", 0] } },
+      scale: {
+        class_type: "ImageScale",
+        inputs: {
+          image: ["frames", 0],
+          width,
+          height,
+          upscale_method: "bilinear",
+          crop: "disabled",
+        },
+      },
+      save: {
+        class_type: "SaveImage",
+        inputs: { images: ["scale", 0], filename_prefix: "$prefix" },
+      },
+    };
+    const dryRun: GenerationPlan = {
+      label: "stand-in",
+      address,
+      graph,
+      inputs: [await generationInput(dir, generationGuidePath(manifest, guide))],
+      output: { width, height, frameCount },
+      costCents: 0,
+      ceilingCents: 0,
+    };
+    return { inputHash: digest(JSON.stringify([dependency, dryRun])), dryRun };
+  } catch (error) {
+    const inputError = message(error);
+    return { inputHash: digest(JSON.stringify([dependency, settings, inputError])), inputError };
+  }
+}
+
 async function stageInputHash(
   dir: string,
   manifest: Manifest,
   sourceHash: string,
   name: Stage,
   plan: Record<Stage, Entry>,
-): Promise<Pick<Entry, "inputHash" | "inputError">> {
+): Promise<Pick<Entry, "inputHash" | "inputError" | "dryRun">> {
   const { conform } = manifest;
   if (!conform) return fixtureInputHash(dir, manifest, sourceHash, name, plan);
   if (name === "prepare") {
@@ -531,17 +629,17 @@ async function inspect(dir: string, manifest: Manifest) {
   const sourceHash = await inspectSource(dir, manifest);
   const plan = {} as Record<Stage, Entry>;
   for (const name of names) {
-    const input = await stageInputHash(dir, manifest, sourceHash, name, plan);
+    const input = isStandIn(name, manifest)
+      ? await inspectGeneration(dir, manifest, plan.guide)
+      : await stageInputHash(dir, manifest, sourceHash, name, plan);
     const verified = manifest.verified[name];
     if (!verified) {
       plan[name] = { ...input, state: "pending" };
       continue;
     }
     const ready =
-      !input.inputError &&
-      verified.inputHash === input.inputHash &&
-      (name !== "guide" || !sceneBlock(manifest, input.inputHash)) &&
-      stages[name].deps.every((dep) => plan[dep].state === "verified") &&
+      currentStage(manifest, name, input, verified.inputHash) &&
+      verifiedDependencies(name, plan) &&
       (await verifiedFile(dir, name, manifest));
     plan[name] = {
       ...input,
@@ -551,6 +649,30 @@ async function inspect(dir: string, manifest: Manifest) {
     };
   }
   return { sourceHash, stages: plan };
+}
+
+function currentStage(
+  manifest: Manifest,
+  stage: Stage,
+  input: Pick<Entry, "inputHash" | "inputError">,
+  verifiedHash: string | undefined,
+) {
+  return (
+    !input.inputError &&
+    !generationDisabled(manifest, stage) &&
+    verifiedHash === input.inputHash &&
+    (stage !== "guide" || !sceneBlock(manifest, input.inputHash))
+  );
+}
+
+function generationDisabled(manifest: Manifest, stage: Stage) {
+  return manifest.standIn
+    ? stage === "finish"
+    : stage === "generation" && Boolean(manifest.meridian || manifest.conform);
+}
+
+function verifiedDependencies(stage: Stage, plan: Record<Stage, Entry>) {
+  return stages[stage].deps.every((dep) => plan[dep].state === "verified");
 }
 
 function ordered(target: Stage): Stage[] {
@@ -564,6 +686,8 @@ function spendBlock(manifest: Manifest, inputHash: string, costCents: number) {
   const { approval } = manifest;
   if (!approval) return "Spend approval required.";
   if (approval.inputHash !== inputHash) return "Stale approval. Approve the current input hash.";
+  if (manifest.standIn && approval.ceilingCents !== 0)
+    return "Stale approval. The stand-in plan requires a ceiling of zero cents.";
   const used = manifest.attempts
     .filter((attempt) => attempt.inputHash === inputHash)
     .reduce((sum, attempt) => sum + attempt.costCents, 0);
@@ -596,7 +720,7 @@ async function checkStageInputs(
   inputHash: string,
 ) {
   const { stages: latest } = await inspect(fdPath(root), manifest);
-  if (!stages[stage].deps.every((dep) => latest[dep].state === "verified")) {
+  if (!verifiedDependencies(stage, latest)) {
     throw new ShotStop(
       "blocked",
       "Stage dependencies lost verification. Use resume to rebuild them.",
@@ -610,6 +734,7 @@ async function checkStageInputs(
       "Stage inputs changed during the run. Use resume with the current inputs.",
     );
   }
+  return latest[stage];
 }
 
 async function dispatch(
@@ -619,15 +744,17 @@ async function dispatch(
   active: Run,
   inputHash: string,
   costCents: number,
+  address?: string,
 ) {
   const reason = spendBlock(manifest, inputHash, costCents);
   if (reason) throw new ShotStop("blocked", reason);
   await checkCancellation(work, active.id);
-  const attempt: Manifest["attempts"][number] = {
+  const attempt: Attempt = {
     id: active.id,
     inputHash,
     costCents,
     state: "unknown",
+    ...(address ? { address } : {}),
   };
   manifest.attempts.push(attempt);
   await save(root, manifest);
@@ -664,8 +791,8 @@ async function outputHash(candidate: string, files: string[], sync = false) {
   return hashes && outputDigest(hashes);
 }
 
-async function stageOutputHash(candidate: string, stage: Stage, conform: Manifest["conform"]) {
-  const files = artifactNames(stage, conform);
+async function stageOutputHash(candidate: string, stage: Stage, manifest: Manifest) {
+  const files = artifactNames(stage, manifest);
   const sequences = new Map<string, number>();
   for (const name of files) {
     const slash = name.indexOf("/");
@@ -681,13 +808,8 @@ async function stageOutputHash(candidate: string, stage: Stage, conform: Manifes
   return outputHash(candidate, files);
 }
 
-async function verifyOutput(
-  candidate: string,
-  stage: Stage,
-  conform: Manifest["conform"],
-  expected: string,
-) {
-  if ((await stageOutputHash(candidate, stage, conform)) !== expected)
+async function verifyOutput(candidate: string, stage: Stage, manifest: Manifest, expected: string) {
+  if ((await stageOutputHash(candidate, stage, manifest)) !== expected)
     throw new Error("Output validation failed.");
 }
 
@@ -1005,12 +1127,12 @@ async function writeCoverageOutput(
   const scratch = await mkdtemp(join(candidate, "coverage-inputs-"));
   try {
     await mkdir(join(scratch, "cloud-full"));
-    for (const name of artifactNames("scene", manifest.conform)) {
+    for (const name of artifactNames("scene", manifest)) {
       await using source = await checked(dir, `${bundle}/${name}`);
       if (!source) throw new Error(`Missing coverage input: ${name}`);
       await copyFile(fdPath(source), join(scratch, name), constants.COPYFILE_EXCL);
     }
-    if ((await stageOutputHash(scratch, "scene", manifest.conform)) !== scene.outputHash)
+    if ((await stageOutputHash(scratch, "scene", manifest)) !== scene.outputHash)
       throw new ShotStop("blocked", "Scene changed during coverage. Rebuild the verified scene.");
     await using artist = await checked(dir, "camera.blend");
     let cameraHash: string | undefined;
@@ -1094,12 +1216,12 @@ async function renderMissingGuideFrames(
   const scratch = await mkdtemp(join(tmpdir(), "guide-render-"));
   try {
     await mkdir(join(scratch, "cloud-full"));
-    for (const name of artifactNames("coverage", manifest.conform)) {
+    for (const name of artifactNames("coverage", manifest)) {
       await using input = await checked(dir, `${source}/${name}`);
       if (!input) throw new Error(`Missing reviewed guide input: ${name}`);
       await copyFile(fdPath(input), join(scratch, name), constants.COPYFILE_EXCL);
     }
-    await verifyOutput(scratch, "coverage", manifest.conform, reviewed.outputHash);
+    await verifyOutput(scratch, "coverage", manifest, reviewed.outputHash);
     await cancellation();
     await renderGuide(await realpath(scratch), missing, settings, async (frame) => {
       await saveGuideFrame(scratch, store, frame);
@@ -1190,6 +1312,257 @@ async function writeGuideOutput(
   return expected;
 }
 
+function unknownComfy(reason: string) {
+  return new ShotStop(
+    "blocked",
+    `Unknown provider status. ${reason} The runner will not submit a replacement. Inspect the recorded attempt and make an operator decision if it cannot be recovered.`,
+  );
+}
+
+async function submitGeneration(
+  root: FileHandle,
+  work: string,
+  staging: FileHandle,
+  manifest: Manifest,
+  active: Run,
+  inputHash: string,
+  plan: GenerationPlan,
+  client: ComfyClient,
+) {
+  const reason = spendBlock(manifest, inputHash, plan.costCents);
+  if (reason) throw new ShotStop("blocked", reason);
+  const { path, sha256 } = plan.inputs[0];
+  const prefix = `shot-${active.id}`;
+  const filename = `${prefix}${extname(path).toLowerCase()}`;
+  const graph = structuredClone(plan.graph);
+  graph.load!.inputs.file = filename;
+  graph.save!.inputs.filename_prefix = prefix;
+  const issues = graphIssues(await client.nodes(), graph);
+  if (issues.length) throw new ShotStop("blocked", issues.join("; "));
+  const candidate = fdPath(staging);
+  await using input = await checked(fdPath(root), path);
+  if (!input) throw new ShotStop("blocked", `Missing guide clip: ${path}`);
+  try {
+    if (
+      (await snapshotMatte(input, "guide-input", {
+        dir: candidate,
+        byteLimit: standInUploadLimit,
+      })) !== sha256
+    )
+      throw new ShotStop("blocked", "Guide clip changed after approval.");
+    await checkStageInputs(root, manifest, "generation", inputHash);
+    await checkCancellation(work, active.id);
+    await client.upload(Bun.file(join(candidate, "guide-input")), filename);
+  } finally {
+    await rm(join(candidate, "guide-input"), { force: true });
+  }
+  await checkStageInputs(root, manifest, "generation", inputHash);
+  const attempt = await dispatch(
+    root,
+    work,
+    manifest,
+    active,
+    inputHash,
+    plan.costCents,
+    plan.address,
+  );
+  const reply = await client.submit(graph, attempt.id).catch((error: unknown) => {
+    throw unknownComfy(`No prompt ID was recorded for ${attempt.id}: ${message(error)}.`);
+  });
+  if (reply.rejected !== undefined) {
+    attempt.state = "failed";
+    throw new Error(`ComfyUI rejected the prompt: ${reply.rejected}`);
+  }
+  attempt.promptId = reply.promptId;
+  await save(root, manifest);
+  return attempt;
+}
+
+async function recordComfyCancellation(
+  root: FileHandle,
+  work: string,
+  manifest: Manifest,
+  attempt: Attempt,
+  runId: string,
+) {
+  let changed = false;
+  if (!attempt.cancelRequested) {
+    for (const id of new Set([attempt.runId ?? attempt.id, runId])) {
+      await using signal = await checked(work, cancelFile(id));
+      if (signal) {
+        attempt.cancelRequested = true;
+        changed = true;
+        break;
+      }
+    }
+  }
+  if (attempt.runId !== runId || changed) {
+    attempt.runId = runId;
+    await save(root, manifest);
+  }
+}
+
+function generationCancelled(attempt: Attempt, state: string, stopped?: "queued" | "running") {
+  return (
+    attempt.cancelRequested &&
+    (state === "complete" || state === "failed" || (state === "missing" && stopped === "queued"))
+  );
+}
+
+function requireComfyProgress(
+  attempt: Attempt,
+  job: Awaited<ReturnType<ComfyClient["job"]>>,
+  stopped?: "queued" | "running",
+) {
+  const { promptId } = attempt;
+  if (generationCancelled(attempt, job.state, stopped)) {
+    attempt.state = "cancelled";
+    throw new ShotStop(
+      "cancelled",
+      `ComfyUI job ${promptId} cancelled or already ended. No result was published.`,
+    );
+  }
+  if (job.state === "missing")
+    throw unknownComfy(`Prompt ${promptId} is absent from queue and history.`);
+  if (job.state === "failed") {
+    attempt.state = "failed";
+    throw new Error(`ComfyUI prompt ${promptId} failed: ${job.reason}`);
+  }
+  return job;
+}
+
+async function recordComfyProgress(
+  root: FileHandle,
+  manifest: Manifest,
+  active: Run,
+  attempt: Attempt,
+  progress: Attempt["progress"],
+) {
+  if (attempt.progress === progress) return;
+  attempt.progress = progress;
+  active.updatedAt = now();
+  await save(root, manifest);
+}
+
+async function collectGeneration(
+  root: FileHandle,
+  work: string,
+  manifest: Manifest,
+  active: Run,
+  attempt: Attempt,
+  client: ComfyClient,
+) {
+  const { promptId } = attempt;
+  if (!promptId) throw unknownComfy(`No prompt ID was recorded for ${attempt.id}.`);
+  let stopped: "queued" | "running" | undefined;
+  let deadline = Date.now() + 10 * 60_000;
+  while (Date.now() < deadline) {
+    await recordComfyCancellation(root, work, manifest, attempt, active.id);
+    if (attempt.cancelRequested) deadline = Math.min(deadline, Date.now() + 15_000);
+    const status = await client.job(promptId, attempt.id).catch((error: unknown) => {
+      throw unknownComfy(`Resume prompt ${promptId}: ${message(error)}.`);
+    });
+    const job = requireComfyProgress(attempt, status, stopped);
+    await recordComfyProgress(
+      root,
+      manifest,
+      active,
+      attempt,
+      job.state === "complete" ? "fetching" : job.state,
+    );
+    if (job.state === "complete") return job.outputs;
+    if (attempt.cancelRequested && stopped !== job.state) {
+      await client.stopJob(promptId, job.state).catch((error: unknown) => {
+        throw unknownComfy(
+          `Cancellation could not be confirmed for ${promptId}: ${message(error)}.`,
+        );
+      });
+      stopped = job.state;
+    }
+    await Bun.sleep(150);
+  }
+  throw unknownComfy(`Timed out waiting for ${promptId}. Use resume to check the same prompt.`);
+}
+
+async function writeGeneration(
+  root: FileHandle,
+  work: string,
+  staging: FileHandle,
+  manifest: Manifest,
+  active: Run,
+  entry: Entry,
+  files: string[],
+) {
+  const plan = entry.dryRun!;
+  const { inputHash } = entry;
+  const openAttempt = manifest.attempts.find(({ state }) => state === "unknown");
+  if (openAttempt && (openAttempt.inputHash !== inputHash || openAttempt.address !== plan.address))
+    throw unknownComfy(
+      "Restore the original graph, inputs and address to recover the recorded job.",
+    );
+  const client = comfyClient(plan.address);
+  const attempt =
+    openAttempt ??
+    manifest.attempts.findLast(
+      ({ state, inputHash: hash, address }) =>
+        state === "succeeded" && hash === inputHash && address === plan.address,
+    ) ??
+    (await submitGeneration(root, work, staging, manifest, active, inputHash, plan, client));
+  const outputs = await collectGeneration(root, work, manifest, active, attempt, client);
+  const candidate = fdPath(staging);
+  await mkdir(join(candidate, "frames"), { mode: 0o700 });
+  await client.frames(outputs.save, `shot-${attempt.id}`, plan.output, async (index, png) => {
+    await checkCancellation(work, active.id);
+    await writeNew(join(candidate, generationFrame(index)), png);
+  });
+  await probeCommand(
+    [
+      "ffmpeg",
+      "-v",
+      "error",
+      "-xerror",
+      "-err_detect",
+      "explode",
+      "-threads",
+      "1",
+      "-protocol_whitelist",
+      "file",
+      "-start_number",
+      "1",
+      "-f",
+      "image2",
+      "-c:v",
+      "png",
+      "-i",
+      join(fdPath(staging, process.pid), "frames/%05d.png"),
+      "-f",
+      "null",
+      "-",
+    ],
+    60_000,
+  );
+  await writeNew(
+    join(candidate, artifact),
+    `${JSON.stringify(
+      {
+        stage: "generation",
+        label: plan.label,
+        inputHash,
+        clientId: attempt.id,
+        promptId: attempt.promptId,
+        output: plan.output,
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  const expected = await outputHash(candidate, files, true);
+  if (!expected) throw new Error("ComfyUI did not produce all generation artifacts.");
+  await using frames = await checked(candidate, "frames", true);
+  await frames!.sync();
+  return { expected, attempt };
+}
+
 async function writeStageOutput(
   root: FileHandle,
   staging: FileHandle,
@@ -1239,6 +1612,28 @@ async function checkDirectoryEntry(path: string, opened: FileHandle) {
   }
 }
 
+async function fixtureAttempt(
+  root: FileHandle,
+  work: string,
+  manifest: Manifest,
+  active: Run,
+  inputHash: string,
+) {
+  const { costCents } = stages[active.stage];
+  if (!costCents) return;
+  if (generationDisabled(manifest, active.stage)) {
+    const reason = spendBlock(manifest, inputHash, costCents);
+    if (reason) throw new ShotStop("blocked", reason);
+    throw new ShotStop(
+      "blocked",
+      "Meridian is dry-run only. Configure standIn for local generation.",
+    );
+  }
+  const attempt = await dispatch(root, work, manifest, active, inputHash, costCents);
+  fixtureResult(attempt);
+  return attempt;
+}
+
 async function publishStage(
   root: FileHandle,
   outputs: FileHandle,
@@ -1252,34 +1647,44 @@ async function publishStage(
   // ponytail: failed staging entries stay untracked; safe reclamation needs an ownership protocol.
   await using staging = await open(temp, directoryFlags);
   const candidate = fdPath(staging);
-  const files = artifactNames(stage, manifest.conform);
-  const expected = await writeStageOutput(root, staging, manifest, stage, inputHash, files, () =>
-    checkCancellation(work, id),
-  ).catch((error: unknown) => {
-    if (stage !== "solve" || !manifest.conform || error instanceof ShotStop) throw error;
-    throw new Error(`${message(error)} Evidence: ${managed}/${basename(temp)}/`, {
-      cause: error,
-    });
-  });
+  const files = artifactNames(stage, manifest);
+  const generation = isStandIn(stage, manifest)
+    ? await writeGeneration(
+        root,
+        work,
+        staging,
+        manifest,
+        active,
+        await checkStageInputs(root, manifest, stage, inputHash),
+        files,
+      )
+    : undefined;
+  const expected =
+    generation?.expected ??
+    (await writeStageOutput(root, staging, manifest, stage, inputHash, files, () =>
+      checkCancellation(work, id),
+    ).catch((error: unknown) => {
+      if (stage !== "solve" || !manifest.conform || error instanceof ShotStop) throw error;
+      throw new Error(`${message(error)} Evidence: ${managed}/${basename(temp)}/`, {
+        cause: error,
+      });
+    }));
   if (process.env.SHOT_FIXTURE_DELAY === stage) await Bun.sleep(1000);
   await checkCancellation(work, id);
-  await verifyOutput(candidate, stage, manifest.conform, expected);
+  await verifyOutput(candidate, stage, manifest, expected);
   if ((await realpath(work)) !== join(await realpath(fdPath(root)), managed)) {
     throw new Error("Shot output directory moved during the run.");
   }
   await checkDirectoryEntry(temp, staging);
   await checkStageInputs(root, manifest, stage, inputHash);
-  const { costCents } = stages[stage];
-  const attempt = costCents
-    ? await dispatch(root, work, manifest, active, inputHash, costCents)
-    : undefined;
-  if (attempt) fixtureResult(attempt);
+  const attempt =
+    generation?.attempt ?? (await fixtureAttempt(root, work, manifest, active, inputHash));
 
   const destination = join(work, outputDir(stage, id));
   await staging.sync();
   await rename(temp, destination);
   await checkDirectoryEntry(destination, staging);
-  await verifyOutput(candidate, stage, manifest.conform, expected);
+  await verifyOutput(candidate, stage, manifest, expected);
   await outputs.sync();
   manifest.verified[stage] = { id, inputHash, outputHash: expected, verifiedAt: now() };
   if (attempt) attempt.state = "succeeded";
@@ -1309,7 +1714,7 @@ async function runStages(
     checkReviewGate(manifest, active.target, stage, inputHash);
     // Earlier stages may have repaired their artifacts without changing this input hash.
     if (
-      manifest.verified[stage]?.inputHash === inputHash &&
+      currentStage(manifest, stage, plan[stage], manifest.verified[stage]?.inputHash) &&
       (await verifiedFile(fdPath(root), stage, manifest))
     )
       continue;
@@ -1318,7 +1723,7 @@ async function runStages(
     await checkCancellation(fdPath(outputs), active.id);
     await publishStage(root, outputs, manifest, active, inputHash);
     if (
-      ["prepare", "solve", "masks", "cloud", "scene", "coverage"].includes(stage) &&
+      ["prepare", "solve", "masks", "cloud", "scene", "coverage", "guide"].includes(stage) &&
       manifest.conform &&
       stage !== queue.at(-1)
     ) {
@@ -1393,6 +1798,11 @@ async function completeCached(
 }
 
 async function execute(root: FileHandle, manifest: Manifest, target: Stage, resume: boolean) {
+  if (target === "finish" && manifest.standIn)
+    throw new ShotStop(
+      "blocked",
+      "Stand-in frames cannot be used to finish a generation. Target generation instead.",
+    );
   const dir = fdPath(root);
   const plan = await inspect(dir, manifest);
   const queue = ordered(target).filter((stage) => plan.stages[stage].state !== "verified");
@@ -1446,17 +1856,45 @@ async function runCommand(root: FileHandle, resume: boolean, stage?: Stage) {
   return execute(root, manifest, stage ?? target ?? defaultTarget, resume);
 }
 
-async function cancel(root: FileHandle, last?: Run) {
-  if (last?.state !== "running" || (await tryLock(root.fd, "shared")))
-    throw new Error("No active run to cancel.");
-  await using outputs = await checked(fdPath(root), managed, true);
-  if (!outputs) throw new Error("Shot output directory disappeared.");
-  await tryLock(outputs.fd, "exclusive", true);
-  const current = (await readManifest(fdPath(root))).run;
-  if (current?.id !== last.id || current.state !== "running") {
-    throw new Error("Cancellation cutoff passed. No active run to cancel.");
+function pendingComfyAttempt(manifest: Manifest) {
+  return manifest.attempts.find(({ state, address }) => state === "unknown" && address);
+}
+
+async function cancelDisconnected(root: FileHandle) {
+  if (!(await tryLock(root.fd, "exclusive"))) throw new Error("Another run owns this shot.");
+  const dir = fdPath(root);
+  const manifest = await readManifest(dir);
+  const attempt = pendingComfyAttempt(manifest);
+  if (!attempt) throw new Error("No active run to cancel.");
+  const prior = manifest.run;
+  const active =
+    prior?.id === (attempt.runId ?? attempt.id) ? prior : newRun("generation", "generation");
+  manifest.run = active;
+  attempt.cancelRequested = true;
+  await save(root, manifest);
+  try {
+    await collectGeneration(
+      root,
+      join(dir, managed),
+      manifest,
+      active,
+      attempt,
+      comfyClient(attempt.address!),
+    );
+  } catch (error) {
+    if (!(error instanceof ShotStop) || error.state !== "cancelled")
+      return failRun(root, manifest, active, error);
+    active.state = "cancelled";
+    active.reason = error.message;
+    active.updatedAt = now();
+    await save(root, manifest);
+    return { cancelled: attempt.id, promptId: attempt.promptId };
   }
-  const file = cancelFile(last.id);
+  throw new Error("ComfyUI did not confirm cancellation.");
+}
+
+async function requestCancellation(outputs: FileHandle, id: string) {
+  const file = cancelFile(id);
   await using signal = await checked(fdPath(outputs), file);
   if (!signal) {
     await writeNew(join(fdPath(outputs), file), "cancel\n").catch(
@@ -1464,7 +1902,24 @@ async function cancel(root: FileHandle, last?: Run) {
         if (error.code !== "EEXIST") throw error;
       },
     );
+    await outputs.sync();
   }
+}
+
+async function cancel(root: FileHandle, manifest: Manifest) {
+  const last = manifest.run;
+  if (last?.state !== "running" || (await tryLock(root.fd, "shared"))) {
+    if (!pendingComfyAttempt(manifest)) throw new Error("No active run to cancel.");
+    return cancelDisconnected(root);
+  }
+  await using outputs = await checked(fdPath(root), managed, true);
+  if (!outputs) throw new Error("Shot output directory disappeared.");
+  await tryLock(outputs.fd, "exclusive", true);
+  const current = (await readManifest(fdPath(root))).run;
+  if (current?.id !== last.id || current.state !== "running") {
+    throw new Error("Cancellation cutoff passed. No active run to cancel.");
+  }
+  await requestCancellation(outputs, last.id);
   return { cancellationRequested: last.id };
 }
 
@@ -1526,8 +1981,7 @@ export async function runShotCommand(args: string[]) {
     return await runCommand(root, command === "resume", stage);
   const manifest = await readManifest(dir);
   if (command === "cancel") {
-    await inspect(dir, manifest);
-    return await cancel(root, manifest.run);
+    return await cancel(root, manifest);
   }
   return await report(root, manifest, command === "status", stage);
 }

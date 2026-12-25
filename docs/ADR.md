@@ -93,4 +93,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: The bundle and settings identify the store. Publication verifies each frame.
 - Status: Implemented for the approved working camera.
 
+## Record ComfyUI submission before sending the prompt
+
+- Decision: Save the client job ID before submission and the prompt ID before checking status.
+- Why: A lost reply can hide an accepted job, and another submission can spend the budget twice.
+- Consequence: Resume reads the same job and holds if its identity or status cannot be confirmed.
+- Status: Implemented for loopback stand-ins. Meridian and paid dispatch remain out of scope.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

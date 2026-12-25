@@ -113,10 +113,11 @@ CPU orb report, version 1, recorded at `2026-12-23T07:14:14.005Z` for 73 frames:
 
 ## Plan and resume a local fixture shot
 
-The shot runner requires Linux with `/proc` and util-linux `flock`. Without a `conform` trim, the
-pipeline stages write small JSON fixtures without running Blender, contacting a provider or spending
-money. The `assess` target and an explicit `prepare` trim read video locally using FFmpeg, FFprobe
-and OpenCV. With an explicit trim, `solve` runs the local depth and camera job described below.
+The shot runner requires Linux with `/proc` and util-linux `flock`. An unconfigured shot writes
+small JSON fixtures without running Blender, contacting a provider or spending money. The `assess`
+target and an explicit `prepare` trim read video locally using FFmpeg, FFprobe and OpenCV. With an
+explicit trim, `solve` runs the local depth and camera job described below. Set `standIn` to run
+the free local ComfyUI job.
 
 Put a source clip and this `shot.json` in a shot directory, for example `shots/take-a/`:
 
@@ -155,6 +156,43 @@ fake dispatch reserves 800 cents for that exact input hash, even if it fails. A 
 new approval. An unknown attempt blocks further dispatches. This fixture runner has no provider
 reconciliation command. `SHOT_FIXTURE_RESULT=failed` or `unknown` lets you exercise those paths
 without a remote service.
+
+## Run a stand-in on local ComfyUI
+
+Use a private ComfyUI 0.50.0 instance on this machine. Add `standIn` to `shot.json` with the target
+canvas and expected frame count. Omit `guide` to use the verified guide stage's `preview.mp4`, or
+set it to a self-contained clip relative to the shot directory.
+
+```json
+{ "standIn": { "guide": "guide.mp4", "width": 1344, "height": 768, "frameCount": 73 } }
+```
+
+```sh
+export COMFYUI_URL=http://127.0.0.1:8188
+bun run shot plan shots/take-a generation
+```
+
+Review `stages.generation.dryRun` for the graph, clip hash, loopback address, output dimensions,
+frame count and zero-cent estimate. The graph uses `$guide` and `$prefix` for names reserved per
+job. Copy `stages.generation.inputHash` into `approval.inputHash` and set `approval.ceilingCents`
+to `0`. Changes to the graph, clip, address or approved ceiling require a new approval.
+
+```sh
+bun run shot run shots/take-a generation
+bun run shot status shots/take-a
+```
+
+Read `stages.generation.output` for the job record and the sibling `frames/` directory for the
+ordered PNGs. ComfyUI scales the guide without cropping or running any model. The record labels
+the frames `stand-in`, and the runner refuses to use them for `finish`. ComfyUI keeps its own
+copies of the uniquely named upload and PNGs in its local input and output directories.
+
+Use `shot resume` after a disconnect. The runner checks the saved prompt ID and never resubmits an
+unresolved job. If the reply contained no prompt ID, or ComfyUI no longer knows the prompt, stop
+and inspect the recorded attempt on the original server before deciding what to do. Keep the
+attempt record intact. Use `shot cancel` to stop an active or disconnected job even if the source
+clip is offline. Cancellation targets only that job. If the runner cannot confirm the stop, it
+keeps the attempt blocked.
 
 ## Assess a take before reconstruction
 
@@ -626,10 +664,9 @@ and MP4 branches both use the decoded images, so the PNGs do not pass through mo
 The output directory must be inside the shot's own directory. The dry run never submits a job, edits
 `shot.json` or loads weights.
 
-The generation input hash covers the `meridian` settings and the contents of the plate, guide and
-embedding files. Changing a setting, or replacing a file under the same name, invalidates generation
-and downstream results and requires a new spend approval. Generation cannot run while one of the
-files is missing. The guide and earlier stages stay intact.
+Meridian remains dry-run only. The Meridian generation input hash covers the `meridian` settings
+and the contents of the plate, guide and embedding files. Replacing a file under the same name
+changes the hash without invalidating the guide or earlier stages.
 
 If you have an estimate from an approved route, add `generationEstimate` inside `meridian` with
 `route`, `amountMinor`, and a three-letter `currency` code. For example,
