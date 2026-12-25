@@ -221,9 +221,13 @@ function assertIdentity(item: unknown, promptId: string, clientId: string) {
 
 function executionFailure(messages: unknown[] | undefined) {
   const events = z.array(z.tuple([z.string(), z.unknown()])).safeParse(messages);
-  const event = events.data?.find(([name]) => name === "execution_error");
-  const detail = z.object({ exception_message: z.string() }).safeParse(event?.[1]);
-  return detail.data?.exception_message.slice(0, 500) || "ComfyUI execution failed.";
+  const find = (event: string) => events.data?.find(([name]) => name === event);
+  if (find("execution_interrupted")) return { state: "interrupted" } as const;
+  const detail = z
+    .object({ exception_message: z.string() })
+    .safeParse(find("execution_error")?.[1]);
+  const reason = detail.data?.exception_message.slice(0, 500) || "ComfyUI execution failed.";
+  return { state: "failed", reason } as const;
 }
 
 /**
@@ -337,8 +341,7 @@ export function comfyClient(address: string) {
       const entry = z.object({ prompt: z.unknown() }).and(historyEntry).parse(entries[promptId]);
       assertIdentity(entry.prompt, promptId, clientId);
       const { status, outputs } = entry;
-      if (status.status_str === "error")
-        return { state: "failed", reason: executionFailure(status.messages) } as const;
+      if (status.status_str === "error") return executionFailure(status.messages);
       if (!status.completed || status.status_str !== "success")
         throw new Error(`Unrecognized ComfyUI status for ${promptId}.`);
       return { state: "complete", outputs } as const;

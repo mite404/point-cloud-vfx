@@ -178,8 +178,8 @@ bun run shot status shots/take-a
 
 Read `stages.generation.output` for the job record and the sibling `frames/` directory for the
 ordered PNGs. ComfyUI fits the guide proportionally, pads any gaps with gray, and runs no model.
-Before upload, the runner checks that the guide has square pixels, fixed dimensions, and exactly
-the approved number of frames. It stops checking at the first extra frame or size change.
+Before upload, the runner checks that the guide has square pixels, fixed dimensions, 24 fps
+timing, and exactly the approved number of frames. It stops checking at the first bad frame.
 It limits the upload to 100 MiB and the decoded sequence to 96 Mi
 pixels at either size. The record labels the frames `stand-in`. ComfyUI keeps its own copies of
 the uniquely named upload and PNGs in its local input and output directories.
