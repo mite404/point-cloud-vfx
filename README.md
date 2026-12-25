@@ -117,7 +117,8 @@ The shot runner requires Linux with `/proc` and util-linux `flock`. An unconfigu
 small JSON fixtures without running Blender, contacting a provider or spending money. The `assess`
 target and an explicit `prepare` trim read video locally using FFmpeg, FFprobe and OpenCV. With an
 explicit trim, `solve` runs the local depth and camera job described below. For `generation`,
-set `standIn` to run the free local ComfyUI job. Meridian is planning-only and `finish` cannot run.
+set `standIn` to run the free local ComfyUI job. Meridian is planning-only. `finish` exports a
+preview from an approved sequence; it never queues generation.
 
 Put a source clip and this `shot.json` in a shot directory, for example `shots/take-a/`:
 
@@ -139,9 +140,9 @@ bun run shot resume shots/take-a
 ```
 
 Stages run in dependency order: `prepare`, `solve`, `masks`, `cloud`, `scene`, `coverage`, `guide`,
-then `pair` for Meridian conditions or `generation` for the local stand-in. `finish` is reserved.
-Run `repair` after verifying the local generation. Run `upscale` separately after selecting the
-native or repaired frames you want to keep.
+then `pair` for Meridian conditions or `generation` for the local stand-in. Run `repair` after
+verifying local generation. Select the native or repaired frames you want to keep, then run
+`finish` to upscale and export them. You can also run `upscale` separately to review its frames.
 `plan` and `run` target `finish` unless you name a stage. `resume` defaults to the last run's
 target. Use `cancel` from another terminal to request a stop at the next safe boundary. The runner
 accepts cancellation through final verification and refuses it once it starts saving completion.
@@ -228,8 +229,8 @@ lossless plate-sized PNGs under `control/` for Lanczos and `frames/` for any sel
 use the same plate indexes. `resume` verifies and reuses validated local batches even after
 ComfyUI loses its history. If a saved batch is damaged, it fetches the same job's frames again
 without sending a new job. It checks unfinished prompts by ID and retries only a known invalid
-batch, keeping its failure report in `.shot/`. Changing the model only invalidates this stage.
-Neither action queues generation.
+batch, keeping its failure report in `.shot/`. Changing the model invalidates upscale and any
+preview made from it. Neither action queues generation.
 
 Open `workflow.json` in ComfyUI to edit the first finishing batch. `prompts/` records every exact
 API request by the batch's first plate index, with the uploaded filenames, original paths and
@@ -243,6 +244,61 @@ creates and removes two small random ESRGAN networks there.
 ```sh
 COMFYUI_URL=http://127.0.0.1:8188 bun run test:upscale
 ```
+
+## Export an edit preview
+
+Set `upscale.frames` to the approved sequence, and put `grade.json` in the shot directory. Use
+`{}` for a neutral grade. The optional fields are `brightness` (-1 to 1), `contrast` (0 to 2),
+`saturation` (0 to 3), `grain` (integer 0 to 100), and `redistort` (boolean, off by default).
+Redistortion uses the conform lens map once. No lens map means redistortion is unavailable.
+
+```sh
+bun run shot run shots/take-a finish
+```
+
+Open `stages.finish.output` for the report. Beside it are `preview-master.mov` (ProRes 422 HQ,
+PCM) and `preview-review.mp4` (H.264, AAC). Both have square pixels, a limited-range Rec.709
+picture and one frame for each conformed index at 24 fps. Upscale removes conditioning bars and
+tail holds first. Finish returns the image to its recorded position in the upright source frame
+and fills discarded edges with black before grading. It takes sound from the conformed source
+range or adds digital silence. Changing only `grade.json` reruns finish and keeps the previous
+exports intact.
+
+Use `finishNotes` in `shot.json` to record `standIns`, `generatedRegions`, and `aiAssistance` as
+arrays of strings. An empty array states that none apply; omitting notes leaves these details
+unreported. The CLI reports `delivery: "preview"` for a verified export. This path never marks a
+shot finished, even when the operator declares no stand-ins. Real generation and editor approval
+remain open under ETH-188 and ETH-189.
+
+### Rehearse Take A on the CPU orb
+
+Use a local checksum-pinned Take A, Baku and loopback ComfyUI 0.50.0. The fixture uses made-up
+depth and camera poses, hand-drawn dancer mattes on three frames, the no-model generation graph,
+an explicit decline of regional repair, and the Lanczos upscale control. It kills the coverage
+run before publication and resumes from the verified scene. It then changes only the grade and
+checks that the upstream output records stay the same. It requests no weights or paid compute.
+
+```sh
+scripts/fetch-clips.sh
+mkdir -p .amp/in/artifacts/take-a-preview
+COMFYUI_URL=http://127.0.0.1:8188 \
+TEST_SOLVE_TAKE_A=shots/source/mixkit-43213.mp4 \
+TEST_TAKE_A_PREVIEW=.amp/in/artifacts/take-a-preview \
+  /usr/bin/time -v bun test src/solve/solve.test.ts -t "Take A's pinned"
+```
+
+The evidence directory holds both neutral exports, the report and a rehearsal record with disk
+usage. The separate finish tests decode wide, tall and square pictures. They allow six 8-bit
+RGB code values of error on the neutral patches, check frame order after dropping a tail hold,
+and locate a click within one frame of its expected position. They also check digital silence.
+
+On 2026-12-25, one CPU rehearsal with Baku 0.7.5, ComfyUI 0.50.0 and FFmpeg 7.1.6 took
+**10 minutes 21 seconds**, including the interruption, resume and regrade. `/usr/bin/time`
+reported **758,584 KiB** maximum resident memory for the timed job. That excludes the already
+running ComfyUI service and is not combined peak memory. The shot outputs and approved frames
+used **1.23 GiB** on disk, excluding ComfyUI's cache and the evidence copies. Both files decoded
+at **1920 × 1080, 24 fps and 73 frames** with digital silence because Take A has no source audio.
+The rehearsal follows the local generation branch, so it does not export Meridian condition pairs.
 
 ## Run a stand-in on local ComfyUI
 

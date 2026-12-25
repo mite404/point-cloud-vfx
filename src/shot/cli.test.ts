@@ -618,6 +618,239 @@ async function upscaleFixture(
   await Bun.write(path, JSON.stringify(manifest));
 }
 
+test("finish refuses to promote an unconformed shot", () =>
+  withShot(async (dir) => {
+    await refused(dir, ["run", "finish"], /finish requires.*conform/i);
+  }));
+
+function checkEditAudio(sound: Buffer, hasAudio: boolean) {
+  if (!hasAudio) {
+    expect(sound.every((byte) => byte === 0)).toBeTrue();
+    return;
+  }
+  let peak = 0;
+  for (let i = 2; i < sound.length; i += 2)
+    if (Math.abs(sound.readInt16LE(i)) > Math.abs(sound.readInt16LE(peak))) peak = i;
+  expect(sound.readInt16LE(peak)).toBeGreaterThan(1000);
+  expect(Math.abs(peak / 2 - 4000)).toBeLessThan(2000);
+}
+
+test.skipIf(!Bun.env.COMFYUI_URL).each([
+  [96, 64],
+  [64, 96],
+  [64, 64],
+])(
+  "finish decodes an edit master for a %i x %i plate and reuses upstream on resume",
+  (width, height) =>
+    withShot(async (dir) => {
+      const url = Bun.env.COMFYUI_URL!;
+      const crop = { x: 6, y: 2, width: width - 8, height: height - 8 };
+      await mkdir(join(dir, "approved"));
+      await Bun.write(
+        join(dir, "pair.json"),
+        JSON.stringify({
+          stage: "pair",
+          plate: { width: crop.width, height: crop.height },
+          inputFrameCount: 5,
+          frameCount: 6,
+          target: {
+            width: crop.width,
+            height,
+            content: { x: 0, y: 4, width: crop.width, height: crop.height },
+          },
+        }),
+      );
+      const ramp = (value: number) => `'if(lt(X,W/2),32+32*N,${value})'`;
+      await probeCommand(
+        [
+          "ffmpeg",
+          "-v",
+          "error",
+          "-filter_threads",
+          "1",
+          "-f",
+          "lavfi",
+          "-i",
+          `nullsrc=s=${crop.width}x${height}:r=24,format=rgb24,geq=r=${ramp(200)}:g=${ramp(96)}:b=${ramp(48)},format=rgb24,drawtext=text='%{n}':fontsize=10:fontcolor=white:x=4:y=8`,
+          "-frames:v",
+          "6",
+          "-threads",
+          "1",
+          "-start_number",
+          "0",
+          join(dir, "approved/%05d.png"),
+        ],
+        10_000,
+      );
+      const hasAudio = width > height;
+      const source = join(dir, "take.mov");
+      await probeCommand(
+        [
+          "ffmpeg",
+          "-v",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          `color=white:s=${width}x${height}:r=24:d=1`,
+          ...(hasAudio
+            ? [
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=if(between(n\\,7999\\,8005)\\,0.8\\,0):s=48000:d=1",
+                "-c:a",
+                "pcm_s16le",
+              ]
+            : []),
+          "-threads",
+          "1",
+          source,
+        ],
+        10_000,
+      );
+      const manifest = Bun.file(join(dir, "shot.json"));
+      await Bun.write(
+        manifest,
+        JSON.stringify({
+          ...(await manifest.json()),
+          upscale: { frames: "approved", pairRecord: "pair.json" },
+          finishNotes: { standIns: ["Synthetic chart"], generatedRegions: [], aiAssistance: [] },
+          conform: {
+            startSeconds: "1/12",
+            frameCount: 5,
+            crop,
+          },
+        }),
+      );
+      await localShot(dir, url, "run", "prepare");
+      const original = await localShot(dir, url, "run", "upscale");
+      const grade = join(dir, "grade.json");
+      await Bun.write(grade, "{}");
+      const result = await localShot(dir, url, "run", "finish");
+      const record = join(dir, result.stages.finish.output);
+      expect(result.delivery).toBe("preview");
+      expect(await Bun.file(record).json()).toMatchObject({
+        status: "preview",
+        frameCount: 5,
+        standIns: ["Synthetic chart"],
+      });
+      for (const [file, codec, profile] of [
+        ["preview-master.mov", "prores", "HQ"],
+        ["preview-review.mp4", "h264", "High"],
+      ]) {
+        const movie = join(record, "..", file!);
+        const info = JSON.parse(
+          new TextDecoder().decode(
+            await probeCommand(
+              [
+                "ffprobe",
+                "-v",
+                "error",
+                "-count_frames",
+                "-select_streams",
+                "v:0",
+                "-show_streams",
+                "-of",
+                "json",
+                movie,
+              ],
+              10_000,
+            ),
+          ),
+        ).streams[0];
+        expect(info).toMatchObject({
+          width,
+          height,
+          codec_name: codec,
+          profile,
+          sample_aspect_ratio: "1:1",
+          avg_frame_rate: "24/1",
+          nb_read_frames: "5",
+          color_space: "bt709",
+          color_transfer: "bt709",
+          color_primaries: "bt709",
+          ...(codec === "h264" ? { color_range: "tv" } : {}),
+        });
+        const video = await probeCommand(
+          [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-threads",
+            "1",
+            "-i",
+            movie,
+            "-vf",
+            "scale=in_color_matrix=bt709:in_range=tv",
+            "-pix_fmt",
+            "rgb24",
+            "-threads",
+            "1",
+            "-f",
+            "rawvideo",
+            "-",
+          ],
+          10_000,
+        );
+        for (let frame = 0; frame < 5; frame++) {
+          const offset = frame * width * height * 3;
+          expect(video[offset]).toBeLessThanOrEqual(6);
+          const gray = 32 + 32 * frame;
+          const samples = [
+            [20, [gray, gray, gray]],
+            [width - 16, [200, 96, 48]],
+          ] as const;
+          for (const [x, rgb] of samples) {
+            const start = offset + (30 * width + x) * 3;
+            for (const [channel, value] of rgb.entries())
+              expect(Math.abs(video[start + channel]! - value)).toBeLessThanOrEqual(6);
+          }
+        }
+        const sound = Buffer.from(
+          await probeCommand(
+            [
+              "ffmpeg",
+              "-v",
+              "error",
+              "-i",
+              movie,
+              "-vn",
+              "-ac",
+              "1",
+              "-ar",
+              "48000",
+              "-f",
+              "s16le",
+              "-",
+            ],
+            10_000,
+          ),
+        );
+        checkEditAudio(sound, hasAudio);
+      }
+      await Bun.write(grade, '{"brightness":0.1,"grain":6}');
+      const running = start(
+        dir,
+        ["run", "finish"],
+        { COMFYUI_URL: url, SHOT_FIXTURE_DELAY: "finish" },
+        true,
+      );
+      try {
+        await waitForStage(dir, "finish");
+      } finally {
+        running.child.kill("SIGKILL");
+        await running.result;
+      }
+      const resumed = await localShot(dir, url, "resume");
+      expect(resumed.stages.finish.outputHash).not.toBe(result.stages.finish.outputHash);
+      expect(resumed.stages.prepare.output).toBe(original.stages.prepare.output);
+      expect(resumed.stages.upscale.output).toBe(original.stages.upscale.output);
+    }),
+  90_000,
+);
+
 test.skipIf(!Bun.env.COMFYUI_URL)(
   "upscale delivers 73 numbered frames across batch edges",
   () =>
@@ -1064,7 +1297,9 @@ test.skipIf(!Bun.env.COMFYUI_URL)(
             expect(pixel(22, 10)[(1 - channel) * 2]).toBeLessThan(100);
             expect(pixel(16, 10).every((value) => value > 230)).toBe(true);
           }
-          await expect(localShot(dir, url, "run", "finish")).rejects.toThrow(/stand-in.*finish/i);
+          await expect(localShot(dir, url, "run", "finish")).rejects.toThrow(
+            /finish requires.*conform/i,
+          );
         }),
       ),
     );
@@ -1235,7 +1470,7 @@ test("normal shot commands refuse generation without a checked job even with leg
     await Bun.write(file, JSON.stringify(manifest));
     expect((await shot(dir, "status")).stages.generation.state).toBe("stale");
     await refused(dir, ["run", "generation"], /configure standIn/i);
-    await refused(dir, ["run"], /configure standIn/i);
+    await refused(dir, ["run"], /finish requires.*conform/i);
     expect((await shot(dir, "status")).attempts).toEqual([]);
   }));
 

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fixtureHarness } from "../preflight/harness.fixture.ts";
 
@@ -10,6 +10,7 @@ const python = join(repo, ".venv/bin/python");
 const realGit = Bun.which("git")!;
 const realUv = Bun.which("uv")!;
 const takeA = process.env.TEST_SOLVE_TAKE_A;
+const previewEvidence = process.env.TEST_TAKE_A_PREVIEW;
 
 async function fixture(
   run: (dir: string, env: Record<string, string>) => Promise<void>,
@@ -864,6 +865,130 @@ test(
   30_000,
 );
 
+async function interruptCoverage(dir: string, env: Record<string, string>) {
+  const interrupted = start(dir, { ...env, SHOT_FIXTURE_DELAY: "coverage" }, "run", "coverage");
+  const deadline = Date.now() + 120_000;
+  try {
+    await Bun.sleep(100);
+    while (Date.now() < deadline) {
+      if (interrupted.child.exitCode !== null) throw new Error((await interrupted.result)[2]);
+      const entries = await readdir(join(dir, ".shot"));
+      for (const entry of entries.filter((name) => name.startsWith("tmp-"))) {
+        if (await Bun.file(join(dir, ".shot", entry, "coverage.png")).exists()) return;
+      }
+      await Bun.sleep(40);
+    }
+    throw new Error("Timed out waiting for coverage checkpoint");
+  } finally {
+    interrupted.child.kill("SIGKILL");
+    await interrupted.result;
+  }
+}
+
+async function finishTakeA(dir: string, env: Record<string, string>, evidence: string) {
+  const config = Bun.file(join(dir, "shot.json"));
+  const update = async (values: object) =>
+    Bun.write(config, JSON.stringify({ ...(await config.json()), ...values }));
+  const url = new URL(process.env.COMFYUI_URL ?? "http://127.0.0.1:8188");
+  if (url.hostname !== "127.0.0.1") throw new Error("Take A preview requires loopback ComfyUI.");
+  const system = await fetch(new URL("/system_stats", url)).then((res) => res.json());
+  await update({
+    cloud: { density: "preview", pointSpacing: 0.25 },
+    guide: { percentage: 25 },
+    standIn: { width: 480, height: 270, frameCount: 73 },
+    repair: [
+      {
+        id: "rehearsal",
+        type: "unverified fixture geometry",
+        likelyStage: "solve",
+        firstFrame: 0,
+        lastFrame: 0,
+        matte: "unused",
+        feather: 0,
+        decision: "decline",
+      },
+    ],
+    finishNotes: {
+      standIns: [
+        "Made-up depth and camera poses from the offline solve fixture",
+        "Hand-drawn subject mattes on frames 0, 36 and 72; other subject and all sky mattes are empty",
+        "Local ComfyUI generation without a model",
+        "Regional repair declined on made-up geometry",
+        "Lanczos control upscale without a model",
+      ],
+      generatedRegions: [
+        "Full guide canvas on frames 0–72 is the no-model generation stand-in; no model-generated pixels or accepted repair regions",
+      ],
+      aiAssistance: [
+        "Amp assisted with the implementation and rehearsal; no inference generated the preview pixels or audio",
+      ],
+    },
+  });
+  const before = await shot(dir, env, "run", "scene");
+  await interruptCoverage(dir, env);
+  expect((await shot(dir, env, "status")).run.state).toBe("interrupted");
+  const reviewed = await shot(dir, env, "resume", "coverage");
+  for (const stage of ["prepare", "solve", "masks", "cloud", "scene"])
+    expect(reviewed.stages[stage].output).toBe(before.stages[stage].output);
+  await update({
+    sceneApproval: {
+      inputHash: reviewed.stages.guide.inputHash,
+      approvedBy: "Take A fixture review",
+    },
+  });
+  const guide = await shot(dir, env, "run", "guide");
+  const local = { ...env, COMFYUI_URL: url.origin };
+  const planned = await shot(dir, local, "plan", "generation");
+  await update({ approval: { inputHash: planned.stages.generation.inputHash, ceilingCents: 0 } });
+  await shot(dir, local, "run", "generation");
+  const repaired = await shot(dir, local, "run", "repair");
+  await cp(
+    join(dirname(join(dir, repaired.stages.repair.output)), "frames"),
+    join(dir, "approved"),
+    { recursive: true },
+  );
+  await update({ upscale: { frames: "approved" } });
+  await Bun.write(join(dir, "grade.json"), "{}\n");
+  const result = await shot(dir, local, "run", "finish");
+  expect(result.delivery).toBe("preview");
+  const report = join(dir, result.stages.finish.output);
+  expect(await Bun.file(report).json()).toMatchObject({
+    status: "preview",
+    width: 1920,
+    height: 1080,
+    frameCount: 73,
+    audio: "silence",
+  });
+  const { finish: previousFinish, ...previous } = result.stages;
+  await Bun.write(join(dir, "grade.json"), '{"grain":4}\n');
+  const regrade = await shot(dir, local, "run", "finish");
+  const { finish: nextFinish, ...upstream } = regrade.stages;
+  expect(nextFinish.output).not.toBe(previousFinish.output);
+  expect(upstream).toEqual(previous);
+  await mkdir(evidence, { recursive: true });
+  for (const name of ["result.json", "preview-master.mov", "preview-review.mp4"])
+    await copyFile(join(dirname(report), name), join(evidence, name));
+  const disk = Bun.spawnSync(["du", "-sk", join(dir, ".shot"), join(dir, "approved")]);
+  expect(disk.exitCode).toBe(0);
+  await Bun.write(
+    join(evidence, "rehearsal.json"),
+    JSON.stringify(
+      {
+        KiB: disk.stdout
+          .toString()
+          .trim()
+          .split("\n")
+          .map((row) => Number(row.split("\t")[0])),
+        comfyui: system.system.comfyui_version,
+        guide: await Bun.file(join(dir, guide.stages.guide.output)).json(),
+        stages: result.stages,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
 test.skipIf(!takeA)(
   "Take A's pinned 73-frame conform runs through solve and imports hand-drawn mattes",
   () =>
@@ -916,6 +1041,7 @@ for kind in ('subject', 'sky'):
         generation: null,
         noSubject: Array.from({ length: 73 }, (_, i) => i).filter((i) => ![0, 36, 72].includes(i)),
       });
+      if (previewEvidence) await finishTakeA(dir, env, resolve(previewEvidence));
       const evidence = join(scratch, "artifacts/f006-take-a");
       await mkdir(evidence, { recursive: true });
       for (const frame of ["00000", "00036", "00072"]) {
@@ -936,5 +1062,5 @@ for kind in ('subject', 'sky'):
         expect(preview.exitCode).toBe(0);
       }
     }, true),
-  240_000,
+  previewEvidence ? 900_000 : 240_000,
 );

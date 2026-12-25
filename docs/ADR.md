@@ -156,4 +156,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: Repair checks provenance and frame digests without using the live dispatch address.
 - Status: Implemented for the local stand-in. Generation approvals still bind the dispatch address.
 
+## Export previews from verified picture and sound
+
+- Decision: Finish snapshots the approved upscale and the conformed plate, then encodes both files.
+- Why: The picture already uses the plate indexes, and the plate audio already covers the exact trim.
+- Consequence: Grade edits only replace finish outputs; discarding a crop does not invent edges.
+- Status: Preview only. No local route can mark an export finished.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

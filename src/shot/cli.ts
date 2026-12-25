@@ -83,7 +83,7 @@ const stages = {
   generation: { deps: ["guide"], files: [] },
   repair: { deps: ["prepare", "solve", "guide"], files: [] },
   upscale: { deps: [], files: [] },
-  finish: { deps: ["generation"], files: ["grade.json"] },
+  finish: { deps: ["prepare", "upscale"], files: [] },
 } as const;
 type Stage = keyof typeof stages;
 const names = Object.keys(stages) as Stage[];
@@ -108,6 +108,18 @@ const standIn = z.strictObject({
   width: z.int().min(1).max(4096),
   height: z.int().min(1).max(4096),
   frameCount: z.int().min(1).max(10_000),
+});
+const gradeSettings = z.strictObject({
+  brightness: z.number().min(-1).max(1).default(0),
+  contrast: z.number().min(0).max(2).default(1),
+  saturation: z.number().min(0).max(3).default(1),
+  grain: z.int().min(0).max(100).default(0),
+  redistort: z.boolean().default(false),
+});
+const finishNotes = z.strictObject({
+  standIns: z.array(z.string().trim().min(1).max(500)).max(32),
+  generatedRegions: z.array(z.string().trim().min(1).max(500)).max(32),
+  aiAssistance: z.array(z.string().trim().min(1).max(500)).max(32),
 });
 const defectList = z
   .array(
@@ -137,6 +149,7 @@ const manifestSchema = z.strictObject({
   pair: z.strictObject({ padTail: z.boolean().default(false) }).optional(),
   standIn: standIn.optional(),
   repair: defectList.optional(),
+  finishNotes: finishNotes.optional(),
   sceneApproval: z
     .strictObject({ inputHash: hash, approvedBy: z.string().trim().min(1) })
     .optional(),
@@ -238,6 +251,7 @@ type Entry = {
   dryRun?: GenerationPlan;
   repair?: RepairPlan;
   upscale?: UpscalePlan;
+  grade?: z.infer<typeof gradeSettings>;
 };
 type RepairPlan = {
   guide: Dimensions;
@@ -331,6 +345,7 @@ const conformArtifacts: Partial<
     ),
   ],
   pair: () => [...pairFiles],
+  finish: () => ["preview-master.mov", "preview-review.mp4"],
 };
 function artifactNames(stage: Stage, manifest: Manifest) {
   const { conform, standIn } = manifest;
@@ -961,6 +976,37 @@ async function inspectUpscale(
   }
 }
 
+async function inspectFinish(dir: string, manifest: Manifest, plan: Record<Stage, Entry>) {
+  try {
+    if (!manifest.conform) throw new Error("Finish requires a conformed plate.");
+    await using file = await checked(dir, "grade.json");
+    if (!file) throw new Error("Create grade.json (use {} for a neutral grade).");
+    if ((await file.stat()).size > 4096) throw new Error("grade.json exceeds 4096 bytes.");
+    const bytes = await file.readFile("utf8");
+    const grade = gradeSettings.parse(JSON.parse(bytes));
+    if (grade.redistort && !manifest.conform.lens)
+      throw new Error("Redistortion requires the conform lens map.");
+    const deps = stages.finish.deps.map((stage) => dependencyHash(stage, plan[stage]));
+    const inputHash = digest(
+      JSON.stringify([
+        "finish",
+        1,
+        deps,
+        bytes,
+        manifest.finishNotes,
+        manifest.standIn,
+        manifest.repair,
+      ]),
+    );
+    return { inputHash, grade };
+  } catch (error) {
+    return {
+      inputHash: digest("unavailable finish input"),
+      inputError: `Finish: ${message(error)}`,
+    };
+  }
+}
+
 async function stageInputHash(
   dir: string,
   manifest: Manifest,
@@ -1078,7 +1124,11 @@ async function inspect(dir: string, manifest: Manifest) {
       outputHash: verified.outputHash,
     };
   }
-  return { sourceHash, stages: plan };
+  return {
+    sourceHash,
+    stages: plan,
+    delivery: plan.finish.state === "verified" ? "preview" : undefined,
+  };
 }
 
 async function inspectStage(
@@ -1091,6 +1141,7 @@ async function inspectStage(
   if (stage === "pair") return inspectPair(manifest, plan);
   if (stage === "repair") return inspectRepair(dir, manifest, plan);
   if (stage === "upscale") return inspectUpscale(dir, manifest, sourceHash, plan);
+  if (stage === "finish") return inspectFinish(dir, manifest, plan);
   if (isStandIn(stage, manifest)) return inspectGeneration(dir, manifest, plan.guide);
   return stageInputHash(dir, manifest, sourceHash, stage, plan);
 }
@@ -1110,7 +1161,7 @@ function currentStage(
 }
 
 function generationDisabled(manifest: Manifest, stage: Stage) {
-  return stage === "finish" || (stage === "generation" && !manifest.standIn);
+  return stage === "generation" && !manifest.standIn;
 }
 
 function stageDependencies(stage: Stage, manifest: Manifest): readonly Stage[] {
@@ -1246,10 +1297,7 @@ function sequenceFileCounts(files: string[]) {
 }
 
 async function stageOutputHash(candidate: string, stage: Stage, manifest: Manifest) {
-  const files =
-    stage === "upscale"
-      ? await publishedUpscaleFiles(candidate, manifest.upscale?.model)
-      : artifactNames(stage, manifest);
+  const files = await stageFiles(candidate, stage, manifest);
   if (!files) return undefined;
   // The digest requires every expected file. The count rules out additional entries.
   for (const [folder, count] of sequenceFileCounts(files)) {
@@ -1257,6 +1305,12 @@ async function stageOutputHash(candidate: string, stage: Stage, manifest: Manife
     if (!sequence || (await readdir(fdPath(sequence))).length !== count) return undefined;
   }
   return outputHash(candidate, files);
+}
+
+async function stageFiles(candidate: string, stage: Stage, manifest: Manifest) {
+  return stage === "upscale"
+    ? publishedUpscaleFiles(candidate, manifest.upscale?.model)
+    : artifactNames(stage, manifest);
 }
 
 async function publishedUpscaleFiles(candidate: string, model?: string) {
@@ -1794,18 +1848,117 @@ async function snapshotStageFiles(
   await using bundle = await checked(root, `${managed}/${outputDir(stage, verified.id)}`, true);
   if (!bundle) throw new Error(`Missing verified ${stage} directory.`);
   const hashes = [];
-  for (const name of artifactNames(stage, manifest)) {
+  const files = await stageFiles(fdPath(bundle), stage, manifest);
+  if (!files) throw new Error(`Missing verified ${stage} file list.`);
+  for (const name of files) {
     await using input = await checked(fdPath(bundle), name);
     if (!input) throw new Error(`Missing verified input ${stage}/${name}.`);
     const path = destination(name);
     if (path) {
-      await copyFile(fdPath(input), path, constants.COPYFILE_EXCL);
+      await copyFile(fdPath(input), path, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
       await using copy = await open(path, readFlags);
       hashes.push(await fileHash(copy));
     } else hashes.push(await fileHash(input));
   }
   if (outputDigest(hashes) !== verified.outputHash)
     throw new ShotStop("blocked", `Verified ${stage} changed during snapshot.`);
+}
+
+async function encodePreview(
+  scratch: string,
+  destination: string,
+  selected: string,
+  grade: Entry["grade"],
+) {
+  const output = await probeCommand(
+    [
+      "uv",
+      "run",
+      "--locked",
+      "--offline",
+      "--project",
+      join(import.meta.dir, "../.."),
+      "python",
+      "-B",
+      join(import.meta.dir, "../finish/export.py"),
+      scratch,
+      destination,
+      join(scratch, selected),
+      JSON.stringify(grade),
+    ],
+    300_000,
+  );
+  const result = z
+    .looseObject({ error: z.string().optional() })
+    .parse(JSON.parse(new TextDecoder().decode(output)));
+  if (result.error) throw new Error(`Finish: ${result.error}`);
+  return result;
+}
+
+async function writeFinishOutput(
+  root: FileHandle,
+  staging: FileHandle,
+  manifest: Manifest,
+  { inputHash, grade }: Entry,
+  files: string[],
+  cancellation: () => Promise<void>,
+) {
+  const dir = fdPath(root);
+  const candidate = fdPath(staging, process.pid);
+  const scratch = await mkdtemp(join(candidate, "finish-inputs-"));
+  const selected = manifest.upscale?.model ? "frames" : "control";
+  try {
+    await mkdir(join(scratch, selected));
+    const prepare = {
+      [artifact]: "prepare.json",
+      "plate.mov": "plate.mov",
+      "lens.npz": "lens.npz",
+    } as Record<string, string>;
+    await snapshotStageFiles(
+      dir,
+      manifest,
+      "prepare",
+      (name) => prepare[name] && join(scratch, prepare[name]),
+    );
+    await snapshotStageFiles(dir, manifest, "upscale", (name) => {
+      if (name === artifact) return join(scratch, "upscale.json");
+      if (name.startsWith(`${selected}/`)) return join(scratch, name);
+    });
+    await cancellation();
+    const result = await encodePreview(scratch, candidate, selected, grade);
+    await writeNew(
+      join(candidate, artifact),
+      `${JSON.stringify(
+        {
+          stage: "finish",
+          status: "preview",
+          inputHash,
+          ...result,
+          grade,
+          sourceSha256: manifest.sourceHash,
+          standIns: null,
+          generatedRegions: null,
+          aiAssistance: null,
+          ...manifest.finishNotes,
+          settings: {
+            conform: manifest.conform,
+            standIn: manifest.standIn,
+            repair: manifest.repair,
+            selected,
+          },
+          upscale: await Bun.file(join(scratch, "upscale.json")).json(),
+          inputs: { prepare: manifest.verified.prepare, upscale: manifest.verified.upscale },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const expected = await outputHash(candidate, files, true);
+    if (!expected) throw new Error("Finish did not produce both preview files and the report.");
+    return expected;
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 }
 
 async function readPairFrameMap(scratch: string, count: number) {
@@ -2817,6 +2970,15 @@ async function writeStageOutput(
           files,
           cancellation,
         ),
+      finish: async () =>
+        writeFinishOutput(
+          root,
+          staging,
+          manifest,
+          await checkStageInputs(root, manifest, stage, inputHash),
+          files,
+          cancellation,
+        ),
     };
     const write = writers[stage];
     if (write) return write();
@@ -2960,7 +3122,9 @@ async function runStages(
     await checkCancellation(fdPath(outputs), active.id);
     await publishStage(root, outputs, manifest, active, inputHash);
     if (
-      ["prepare", "solve", "masks", "cloud", "scene", "coverage", "guide"].includes(stage) &&
+      ["prepare", "solve", "masks", "cloud", "scene", "coverage", "guide", "upscale"].includes(
+        stage,
+      ) &&
       manifest.conform &&
       stage !== queue.at(-1)
     ) {
@@ -3036,11 +3200,6 @@ async function completeCached(
 
 function checkGenerationTarget(manifest: Manifest, target: Stage) {
   if (!generationDisabled(manifest, target)) return;
-  if (target === "finish" && manifest.standIn)
-    throw new ShotStop(
-      "blocked",
-      "Stand-in frames cannot be used to finish a generation. Target generation instead.",
-    );
   const detail = manifest.meridian ? "Meridian is dry-run only. " : "";
   throw new ShotStop("blocked", `${detail}Configure standIn for local generation.`);
 }
@@ -3049,7 +3208,10 @@ async function execute(root: FileHandle, manifest: Manifest, target: Stage, resu
   checkGenerationTarget(manifest, target);
   const dir = fdPath(root);
   const plan = await inspect(dir, manifest);
-  if ((target === "pair" || target === "repair") && plan.stages[target].inputError) {
+  if (
+    (target === "pair" || target === "repair" || target === "finish") &&
+    plan.stages[target].inputError
+  ) {
     manifest.run = newRun(target, target);
     return failRun(
       root,
