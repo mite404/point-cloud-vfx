@@ -271,6 +271,17 @@ const artifact = "result.json";
 const defaultTarget: Stage = "finish";
 const fixtureVersion = 2;
 const assessmentVersion = 4;
+const cutAssessment = z.object({
+  verdict: z.literal("new-trim-required"),
+  findings: z.object({
+    cuts: z.object({
+      ranges: z
+        .array(z.object({ start: z.int().nonnegative(), end: z.int().nonnegative() }))
+        .min(1),
+    }),
+  }),
+  overrides: assessmentOverrides,
+});
 const conformVersion = 1;
 const masksVersion = 1;
 const cloudVersion = 1;
@@ -3400,10 +3411,42 @@ function checkGenerationTarget(manifest: Manifest, target: Stage) {
   throw new ShotStop("blocked", `${detail}Configure standIn for local generation.`);
 }
 
+async function checkCaptureCut(
+  dir: string,
+  manifest: Manifest,
+  target: Stage,
+  { sourceHash, stages }: Awaited<ReturnType<typeof inspect>>,
+) {
+  const verified = manifest.verified.assess;
+  if (target === "assess" || !verified) return;
+  const folder = `${managed}/${outputDir("assess", verified.id)}`;
+  await using result = await checked(dir, `${folder}/${artifact}`);
+  await using sheet = await checked(dir, `${folder}/${contactSheet}`);
+  if (!result || !sheet) return;
+  const bytes = await result.readFile();
+  if (outputDigest([digest(bytes), await fileHash(sheet)]) !== verified.outputHash) return;
+  const cut = cutAssessment.safeParse(JSON.parse(bytes.toString()));
+  if (!cut.success) return;
+  const { findings, overrides } = cut.data;
+
+  // Acknowledging other findings cannot invalidate a cut on the same footage.
+  const { inputHash } = await fixtureInputHash(
+    dir,
+    { ...manifest, assessmentOverrides: overrides },
+    sourceHash,
+    "assess",
+    stages,
+  );
+  if (inputHash !== verified.inputHash) return;
+  const frames = findings.cuts.ranges.map(({ start, end }) => `${start}-${end}`).join(", ");
+  throw new ShotStop("blocked", `Detected a cut at frames ${frames}. Pick a new trim.`);
+}
+
 async function execute(root: FileHandle, manifest: Manifest, target: Stage, resume: boolean) {
-  checkGenerationTarget(manifest, target);
   const dir = fdPath(root);
   const plan = await inspect(dir, manifest);
+  await checkCaptureCut(dir, manifest, target, plan);
+  checkGenerationTarget(manifest, target);
   if (
     (target === "pair" || target === "repair" || target === "finish") &&
     plan.stages[target].inputError

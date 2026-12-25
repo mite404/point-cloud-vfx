@@ -61,6 +61,53 @@ async function withShot(run: (dir: string) => Promise<void>) {
   }
 }
 
+async function captureFixture(dir: string, mode: string) {
+  const source = `${mode}.mkv`;
+  await probeCommand(
+    ["uv", "run", "python", join(repo, "src/capture/render_fixture.py"), join(dir, source), mode],
+    30_000,
+  );
+  return source;
+}
+
+test(
+  "a detected cut blocks the shot runner until the source changes",
+  () =>
+    withShot(async (dir) => {
+      const source = await captureFixture(dir, "cut");
+      const path = join(dir, "shot.json");
+      await Bun.write(path, JSON.stringify({ version: 1, source }));
+      const { stages } = await shot(dir, "run", "assess");
+      expect((await Bun.file(join(dir, stages.assess.output)).json()).verdict).toBe(
+        "new-trim-required",
+      );
+
+      const cut = /cut.*frames 22.*23.*new trim/i;
+      await refused(dir, ["run", "solve"], cut);
+      await refused(dir, ["run", "prepare"], cut);
+      expect((await shot(dir, "status")).stages).toMatchObject({
+        prepare: { state: "pending" },
+        solve: { state: "pending" },
+      });
+
+      const manifest = await Bun.file(path).json();
+      manifest.assessmentOverrides = [{ finding: "parallax", who: "Artist", why: "Reviewed" }];
+      await Bun.write(path, JSON.stringify(manifest));
+      await refused(dir, ["resume", "solve"], cut);
+
+      manifest.source = await captureFixture(dir, "arc");
+      delete manifest.sourceHash;
+      await Bun.write(path, JSON.stringify(manifest));
+      expect((await shot(dir, "run", "solve")).stages.solve.state).toBe("verified");
+      const clean = await shot(dir, "run", "assess");
+      expect((await Bun.file(join(dir, clean.stages.assess.output)).json()).verdict).toBe(
+        "candidate",
+      );
+      expect((await shot(dir, "run", "solve")).stages.solve.state).toBe("verified");
+    }),
+  60_000,
+);
+
 async function approve(dir: string, ceilingCents: number) {
   const { stages } = await shot(dir, "plan", "generation");
   const path = join(dir, "shot.json");
