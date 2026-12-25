@@ -39,3 +39,13 @@ test("approved guide passes preserve colour and occlusion and resume by frame", 
   expect(error).toBe("");
   expect(exit).toBe(0);
 }, 180_000);
+
+test("regional repair tracks moving sign and edge pixels and rejects plate occlusion", async () => {
+  const child = Bun.spawn(
+    ["uv", "run", "--locked", "--offline", "python", "-B", "-m", "src.repair.repair_test"],
+    { stderr: "pipe" },
+  );
+  const [exit, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+  expect(error).toBe("");
+  expect(exit).toBe(0);
+}, 10_000);

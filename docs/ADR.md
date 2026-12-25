@@ -90,7 +90,7 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 
 - Decision: Split one multipart EXR into four passes and save hashes after writing the full frame.
 - Why: Passes must agree on visibility, and losing a late frame should not invalidate earlier ones.
-- Consequence: The bundle and settings identify the store. Publication verifies each frame.
+- Consequence: Each checkpoint names its approval and frame. Publication verifies each frame.
 - Status: Implemented for the approved working camera.
 
 ## Record ComfyUI submission before sending the prompt
@@ -148,5 +148,19 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Why: The source plate can show edits that the Working Camera cannot see.
 - Consequence: Export both padded videos, all four masks, calibrated cameras and a pinned recipe.
 - Status: Implemented as a local dry run for 49-frame shots with unedited geometry.
+
+## Repair from the verified guide camera and plate
+
+- Decision: Checkpoint each guide camera and visible point centres; exclude mirror copies.
+- Why: Sphere fronts bias depth, and a mirrored point can match unrelated plate depth.
+- Consequence: Repair checks the guide footprint and each plate tap against one local surface.
+- Status: Implemented for the registered local stand-in. Real generated shot review is open.
+
+## Verify published generation independently of dispatch
+
+- Decision: Replay the published generation plan with its recorded endpoint for local repair.
+- Why: Access to the original server is unnecessary once the frames have been verified and saved.
+- Consequence: Repair checks provenance and frame digests without using the live dispatch address.
+- Status: Implemented for the local stand-in. Generation approvals still bind the dispatch address.
 
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

@@ -29,7 +29,13 @@ import {
   type Graph,
 } from "../comfy/client.ts";
 import { checkMeridianInputs } from "../comfy/meridian.ts";
-import { lanczosIssue, upscaleGraph, upscaleWorkflow } from "../comfy/upscale.ts";
+import {
+  lanczosIssue,
+  maxUpscaleBatch,
+  upscaleBatchSize,
+  upscaleGraph,
+  upscaleWorkflow,
+} from "../comfy/upscale.ts";
 import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
 import {
   isMatteName,
@@ -76,6 +82,7 @@ const stages = {
   guide: { deps: ["coverage"], files: ["camera.blend"] },
   pair: { deps: ["prepare", "guide"], files: [] },
   generation: { deps: ["guide"], files: [] },
+  repair: { deps: ["prepare", "solve", "guide"], files: [] },
   upscale: { deps: [], files: [] },
   finish: { deps: ["generation"], files: ["grade.json"] },
 } as const;
@@ -103,6 +110,21 @@ const standIn = z.strictObject({
   height: z.int().min(1).max(4096),
   frameCount: z.int().min(1).max(10_000),
 });
+const defectList = z
+  .array(
+    z.strictObject({
+      id: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
+      type: z.string().trim().min(1).max(100),
+      likelyStage: stageName,
+      firstFrame: z.int().nonnegative(),
+      lastFrame: z.int().nonnegative(),
+      matte: z.string().min(1),
+      feather: z.int().min(0).max(256),
+      decision: z.enum(["accept", "decline"]),
+    }),
+  )
+  .min(1)
+  .max(32);
 const manifestSchema = z.strictObject({
   ...shotConfig.shape,
   sourceHash: hash.optional(),
@@ -115,6 +137,7 @@ const manifestSchema = z.strictObject({
   guide: guideOptions.optional(),
   pair: z.strictObject({ padTail: z.boolean().default(false) }).optional(),
   standIn: standIn.optional(),
+  repair: defectList.optional(),
   sceneApproval: z
     .strictObject({ inputHash: hash, approvedBy: z.string().trim().min(1) })
     .optional(),
@@ -214,7 +237,14 @@ type Entry = {
   output?: string;
   outputHash?: string;
   dryRun?: GenerationPlan;
+  repair?: RepairPlan;
   upscale?: UpscalePlan;
+};
+type RepairPlan = {
+  guide: Dimensions;
+  canvas: Dimensions;
+  fit: ReturnType<typeof standInFit>;
+  mattes: { frame: number; id: string; path: string; sha256: string }[];
 };
 
 const manifestPath = "shot.json";
@@ -228,13 +258,11 @@ const masksVersion = 1;
 const cloudVersion = 1;
 const sceneVersion = 9;
 const coverageVersion = 3;
-const guideVersion = 2;
+const guideVersion = 6;
 const pairVersion = 3;
 const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.json`;
 const generationFrame = (frame: number) => `frames/${String(frame).padStart(5, "0")}.png`;
 const plateFrame = (index: number) => `${String(index).padStart(5, "0")}.png`;
-const maxUpscaleBatch = 4;
-const deliveryBudget = 1024 ** 3;
 const upscaleFolders = (model?: string) => (model ? ["control", "frames"] : ["control"]);
 const upscalePngs = (folders: string[], start: number, count: number) =>
   folders.flatMap((folder) =>
@@ -251,6 +279,9 @@ const upscaleFiles = (count: number, batchSize: number, model?: string) => [
 ];
 const standInUploadLimit = 100 * 1024 * 1024;
 const standInPixelLimit = 96 * 1024 * 1024;
+// A checkpoint names its approval and frame, so files restored from elsewhere never match.
+const checkpointRecord = (inputHash: string, frame: number, hashes: string[]) =>
+  `${JSON.stringify({ inputHash, frame, hashes })}\n`;
 const frameRange = (count: number) => Array.from({ length: count }, (_, i) => i + 1);
 const matteFolder = "mattes";
 const maskShape = z.object({
@@ -305,6 +336,8 @@ function artifactNames(stage: Stage, manifest: Manifest) {
   if (stage === "assess") return [artifact, contactSheet];
   if (stage === "generation" && standIn)
     return [artifact, ...frameRange(standIn.frameCount).map(generationFrame)];
+  if (stage === "repair" && standIn)
+    return [artifact, ...frameRange(standIn.frameCount).map((n) => `frames/${plateFrame(n - 1)}`)];
   return [artifact, ...(conform ? (conformArtifacts[stage]?.(conform) ?? []) : [])];
 }
 const isStandIn = (stage: Stage, manifest: Manifest) =>
@@ -628,15 +661,19 @@ async function probeGuide(path: string, fields: string[]) {
   return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
 }
 
+function standInFit(source: Dimensions, { width, height }: Dimensions) {
+  const scale = Math.min(width / source.width, height / source.height);
+  const w = Math.max(1, Math.round(source.width * scale));
+  const h = Math.max(1, Math.round(source.height * scale));
+  return { x: Math.floor((width - w) / 2), y: Math.floor((height - h) / 2), width: w, height: h };
+}
+
 function standInGraph(
   source: Dimensions,
-  { width, height }: Dimensions,
+  canvas: Dimensions,
 ): Pick<GenerationPlan, "graph" | "upload" | "save"> {
-  const scale = Math.min(width / source.width, height / source.height);
-  const fittedWidth = Math.max(1, Math.round(source.width * scale));
-  const fittedHeight = Math.max(1, Math.round(source.height * scale));
-  const left = Math.floor((width - fittedWidth) / 2);
-  const top = Math.floor((height - fittedHeight) / 2);
+  const { width, height } = canvas;
+  const { x: left, y: top, width: fittedWidth, height: fittedHeight } = standInFit(source, canvas);
   const upload = { node: "1", input: "file" };
   const save = { node: "5", input: "filename_prefix" };
   const graph: Graph = {
@@ -668,12 +705,17 @@ function standInGraph(
   return { graph, upload, save };
 }
 
-async function inspectGeneration(dir: string, manifest: Manifest, guide: Entry) {
+async function inspectGeneration(
+  dir: string,
+  manifest: Manifest,
+  guide: Entry,
+  endpoint = Bun.env.COMFYUI_URL ?? "",
+) {
   const settings = manifest.standIn!;
   const dependency = dependencyHash("guide", guide);
   try {
     const { width, height, frameCount } = settings;
-    const address = comfyClient(Bun.env.COMFYUI_URL ?? "").address;
+    const address = comfyClient(endpoint).address;
     const input = await generationInput(dir, generationGuidePath(manifest, guide));
     const dryRun: GenerationPlan = {
       label: "stand-in",
@@ -745,6 +787,76 @@ async function approvedFrame(sequence: string, name: string) {
   return { size: size.data, sha256: await fileHash(file) };
 }
 
+async function repairMattes(dir: string, defects: z.infer<typeof defectList>, canvas: Dimensions) {
+  if (new Set(defects.map(({ id }) => id)).size !== defects.length)
+    throw new Error("Repair defect IDs must be unique.");
+  const mattes = [];
+  for (const { id, firstFrame, lastFrame, matte, decision } of defects) {
+    if (managedPath.test(matte)) throw new Error(`Repair ${id}: matte must be artist-owned.`);
+    if (decision === "decline") continue;
+    await using folder = await checked(dir, matte, true);
+    if (!folder) throw new Error(`Repair ${id}: missing matte folder ${matte}.`);
+    for (let frame = firstFrame; frame <= lastFrame; frame++) {
+      const name = plateFrame(frame);
+      const { size, sha256 } = await approvedFrame(fdPath(folder), name);
+      if (size.width !== canvas.width || size.height !== canvas.height)
+        throw new Error(`Repair ${id}: matte ${name} must match the native canvas.`);
+      mattes.push({ frame, id, path: `${matte}/${name}`, sha256 });
+    }
+  }
+  return mattes;
+}
+
+async function repairGeneration(dir: string, manifest: Manifest, guide: Entry) {
+  const verified = manifest.verified.generation;
+  // Replay the published plan for provenance only. Dispatch still requires the live plan.
+  const attempt = manifest.attempts.findLast(
+    (job) => !job.stage && job.state === "succeeded" && job.inputHash === verified?.inputHash,
+  );
+  if (verified && attempt?.address) {
+    const saved = await inspectGeneration(dir, manifest, guide, attempt.address);
+    if (
+      saved.dryRun &&
+      saved.inputHash === verified.inputHash &&
+      (await verifiedFile(dir, "generation", manifest))
+    ) {
+      return { guide: saved.dryRun.inputs[0].dimensions, outputHash: verified.outputHash };
+    }
+  }
+  throw new Error("Repair requires verified generation output from the current guide and canvas.");
+}
+
+async function inspectRepair(dir: string, manifest: Manifest, stagesPlan: Record<Stage, Entry>) {
+  const dependencies = stages.repair.deps.map((dep) => dependencyHash(dep, stagesPlan[dep]));
+  const defects = manifest.repair;
+  const inputs = ["repair", 3, dependencies, defects];
+  try {
+    const { conform, standIn } = manifest;
+    if (!conform || !standIn || standIn.guide || standIn.frameCount !== conform.frameCount)
+      throw new Error(
+        "Repair requires conformed plate indexes and native frames from the verified guide (no standIn.guide override).",
+      );
+    if (!defects) throw new Error("Set the repair defect list in shot.json.");
+    if (!verifiedDependencies("repair", manifest, stagesPlan))
+      throw new Error(
+        "Repair requires verified prepare, solve and guide outputs. Run those stages separately.",
+      );
+    const invalid = defects.find(
+      ({ firstFrame, lastFrame }) => firstFrame > lastFrame || lastFrame >= conform.frameCount,
+    );
+    if (invalid) throw new Error(`Repair ${invalid.id}: invalid inclusive frame range.`);
+    const canvas = { width: standIn.width, height: standIn.height };
+    const { guide, outputHash } = await repairGeneration(dir, manifest, stagesPlan.guide);
+    const fit = standInFit(guide, canvas);
+    const mattes = await repairMattes(dir, defects, canvas);
+    const repair = { canvas, guide, fit, mattes };
+    return { repair, inputHash: digest(JSON.stringify([...inputs, outputHash, repair])) };
+  } catch (error) {
+    const inputError = message(error);
+    return { inputError, inputHash: digest(JSON.stringify([...inputs, inputError])) };
+  }
+}
+
 async function upscaleFrameNames(
   sequenceDir: string,
   deliveryCount: number,
@@ -812,14 +924,6 @@ async function upscaleModelHash(model?: string) {
   return await fileHash(file);
 }
 
-function deliveryBatchSize(plate: Dimensions) {
-  // Budget four RGB float buffers per delivery frame, including both branches and fit scratch.
-  const bytesPerFrame = plate.width * plate.height * 48;
-  const count = Math.floor(deliveryBudget / bytesPerFrame);
-  if (!count) throw new Error("A delivery frame exceeds the 1 GiB finishing buffer budget.");
-  return Math.min(maxUpscaleBatch, count);
-}
-
 async function inspectUpscale(
   dir: string,
   manifest: Manifest,
@@ -843,7 +947,7 @@ async function inspectUpscale(
       canvas,
       crop,
       frames,
-      batchSize: deliveryBatchSize(plate),
+      batchSize: upscaleBatchSize(plate, crop, !!config.model),
       model: config.model,
       modelSha256,
     };
@@ -984,6 +1088,7 @@ async function inspectStage(
   plan: Record<Stage, Entry>,
 ) {
   if (stage === "pair") return inspectPair(manifest, plan);
+  if (stage === "repair") return inspectRepair(dir, manifest, plan);
   if (stage === "upscale") return inspectUpscale(dir, manifest, sourceHash, plan);
   if (isStandIn(stage, manifest)) return inspectGeneration(dir, manifest, plan.guide);
   return stageInputHash(dir, manifest, sourceHash, stage, plan);
@@ -1515,16 +1620,21 @@ async function writeCoverageOutput(
   }
 }
 
-async function guideCheckpoint(cache: string, frame: number) {
+async function guideCheckpoint(cache: string, inputHash: string, frame: number) {
   await using record = await checked(cache, checkpointName(frame));
   if (!record || (await record.stat()).size > 1024) return;
   const bytes = await record.readFile("utf8");
   const names = frameFiles(frame);
   const hashes = await artifactHashes(cache, names, false);
-  if (hashes && bytes === `${JSON.stringify(hashes)}\n`) return hashes;
+  if (hashes && bytes === checkpointRecord(inputHash, frame, hashes)) return hashes;
 }
 
-async function saveGuideFrame(scratch: string, store: FileHandle, frame: number) {
+async function saveGuideFrame(
+  scratch: string,
+  store: FileHandle,
+  inputHash: string,
+  frame: number,
+) {
   const cache = fdPath(store);
   const names = frameFiles(frame);
   const record = checkpointName(frame);
@@ -1539,15 +1649,15 @@ async function saveGuideFrame(scratch: string, store: FileHandle, frame: number)
   if (!hashes) throw new Error(`Guide frame ${frame} is incomplete.`);
   const temp = join(cache, "checkpoint.tmp");
   await rm(temp, { force: true });
-  await writeNew(temp, `${JSON.stringify(hashes)}\n`);
+  await writeNew(temp, checkpointRecord(inputHash, frame, hashes));
   await rename(temp, join(cache, record));
   await store.sync();
 }
 
-async function copyGuideFrames(cache: string, frames: string, count: number) {
+async function copyGuideFrames(cache: string, frames: string, inputHash: string, count: number) {
   await mkdir(frames);
   for (const frame of frameRange(count)) {
-    const hashes = await guideCheckpoint(cache, frame);
+    const hashes = await guideCheckpoint(cache, inputHash, frame);
     if (!hashes) throw new Error(`Guide frame ${frame} lost verification.`);
     const names = frameFiles(frame);
     for (const name of names) {
@@ -1557,7 +1667,7 @@ async function copyGuideFrames(cache: string, frames: string, count: number) {
     }
     if (JSON.stringify(await artifactHashes(frames, names, true)) !== JSON.stringify(hashes))
       throw new Error(`Guide frame ${frame} changed during publication.`);
-    await writeNew(join(frames, checkpointName(frame)), `${JSON.stringify(hashes)}\n`);
+    await writeNew(join(frames, checkpointName(frame)), checkpointRecord(inputHash, frame, hashes));
   }
 }
 
@@ -1565,6 +1675,7 @@ async function renderMissingGuideFrames(
   dir: string,
   manifest: Manifest,
   store: FileHandle,
+  inputHash: string,
   missing: number[],
   settings: Parameters<typeof renderGuide>[2],
   cancellation: () => Promise<void>,
@@ -1574,7 +1685,7 @@ async function renderMissingGuideFrames(
     await snapshotSceneBundle(dir, manifest, scratch, "coverage");
     await cancellation();
     await renderGuide(await realpath(scratch), missing, settings, async (frame) => {
-      await saveGuideFrame(scratch, store, frame);
+      await saveGuideFrame(scratch, store, inputHash, frame);
       await cancellation();
     });
   } finally {
@@ -1634,19 +1745,20 @@ async function writeGuideOutput(
   const cache = fdPath(store);
   const missing = [];
   for (const frame of frameRange(count))
-    if (!(await guideCheckpoint(cache, frame))) missing.push(frame);
+    if (!(await guideCheckpoint(cache, inputHash, frame))) missing.push(frame);
   if (missing.length)
     await renderMissingGuideFrames(
       dir,
       manifest,
       store,
+      inputHash,
       missing,
       { ...settings, plate: provenance.plate },
       cancellation,
     );
   const candidate = fdPath(staging, process.pid);
   const frames = join(candidate, "frames");
-  await copyGuideFrames(cache, frames, count);
+  await copyGuideFrames(cache, frames, inputHash, count);
   await cancellation();
   await guideClips(frames, candidate, settings.percentage);
   await using image = await checked(frames, frameFiles(1)[0]!);
@@ -1683,29 +1795,29 @@ async function writeGuideOutput(
   return expected;
 }
 
-async function snapshotPairBundle(
+async function snapshotStageFiles(
   root: string,
-  scratch: string,
   manifest: Manifest,
-  stage: "prepare" | "guide",
+  stage: Stage,
+  destination: (name: string) => string | undefined,
 ) {
   const verified = manifest.verified[stage];
-  if (!verified) throw new Error(`Pair requires verified ${stage}.`);
+  if (!verified) throw new Error(`Missing verified ${stage}.`);
   await using bundle = await checked(root, `${managed}/${outputDir(stage, verified.id)}`, true);
   if (!bundle) throw new Error(`Missing verified ${stage} directory.`);
   const hashes = [];
   for (const name of artifactNames(stage, manifest)) {
     await using input = await checked(fdPath(bundle), name);
-    if (!input) throw new Error(`Missing pair input ${stage}/${name}.`);
-    if ([artifact, "plate.mov"].includes(name) || name.endsWith("-colour.png")) {
-      const path = join(scratch, name === artifact ? `${stage}.json` : name);
+    if (!input) throw new Error(`Missing verified input ${stage}/${name}.`);
+    const path = destination(name);
+    if (path) {
       await copyFile(fdPath(input), path, constants.COPYFILE_EXCL);
       await using copy = await open(path, readFlags);
       hashes.push(await fileHash(copy));
     } else hashes.push(await fileHash(input));
   }
   if (outputDigest(hashes) !== verified.outputHash)
-    throw new Error(`Verified ${stage} changed before pairing.`);
+    throw new ShotStop("blocked", `Verified ${stage} changed during snapshot.`);
 }
 
 async function readPairFrameMap(scratch: string, count: number) {
@@ -1754,7 +1866,10 @@ async function writePairOutput(
   try {
     await mkdir(join(scratch, "frames"));
     for (const stage of stages.pair.deps) {
-      await snapshotPairBundle(fdPath(root), scratch, manifest, stage);
+      await snapshotStageFiles(fdPath(root), manifest, stage, (name) => {
+        if (name === artifact) return join(scratch, `${stage}.json`);
+        if (name === "plate.mov" || name.endsWith("-colour.png")) return join(scratch, name);
+      });
       await cancellation();
     }
     const { plateRecord, guideFrames } = await readPairFrameMap(scratch, count);
@@ -1784,6 +1899,112 @@ async function writePairOutput(
   }
 }
 
+async function writeRepairOutput(
+  root: FileHandle,
+  staging: FileHandle,
+  manifest: Manifest,
+  { inputHash, repair }: Entry,
+  files: string[],
+  cancellation: () => Promise<void>,
+) {
+  const dir = fdPath(root);
+  const candidate = fdPath(staging, process.pid);
+  const scratch = await mkdtemp(join(candidate, "repair-inputs-"));
+  const { mattes, canvas, guide, fit } = repair!;
+  const frames = new Set(mattes.map(({ frame }) => frame));
+  const depths = new Set(
+    [...frames].map((frame) => `depths/${plateFrame(frame).replace(/png$/, "exr")}`),
+  );
+  const geometry = new Set(
+    [...frames].flatMap((frame) =>
+      frameFiles(frame + 1)
+        .filter((name) => /-(repair\.exr|camera\.json)$/.test(name))
+        .map((name) => `frames/${name}`),
+    ),
+  );
+  try {
+    const outputFrames = join(candidate, "frames");
+    await mkdir(outputFrames);
+    await snapshotStageFiles(dir, manifest, "generation", (name) => {
+      if (name !== artifact)
+        return join(outputFrames, plateFrame(Number(basename(name, ".png")) - 1));
+    });
+    if (frames.size) {
+      const selections = {
+        prepare: (name: string) => (name === "plate.mov" ? join(scratch, name) : undefined),
+        solve: (name: string) =>
+          name === artifact
+            ? join(scratch, "solve.json")
+            : name === "cameras.npz" || depths.has(name)
+              ? join(scratch, basename(name))
+              : undefined,
+        guide: (name: string) => (geometry.has(name) ? join(scratch, basename(name)) : undefined),
+      };
+      for (const stage of ["prepare", "solve", "guide"] as const) {
+        await cancellation();
+        await snapshotStageFiles(dir, manifest, stage, selections[stage]);
+      }
+      for (const { id, frame, path, sha256 } of mattes) {
+        await using matte = await checked(dir, path);
+        if (
+          !matte ||
+          (await snapshotMatte(matte, `${id}-${plateFrame(frame)}`, {
+            dir: scratch,
+            byteLimit: 64 * 1024 + 4 * canvas.width * canvas.height,
+          })) !== sha256
+        )
+          throw new ShotStop("blocked", `Repair matte changed: ${path}`);
+      }
+    }
+    const plan = { guide, canvas, fit, scene: manifest.scene ?? {}, defects: manifest.repair };
+    await writeNew(join(scratch, "plan.json"), JSON.stringify(plan));
+    await cancellation();
+    const bytes = await probeCommand(
+      [
+        "uv",
+        "run",
+        "--locked",
+        "--offline",
+        "--directory",
+        join(import.meta.dir, "../.."),
+        "python",
+        "-B",
+        "-m",
+        "src.repair.repair",
+        scratch,
+      ],
+      300_000,
+    );
+    const result = z
+      .looseObject({ error: z.string().optional() })
+      .parse(JSON.parse(new TextDecoder().decode(bytes)));
+    if (result.error) throw new ShotStop("blocked", `Repair: ${result.error}`);
+    await writeNew(
+      join(candidate, artifact),
+      `${JSON.stringify(
+        {
+          stage: "repair",
+          inputHash,
+          ...result,
+          canvas,
+          fit,
+          defects: manifest.repair,
+          native: manifest.verified.generation,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const expected = await outputHash(candidate, files, true);
+    if (!expected) throw new Error("Repair did not produce all expected artifacts.");
+    await using folder = await checked(candidate, "frames", true);
+    await folder!.sync();
+    return expected;
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 function unknownComfy(reason: string) {
   return new ShotStop(
     "blocked",
@@ -1791,14 +2012,29 @@ function unknownComfy(reason: string) {
   );
 }
 
+// FFmpeg's showinfo log → each decoded frame's time in seconds and size.
+async function* decodedFrames(log: Readable) {
+  let tick = NaN;
+  for await (const line of createInterface({ input: log })) {
+    const base = /^\[Parsed_showinfo_\d+ @ [^\]]+\] config in time_base: (\d+)\/(\d+)/.exec(line);
+    if (base) tick = +base[1]! / +base[2]!;
+    const frame =
+      /^\[Parsed_showinfo_\d+ @ [^\]]+\]\s+n:\s*\d+ pts:\s*(\S+) .*\bs:(\d+)x(\d+)\b/.exec(line);
+    if (frame) yield { time: +frame[1]! * tick, width: +frame[2]!, height: +frame[3]! };
+  }
+}
+
 async function countGuideFrames(log: Readable, source: Dimensions, frameCount: number) {
   let seen = 0;
-  for await (const line of createInterface({ input: log })) {
-    const size = /^\[Parsed_showinfo_\d+ @ [^\]]+\]\s+n:\s*\d+ .*\bs:(\d+)x(\d+)\b/.exec(line);
-    if (!size) continue;
+  let start = 0;
+  for await (const { time, width, height } of decodedFrames(log)) {
+    if (seen === 0) start = time;
+    // Matroska rounds each timestamp to a millisecond, so two can differ by one.
+    if (!(Math.abs(time - start - seen / 24) < 0.0015))
+      throw new ShotStop("blocked", `Guide clip must play at 24 fps; frame ${seen + 1} is off.`);
     if (++seen > frameCount)
       throw new ShotStop("blocked", `Guide clip has more than ${frameCount} frames.`);
-    if (+size[1]! !== source.width || +size[2]! !== source.height)
+    if (width !== source.width || height !== source.height)
       throw new ShotStop("blocked", "Guide clip frame dimensions change within the video.");
   }
   return seen;
@@ -1908,7 +2144,7 @@ async function submitGeneration(
     plan.costCents,
     plan.address,
   );
-  return submitComfy(root, manifest, attempt, client, graph);
+  return await submitComfy(root, manifest, attempt, client, graph);
 }
 
 async function submitComfy(
@@ -1956,7 +2192,8 @@ async function recordComfyCancellation(
 
 function generationCancelled(attempt: Attempt, state: string, stopped?: "queued" | "running") {
   return (
-    attempt.cancelRequested && (state === "failed" || (state === "missing" && stopped === "queued"))
+    attempt.cancelRequested &&
+    (state === "interrupted" || (state === "missing" && stopped === "queued"))
   );
 }
 
@@ -1975,9 +2212,10 @@ function requireComfyProgress(
   }
   if (job.state === "missing")
     throw unknownComfy(`Prompt ${promptId} is absent from queue and history.`);
-  if (job.state === "failed") {
+  if (job.state === "failed" || job.state === "interrupted") {
     attempt.state = "failed";
-    throw new Error(`ComfyUI prompt ${promptId} failed: ${job.reason}`);
+    const reason = job.state === "failed" ? job.reason : "It was interrupted in ComfyUI.";
+    throw new Error(`ComfyUI prompt ${promptId} failed: ${reason}`);
   }
   return job;
 }
@@ -2048,7 +2286,15 @@ async function collectComfy(
 }
 
 const failureName = (id: string) => `generation-failure-${id}.json`;
+const upscaleFailureName = (id: string) => `upscale-failure-${id}.json`;
 class GenerationEvidenceError extends Error {}
+
+function invalidOutput(id: string) {
+  return new ShotStop(
+    "blocked",
+    `ComfyUI returned invalid frames. See ${managed}/${failureName(id)}. Correct the plan and approve it again.`,
+  );
+}
 
 function recoverableAttempt(attempts: Attempt[], inputHash: string, address: string) {
   const openAttempt = attempts.find(({ state }) => state === "unknown");
@@ -2059,11 +2305,7 @@ function recoverableAttempt(attempts: Attempt[], inputHash: string, address: str
   const recorded =
     openAttempt ??
     attempts.findLast((attempt) => attempt.inputHash === inputHash && attempt.address === address);
-  if (recorded?.state === "invalid-output")
-    throw new ShotStop(
-      "blocked",
-      `ComfyUI returned invalid frames. See ${managed}/${failureName(recorded.id)}. Correct the plan and approve it again.`,
-    );
+  if (recorded?.state === "invalid-output") throw invalidOutput(recorded.id);
   if (recorded && ["unknown", "completed", "succeeded"].includes(recorded.state)) return recorded;
 }
 
@@ -2140,11 +2382,12 @@ async function saveGenerationFailure(
       ),
     ...captured,
   };
+  const path = join(fdPath(workDir), failureName(attempt.id));
+  const temp = `${path}.tmp`;
   try {
-    await writeNew(
-      join(fdPath(workDir), failureName(attempt.id)),
-      `${JSON.stringify(evidence, null, 2)}\n`,
-    );
+    await rm(temp, { force: true });
+    await writeNew(temp, `${JSON.stringify(evidence, null, 2)}\n`);
+    await rename(temp, path);
     await workDir.sync();
   } catch (cause) {
     throw new GenerationEvidenceError(
@@ -2171,6 +2414,12 @@ async function writeGeneration(
   const attempt =
     recoverableAttempt(manifest.attempts, inputHash, plan.address) ??
     (await submitGeneration(root, work, staging, manifest, active, inputHash, plan, client));
+  // The evidence is saved before the attempt's state, so a crash between them leaves only the file.
+  await using failure = await checked(work, failureName(attempt.id));
+  if (failure) {
+    attempt.state = "invalid-output";
+    throw invalidOutput(attempt.id);
+  }
   const outputs = await collectComfy(root, work, manifest, active, attempt, client);
   await checkCancellation(work, active.id);
   const candidate = fdPath(staging);
@@ -2246,6 +2495,11 @@ async function upscaleBatchAttempt(
   const recorded = manifest.attempts.findLast(
     (attempt) => attempt.stage === "upscale" && attempt.inputHash === batchHash,
   );
+  if (recorded?.state === "completed") {
+    // The evidence is saved before the state, so a crash between them leaves only the file.
+    await using failure = await checked(work, upscaleFailureName(recorded.id));
+    if (failure) recorded.state = "invalid-output";
+  }
   if (recorded && ["unknown", "completed"].includes(recorded.state)) return recorded;
   if (manifest.attempts.some((attempt) => attempt.state === "unknown"))
     throw unknownComfy(
@@ -2354,7 +2608,7 @@ async function collectUpscaleBatch(
     }
   } catch (error) {
     if (!(error instanceof InvalidComfyOutput)) throw error;
-    const evidence = `upscale-failure-${attempt.id}.json`;
+    const evidence = upscaleFailureName(attempt.id);
     await writeNew(
       join(work, evidence),
       JSON.stringify({ promptId: attempt.promptId, start, count, reason: error.message }),
@@ -2433,6 +2687,7 @@ async function checkpointUpscaleBatch(
   return attempt.batchOutput;
 }
 
+// Copies a saved batch into the candidate. Returns false and removes the copies if it was damaged.
 async function restoreUpscaleBatch(
   work: string,
   candidate: string,
@@ -2440,19 +2695,18 @@ async function restoreUpscaleBatch(
   files: string[],
 ) {
   await using batch = await checked(work, checkpoint.directory, true);
-  const error = () =>
-    new Error(`Upscale batch checkpoint ${checkpoint.directory} is missing or changed.`);
-  if (!batch) throw error();
-  for (const name of files) {
-    await using file = await checked(fdPath(batch), name);
-    if (!file) throw error();
+  for (const name of batch ? files : []) {
+    await using file = await checked(fdPath(batch!), name);
+    if (!file) break;
     await copyFile(
       fdPath(file),
       join(candidate, name),
       constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL,
     );
   }
-  if ((await outputHash(candidate, files)) !== checkpoint.sha256) throw error();
+  if ((await outputHash(candidate, files)) === checkpoint.sha256) return true;
+  await Promise.all(files.map((name) => rm(join(candidate, name), { force: true })));
+  return false;
 }
 
 async function writeUpscale(
@@ -2487,9 +2741,11 @@ async function writeUpscale(
       plan,
       batchHash,
     );
-    const cached =
-      attempt.batchOutput ??
-      (await checkpointUpscaleBatch(
+    const files = upscalePngs(folders, start, batch.length);
+    const restore = (saved: NonNullable<Attempt["batchOutput"]>) =>
+      restoreUpscaleBatch(work, candidate, saved, files);
+    if (!attempt.batchOutput || !(await restore(attempt.batchOutput))) {
+      const saved = await checkpointUpscaleBatch(
         root,
         work,
         manifest,
@@ -2499,8 +2755,10 @@ async function writeUpscale(
         plan,
         start,
         batch.length,
-      ));
-    await restoreUpscaleBatch(work, candidate, cached, upscalePngs(folders, start, batch.length));
+      );
+      if (!(await restore(saved)))
+        throw new Error(`Upscale batch ${saved.directory} changed while it was copied.`);
+    }
     await publishUpscalePrompt(work, candidate, attempt, start, nodes);
     promptIds.push(attempt.promptId);
   }
@@ -2613,6 +2871,7 @@ async function publishStage(
   await using staging = await open(temp, directoryFlags);
   const candidate = fdPath(staging);
   const files = artifactNames(stage, manifest);
+  const cancellation = () => checkCancellation(work, id);
   const generation = isStandIn(stage, manifest)
     ? await writeGeneration(
         root,
@@ -2639,14 +2898,29 @@ async function publishStage(
           active,
           await checkStageInputs(root, manifest, stage, inputHash),
         )
-      : await writeStageOutput(root, staging, manifest, stage, inputHash, files, () =>
-          checkCancellation(work, id),
-        ).catch((error: unknown) => {
-          if (stage !== "solve" || !manifest.conform || error instanceof ShotStop) throw error;
-          throw new Error(`${message(error)} Evidence: ${managed}/${basename(temp)}/`, {
-            cause: error,
-          });
-        }));
+      : stage === "repair"
+        ? await writeRepairOutput(
+            root,
+            staging,
+            manifest,
+            await checkStageInputs(root, manifest, stage, inputHash),
+            files,
+            cancellation,
+          )
+        : await writeStageOutput(
+            root,
+            staging,
+            manifest,
+            stage,
+            inputHash,
+            files,
+            cancellation,
+          ).catch((error: unknown) => {
+            if (stage !== "solve" || !manifest.conform || error instanceof ShotStop) throw error;
+            throw new Error(`${message(error)} Evidence: ${managed}/${basename(temp)}/`, {
+              cause: error,
+            });
+          }));
   if (process.env.SHOT_FIXTURE_DELAY === stage) await Bun.sleep(1000);
   await checkCancellation(work, id);
   await verifyOutput(candidate, stage, manifest, expected);
@@ -2787,13 +3061,16 @@ async function execute(root: FileHandle, manifest: Manifest, target: Stage, resu
   checkGenerationTarget(manifest, target);
   const dir = fdPath(root);
   const plan = await inspect(dir, manifest);
-  if (target === "pair" && plan.stages.pair.inputError) {
+  if ((target === "pair" || target === "repair") && plan.stages[target].inputError) {
     manifest.run = newRun(target, target);
     return failRun(
       root,
       manifest,
       manifest.run,
-      new ShotStop("blocked", `${plan.stages.pair.inputError} Correct the input and use resume.`),
+      new ShotStop(
+        "blocked",
+        `${plan.stages[target].inputError} Correct the input and use resume.`,
+      ),
     );
   }
   const queue = ordered(target, manifest).filter(

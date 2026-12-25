@@ -107,7 +107,7 @@ def write_points(root, counts, preview, size, affine):
                 del points
 
 
-def scene_transform(settings):
+def world_from_solve(settings, solve_scale):
     origin = np.zeros(3)
     up = np.array([0, -1, 0])
     if "ground" in settings:
@@ -125,13 +125,18 @@ def scene_transform(settings):
     basis = np.stack((right, np.cross(up, right), up))
 
     factor = 1.0
+    scale = dict(units=solve_scale["units"])
     if "distance" in settings:
         distance = settings["distance"]
         length = np.linalg.norm(np.asarray(distance["toPoint"]) - distance["fromPoint"])
         if not np.isfinite(length) or length == 0:
             raise ValueError("Scale anchor endpoints must be a finite, nonzero distance apart")
         factor = distance["metres"] / length
-    return basis, origin, factor
+        scale = dict(units="metres", metresPerUnit=factor)
+    elif scale["units"] == "metres":
+        scale["metresPerUnit"] = 1  # The solve already used metres.
+    affine = np.column_stack((basis * factor, -(basis @ origin) * factor))
+    return affine, basis, scale
 
 
 def describe(root, settings):
@@ -157,14 +162,7 @@ def describe(root, settings):
         or min(pixel[0, 0], pixel[1, 1]) <= 0
     ):
         raise ValueError("Scene requires an axis-aligned solve-to-plate pixel transform")
-
-    basis, origin, factor = scene_transform(settings)
-    scale = dict(units=solve["scale"]["units"])
-    if "distance" in settings:
-        scale = dict(units="metres", metresPerUnit=factor)
-    elif scale["units"] == "metres":
-        scale["metresPerUnit"] = 1  # The solve already used metres.
-    affine = np.column_stack((basis * factor, -(basis @ origin) * factor))
+    affine, basis, scale = world_from_solve(settings, solve["scale"])
 
     width, height = (solve["plate"][k] for k in ("width", "height"))
     # Horizontal sensor fit uses the plate width even for portrait plates.

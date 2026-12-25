@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from src.conform.plate import decoded_pictures, ffmpeg
-from src.scene.inputs import scene_transform
+from src.scene.inputs import world_from_solve
 
 MODELS = {"384p": (672, 384, "384p49_step=30000"), "720p": (1280, 720, "720p49_step=3000")}
 WAN = "Wan2.1-T2V-14B"
@@ -31,7 +31,7 @@ def fit(source, width, height):
 
 
 def camera_archive(path, frames, calibration, guide_size, fitted, padding):
-    basis, origin, factor = scene_transform(calibration)
+    affine, basis, _ = world_from_solve(calibration, dict(units="solve"))
     poses = np.array([frame["pose"] for frame in frames], dtype=np.float64)
     k = np.array([frame["k"] for frame in frames], dtype=np.float64)
     rotations = poses[:, :3, :3].copy()
@@ -43,7 +43,7 @@ def camera_archive(path, frames, calibration, guide_size, fitted, padding):
         raise ValueError("Vista4D requires rigid cameras with positive focal lengths")
     # Undo scene alignment in world space and Blender's Y-up/Z-back camera axes locally.
     poses[:, :3, :3] = basis.T @ rotations @ np.diag([1, -1, -1])
-    poses[:, :3, 3] = poses[:, :3, 3] @ basis / factor + origin
+    poses[:, :3, 3] = np.linalg.solve(affine[:, :3], (poses[:, :3, 3] - affine[:, 3]).T).T
     ratio = np.asarray(fitted) / guide_size
     k[:, :2] *= ratio
     k[:, 2:] = k[:, 2:] * ratio + [padding["left"], padding["top"]]
