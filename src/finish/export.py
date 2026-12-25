@@ -106,9 +106,25 @@ def inspect(path, width, height, count, codec, profile):
 def export(scratch, destination, frames_dir, grade):
     plate = json.loads((scratch / "prepare.json").read_text())
     picture = plate["picture"]
-    width, height = picture["uprightSize"]
     crop = picture["crop"]
-    x, y, w, h = (crop[key] for key in ("x", "y", "width", "height"))
+    x, y, width, height = (crop[key] for key in ("x", "y", "width", "height"))
+    size = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0:s=x",
+            scratch / "plate.mov",
+        ],
+        text=True,
+    ).strip()
+    if size != f"{width}x{height}":
+        raise ValueError(f"Conform crop does not match the verified plate ({size})")
     count = len(plate["frames"])
     # OpenCV's destination-to-source map puts the cropped, rectified picture back into lens space.
     lens = np.load(scratch / "lens.npz") if grade["redistort"] else nullcontext({})
@@ -179,17 +195,16 @@ def export(scratch, destination, frames_dir, grade):
     cv.setNumThreads(2)
     with lens as maps, subprocess.Popen(args, stdin=subprocess.PIPE) as encoder:
         distortion = maps.get("distorted_to_undistorted")
-        canvas = np.zeros((height, width, 3), np.uint8)
+        if distortion is not None:
+            # Both sides of the saved map use upright coordinates; the delivery is crop-local.
+            distortion = distortion[y : y + height, x : x + width] - np.array([x, y], np.float32)
         try:
             for frame in range(count):
                 image = cv.imread(str(frames_dir / f"{frame:05}.png"), cv.IMREAD_COLOR)
-                if image is None or image.shape != (h, w, 3):
+                if image is None or image.shape != (height, width, 3):
                     raise ValueError(f"Upscale frame {frame} does not match the conformed crop")
-                canvas[y : y + h, x : x + w] = image
                 if distortion is not None:
-                    image = cv.remap(canvas, distortion, None, cv.INTER_LINEAR)
-                else:
-                    image = canvas
+                    image = cv.remap(image, distortion, None, cv.INTER_LINEAR)
                 encoder.stdin.write(memoryview(image).cast("B"))
             encoder.stdin.close()
             if encoder.wait():

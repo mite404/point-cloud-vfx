@@ -259,24 +259,32 @@ bun run shot run shots/take-a finish
 Open `stages.finish.output` for the report. Beside it are `preview-master.mov` (ProRes 422 HQ,
 PCM) and `preview-review.mp4` (H.264, AAC). Both have square pixels, a limited-range Rec.709
 picture and one frame for each conformed index at 24 fps. Upscale removes conditioning bars and
-tail holds first. Finish returns the image to its recorded position in the upright source frame
-and fills discarded edges with black before grading. It takes sound from the conformed source
-range or adds digital silence. Changing only `grade.json` reruns finish and keeps the previous
-exports intact.
+tail holds first. Finish keeps the artist's conform crop at its actual plate size. If requested,
+it applies the lens map once in the crop's coordinates. It takes sound from the conformed
+source range or adds digital silence. Changing only `grade.json` reruns finish and keeps the
+previous exports intact.
 
-Use `finishNotes` in `shot.json` to record `standIns`, `generatedRegions`, and `aiAssistance` as
-arrays of strings. An empty array states that none apply; omitting notes leaves these details
-unreported. The CLI reports `delivery: "preview"` for a verified export. This path never marks a
-shot finished, even when the operator declares no stand-ins. Real generation and editor approval
-remain open under ETH-188 and ETH-189.
+Set `finishNotes` in `shot.json` before exporting. Declare `standIns`, `generatedRegions`, and
+`aiAssistance` as arrays of strings. Use an empty array when you have nothing to add to the known
+provenance. For a local generated or repaired sequence, set `finishNotes.origin` to
+`{"stage":"generation","outputHash":"<stages.generation.outputHash>"}` or use `repair` and its
+corresponding hash. Finish checks the approved PNGs against that output, records the known local
+stand-in, and refuses stale approval when the guide changes. An external sequence on a shot with
+no guide or stand-in uses declarations only. The CLI reports `delivery: "preview"`; real
+generation and editor approval remain open under ETH-188 and ETH-189.
+
+If a shot has both a Meridian pair and a stand-in, use the stand-in's actual framing for its
+PNG sequence. The rehearsal writes a separate `upscale.pairRecord` from the repair result's
+`canvas` and `fit`. This keeps the Meridian canvas out of the local upscale.
 
 ### Rehearse Take A on the CPU orb
 
 Use a local checksum-pinned Take A, Baku and loopback ComfyUI 0.50.0. The fixture uses made-up
 depth and camera poses, hand-drawn dancer mattes on three frames, the no-model generation graph,
 an explicit decline of regional repair, and the Lanczos upscale control. It kills the coverage
-run before publication and resumes from the verified scene. It then changes only the grade and
-checks that the upstream output records stay the same. It requests no weights or paid compute.
+run before publication and resumes from the verified scene. It verifies both Meridian condition
+clips against that guide, then uses the separate stand-in fit to upscale. It changes only the grade
+and checks that upstream outputs stay the same. It requests no weights or paid compute.
 
 ```sh
 scripts/fetch-clips.sh
@@ -293,12 +301,11 @@ RGB code values of error on the neutral patches, check frame order after droppin
 and locate a click within one frame of its expected position. They also check digital silence.
 
 On 2026-12-25, one CPU rehearsal with Baku 0.7.5, ComfyUI 0.50.0 and FFmpeg 7.1.6 took
-**10 minutes 21 seconds**, including the interruption, resume and regrade. `/usr/bin/time`
-reported **758,584 KiB** maximum resident memory for the timed job. That excludes the already
+**11 minutes 35 seconds**, including the pair, interruption, resume and regrade. `/usr/bin/time`
+reported **745,604 KiB** maximum resident memory for the timed job. That excludes the already
 running ComfyUI service and is not combined peak memory. The shot outputs and approved frames
-used **1.23 GiB** on disk, excluding ComfyUI's cache and the evidence copies. Both files decoded
+used **1.26 GiB** on disk, excluding ComfyUI's cache and the evidence copies. Both files decoded
 at **1920 × 1080, 24 fps and 73 frames** with digital silence because Take A has no source audio.
-The rehearsal follows the local generation branch, so it does not export Meridian condition pairs.
 
 ## Run a stand-in on local ComfyUI
 

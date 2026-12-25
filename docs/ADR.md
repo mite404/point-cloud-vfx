@@ -158,9 +158,9 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 
 ## Export previews from verified picture and sound
 
-- Decision: Finish snapshots the approved upscale and the conformed plate, then encodes both files.
+- Decision: Finish encodes the approved upscale at the conformed plate size and uses its audio.
 - Why: The picture already uses the plate indexes, and the plate audio already covers the exact trim.
-- Consequence: Grade edits only replace finish outputs; discarding a crop does not invent edges.
+- Consequence: A camera edit invalidates derived approval; a grade edit only replaces finish output.
 - Status: Preview only. No local route can mark an export finished.
 
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

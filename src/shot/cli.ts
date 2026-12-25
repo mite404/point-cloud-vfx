@@ -117,6 +117,7 @@ const gradeSettings = z.strictObject({
   redistort: z.boolean().default(false),
 });
 const finishNotes = z.strictObject({
+  origin: z.strictObject({ stage: z.enum(["generation", "repair"]), outputHash: hash }).optional(),
   standIns: z.array(z.string().trim().min(1).max(500)).max(32),
   generatedRegions: z.array(z.string().trim().min(1).max(500)).max(32),
   aiAssistance: z.array(z.string().trim().min(1).max(500)).max(32),
@@ -976,9 +977,49 @@ async function inspectUpscale(
   }
 }
 
+async function checkFinishOrigin(dir: string, manifest: Manifest, plan: Record<Stage, Entry>) {
+  const notes = manifest.finishNotes;
+  if (!notes) throw new Error("Declare finishNotes before publishing a preview.");
+  const origin = notes.origin;
+  if (!origin) {
+    if (manifest.standIn || manifest.verified.guide)
+      throw new Error("Approve the current derived sequence in finishNotes.origin.");
+    return;
+  }
+  const selected = plan[origin.stage];
+  if (selected.state !== "verified" || selected.outputHash !== origin.outputHash)
+    throw new Error(
+      "Derived sequence approval is stale. Verify the current guide and approve its new output.",
+    );
+  await checkApprovedFrameCopies(
+    dir,
+    origin.stage,
+    selected.output!,
+    plan.upscale.upscale?.frames ?? [],
+  );
+}
+
+async function checkApprovedFrameCopies(
+  dir: string,
+  stage: "generation" | "repair",
+  output: string,
+  frames: UpscalePlan["frames"],
+) {
+  for (const [index, { sha256 }] of frames.entries()) {
+    const name =
+      stage === "generation" ? generationFrame(index + 1) : `frames/${plateFrame(index)}`;
+    await using frame = await checked(dir, join(output, "..", name));
+    if (!frame || (await fileHash(frame)) !== sha256)
+      throw new Error(
+        `Approved PNG at index ${index} does not match the declared ${stage} output.`,
+      );
+  }
+}
+
 async function inspectFinish(dir: string, manifest: Manifest, plan: Record<Stage, Entry>) {
   try {
     if (!manifest.conform) throw new Error("Finish requires a conformed plate.");
+    await checkFinishOrigin(dir, manifest, plan);
     await using file = await checked(dir, "grade.json");
     if (!file) throw new Error("Create grade.json (use {} for a neutral grade).");
     if ((await file.stat()).size > 4096) throw new Error("grade.json exceeds 4096 bytes.");
@@ -990,12 +1031,13 @@ async function inspectFinish(dir: string, manifest: Manifest, plan: Record<Stage
     const inputHash = digest(
       JSON.stringify([
         "finish",
-        1,
+        2,
         deps,
         bytes,
         manifest.finishNotes,
         manifest.standIn,
         manifest.repair,
+        manifest.finishNotes?.origin && plan.guide.outputHash,
       ]),
     );
     return { inputHash, grade };
@@ -1895,6 +1937,29 @@ async function encodePreview(
   return result;
 }
 
+function finishDisclosures(manifest: Manifest) {
+  const { origin, standIns, generatedRegions, aiAssistance } = manifest.finishNotes!;
+  const generated = origin && manifest.verified.generation;
+  return {
+    origin,
+    standIns: generated
+      ? ["Local ComfyUI generation without model inference", ...standIns]
+      : standIns,
+    generatedRegions: generated
+      ? [
+          `Guide content across frames 0–${manifest.standIn!.frameCount - 1} used the local stand-in`,
+          ...generatedRegions,
+        ]
+      : generatedRegions,
+    aiAssistance: manifest.upscale?.model
+      ? [`Upscale model: ${manifest.upscale.model}`, ...aiAssistance]
+      : aiAssistance,
+    guide: origin && manifest.verified.guide,
+    generation: generated,
+    repair: origin?.stage === "repair" ? manifest.verified.repair : undefined,
+  };
+}
+
 async function writeFinishOutput(
   root: FileHandle,
   staging: FileHandle,
@@ -1936,10 +2001,7 @@ async function writeFinishOutput(
           ...result,
           grade,
           sourceSha256: manifest.sourceHash,
-          standIns: null,
-          generatedRegions: null,
-          aiAssistance: null,
-          ...manifest.finishNotes,
+          ...finishDisclosures(manifest),
           settings: {
             conform: manifest.conform,
             standIn: manifest.standIn,

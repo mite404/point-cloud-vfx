@@ -912,13 +912,10 @@ async function finishTakeA(dir: string, env: Record<string, string>, evidence: s
       standIns: [
         "Made-up depth and camera poses from the offline solve fixture",
         "Hand-drawn subject mattes on frames 0, 36 and 72; other subject and all sky mattes are empty",
-        "Local ComfyUI generation without a model",
         "Regional repair declined on made-up geometry",
         "Lanczos control upscale without a model",
       ],
-      generatedRegions: [
-        "Full guide canvas on frames 0–72 is the no-model generation stand-in; no model-generated pixels or accepted repair regions",
-      ],
+      generatedRegions: [],
       aiAssistance: [
         "Amp assisted with the implementation and rehearsal; no inference generated the preview pixels or audio",
       ],
@@ -937,18 +934,43 @@ async function finishTakeA(dir: string, env: Record<string, string>, evidence: s
     },
   });
   const guide = await shot(dir, env, "run", "guide");
+  const paired = await shot(dir, env, "run", "pair");
+  const pair = await Bun.file(join(dir, paired.stages.pair.output)).json();
+  expect(pair).toMatchObject({ fps: 24, inputFrameCount: 73, frameCount: 73 });
   const local = { ...env, COMFYUI_URL: url.origin };
   const planned = await shot(dir, local, "plan", "generation");
   await update({ approval: { inputHash: planned.stages.generation.inputHash, ceilingCents: 0 } });
   await shot(dir, local, "run", "generation");
   const repaired = await shot(dir, local, "run", "repair");
+  const repair = await Bun.file(join(dir, repaired.stages.repair.output)).json();
   await cp(
     join(dirname(join(dir, repaired.stages.repair.output)), "frames"),
     join(dir, "approved"),
     { recursive: true },
   );
-  await update({ upscale: { frames: "approved" } });
+  await Bun.write(
+    join(dir, "stand-in-fit.json"),
+    JSON.stringify({
+      stage: "pair",
+      plate: pair.plate,
+      frameCount: 73,
+      inputFrameCount: 73,
+      target: { ...repair.canvas, content: repair.fit },
+    }),
+  );
+  const { finishNotes } = await config.json();
+  await update({
+    upscale: { frames: "approved", pairRecord: "stand-in-fit.json" },
+    finishNotes: undefined,
+  });
   await Bun.write(join(dir, "grade.json"), "{}\n");
+  await expect(shot(dir, local, "run", "finish")).rejects.toThrow(/finishNotes/);
+  await update({
+    finishNotes: {
+      ...finishNotes,
+      origin: { stage: "repair", outputHash: repaired.stages.repair.outputHash },
+    },
+  });
   const result = await shot(dir, local, "run", "finish");
   expect(result.delivery).toBe("preview");
   const report = join(dir, result.stages.finish.output);
@@ -958,6 +980,8 @@ async function finishTakeA(dir: string, env: Record<string, string>, evidence: s
     height: 1080,
     frameCount: 73,
     audio: "silence",
+    origin: { stage: "repair", outputHash: repaired.stages.repair.outputHash },
+    standIns: expect.arrayContaining(["Local ComfyUI generation without model inference"]),
   });
   const { finish: previousFinish, ...previous } = result.stages;
   await Bun.write(join(dir, "grade.json"), '{"grain":4}\n');
@@ -965,6 +989,12 @@ async function finishTakeA(dir: string, env: Record<string, string>, evidence: s
   const { finish: nextFinish, ...upstream } = regrade.stages;
   expect(nextFinish.output).not.toBe(previousFinish.output);
   expect(upstream).toEqual(previous);
+  await Bun.write(join(dir, "camera.blend"), "changed camera fixture");
+  const stale = await shot(dir, local, "status");
+  expect(stale.stages.finish.state).toBe("stale");
+  expect(stale.delivery).toBeUndefined();
+  await expect(shot(dir, local, "run", "finish")).rejects.toThrow(/approval is stale/);
+  expect((await shot(dir, local, "status")).attempts).toEqual(stale.attempts);
   await mkdir(evidence, { recursive: true });
   for (const name of ["result.json", "preview-master.mov", "preview-review.mp4"])
     await copyFile(join(dirname(report), name), join(evidence, name));
@@ -981,6 +1011,7 @@ async function finishTakeA(dir: string, env: Record<string, string>, evidence: s
           .map((row) => Number(row.split("\t")[0])),
         comfyui: system.system.comfyui_version,
         guide: await Bun.file(join(dir, guide.stages.guide.output)).json(),
+        pair,
         stages: result.stages,
       },
       null,

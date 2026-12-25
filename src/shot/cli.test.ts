@@ -635,6 +635,29 @@ function checkEditAudio(sound: Buffer, hasAudio: boolean) {
   expect(Math.abs(peak / 2 - 4000)).toBeLessThan(2000);
 }
 
+const editPixels = (movie: string) =>
+  probeCommand(
+    [
+      "ffmpeg",
+      "-v",
+      "error",
+      "-threads",
+      "1",
+      "-i",
+      movie,
+      "-vf",
+      "scale=in_color_matrix=bt709:in_range=tv",
+      "-pix_fmt",
+      "rgb24",
+      "-threads",
+      "1",
+      "-f",
+      "rawvideo",
+      "-",
+    ],
+    10_000,
+  );
+
 test.skipIf(!Bun.env.COMFYUI_URL).each([
   [96, 64],
   [64, 96],
@@ -671,7 +694,7 @@ test.skipIf(!Bun.env.COMFYUI_URL).each([
           "-f",
           "lavfi",
           "-i",
-          `nullsrc=s=${crop.width}x${height}:r=24,format=rgb24,geq=r=${ramp(200)}:g=${ramp(96)}:b=${ramp(48)},format=rgb24,drawtext=text='%{n}':fontsize=10:fontcolor=white:x=4:y=8`,
+          `nullsrc=s=${crop.width}x${height}:r=24,format=rgb24,geq=r=${ramp(200)}:g=${ramp(96)}:b=${ramp(48)},format=rgb24,drawtext=text='%{n}':fontsize=10:fontcolor=white:x=4:y=8,drawbox=x=11:y=4:w=3:h=ih-8:color=white:t=fill`,
           "-frames:v",
           "6",
           "-threads",
@@ -721,6 +744,7 @@ test.skipIf(!Bun.env.COMFYUI_URL).each([
             startSeconds: "1/12",
             frameCount: 5,
             crop,
+            lens: { fx: 40, fy: 55, cx: width / 2, cy: height / 2, distortion: [0.3, 0, 0, 0, 0] },
           },
         }),
       );
@@ -728,6 +752,12 @@ test.skipIf(!Bun.env.COMFYUI_URL).each([
       const original = await localShot(dir, url, "run", "upscale");
       const grade = join(dir, "grade.json");
       await Bun.write(grade, "{}");
+      const authored = await manifest.json();
+      const { finishNotes, ...undeclared } = authored;
+      await Bun.write(manifest, JSON.stringify(undeclared));
+      const missingNotes = start(dir, ["run", "finish"], { COMFYUI_URL: url });
+      const [missingExit, , missingError] = await missingNotes.result;
+      await Bun.write(manifest, JSON.stringify({ ...(await manifest.json()), finishNotes }));
       const result = await localShot(dir, url, "run", "finish");
       const record = join(dir, result.stages.finish.output);
       expect(result.delivery).toBe("preview");
@@ -761,8 +791,8 @@ test.skipIf(!Bun.env.COMFYUI_URL).each([
           ),
         ).streams[0];
         expect(info).toMatchObject({
-          width,
-          height,
+          width: crop.width,
+          height: crop.height,
           codec_name: codec,
           profile,
           sample_aspect_ratio: "1:1",
@@ -773,37 +803,16 @@ test.skipIf(!Bun.env.COMFYUI_URL).each([
           color_primaries: "bt709",
           ...(codec === "h264" ? { color_range: "tv" } : {}),
         });
-        const video = await probeCommand(
-          [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-threads",
-            "1",
-            "-i",
-            movie,
-            "-vf",
-            "scale=in_color_matrix=bt709:in_range=tv",
-            "-pix_fmt",
-            "rgb24",
-            "-threads",
-            "1",
-            "-f",
-            "rawvideo",
-            "-",
-          ],
-          10_000,
-        );
+        const video = await editPixels(movie);
         for (let frame = 0; frame < 5; frame++) {
-          const offset = frame * width * height * 3;
-          expect(video[offset]).toBeLessThanOrEqual(6);
+          const offset = frame * crop.width * crop.height * 3;
           const gray = 32 + 32 * frame;
           const samples = [
             [20, [gray, gray, gray]],
-            [width - 16, [200, 96, 48]],
+            [crop.width - 16, [200, 96, 48]],
           ] as const;
           for (const [x, rgb] of samples) {
-            const start = offset + (30 * width + x) * 3;
+            const start = offset + (30 * crop.width + x) * 3;
             for (const [channel, value] of rgb.entries())
               expect(Math.abs(video[start + channel]! - value)).toBeLessThanOrEqual(6);
           }
@@ -847,6 +856,30 @@ test.skipIf(!Bun.env.COMFYUI_URL).each([
       expect(resumed.stages.finish.outputHash).not.toBe(result.stages.finish.outputHash);
       expect(resumed.stages.prepare.output).toBe(original.stages.prepare.output);
       expect(resumed.stages.upscale.output).toBe(original.stages.upscale.output);
+      const master = (output: string) => editPixels(join(dir, output, "../preview-master.mov"));
+      const neutral = await master(result.stages.finish.output);
+      const grained = await master(resumed.stages.finish.output);
+      const sample = (30 * crop.width + 20) * 3;
+      await rm(join(dir, resumed.stages.finish.output, "../preview-master.mov"));
+      const repeated = await localShot(dir, url, "run", "finish");
+      expect(await master(repeated.stages.finish.output)).toEqual(grained);
+      await Bun.write(grade, '{"brightness":0.1}');
+      const brighter = await localShot(dir, url, "run", "finish");
+      const ungrained = await master(brighter.stages.finish.output);
+      expect(ungrained[sample]! - neutral[sample]!).toBeGreaterThan(14);
+      expect(grained).not.toEqual(ungrained);
+      expect(missingExit).not.toBe(0);
+      expect(missingError).toContain("finishNotes");
+      if (hasAudio) {
+        await Bun.write(grade, '{"redistort":true}');
+        const distorted = await localShot(dir, url, "run", "finish");
+        const pixels = await master(distorted.stages.finish.output);
+        const row = (height / 2 - crop.y) * crop.width * 3;
+        // At x=18 the radial mapping moves the landmark to x≈13 (crop-local x≈7).
+        expect(neutral[row + 12 * 3]).toBeGreaterThan(220);
+        expect(pixels[row + 7 * 3]).toBeGreaterThan(190);
+        expect(pixels[row + 12 * 3]).toBeLessThan(75);
+      }
     }),
   90_000,
 );
