@@ -1,6 +1,9 @@
 # Agent instructions
 
-- Run `.agents/setup` once, then `bun run check` before every commit.
+- Run `.agents/setup` once. The pre-commit hook checks format, lint, types and dead code.
+- Give each commit one full test run, in CI. Before pushing, run only the tests that cover your
+  change and those that need ComfyUI, which CI skips. CI does not repeat on `main` for a commit that
+  already passed on its pull request. Run `bun run check` only when CI is unavailable.
 - Use Bun as runtime and package manager, and uv for Python. Versions are pinned in `.bun-version`,
   `.node-version` and `.python-version`.
 - Start each behaviour with a failing test. Prefer the live Baku tests over fakes for anything
