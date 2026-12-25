@@ -223,8 +223,8 @@ bun run shot status shots/take-a
 
 Read `stages.generation.output` for the job record and the sibling `frames/` directory for the
 ordered PNGs. ComfyUI fits the guide proportionally, pads any gaps with gray, and runs no model.
-Before upload, the runner checks that the guide has square pixels, fixed dimensions, and exactly
-the approved number of frames. It stops checking at the first extra frame or size change.
+Before upload, the runner checks that the guide has square pixels, fixed dimensions, 24 fps
+timing, and exactly the approved number of frames. It stops checking at the first bad frame.
 It limits the upload to 100 MiB and the decoded sequence to 96 Mi
 pixels at either size. The record labels the frames `stand-in`. ComfyUI keeps its own copies of
 the uniquely named upload and PNGs in its local input and output directories.
@@ -573,6 +573,8 @@ to another camera. After rebuilding `scene`, move the old asset links aside and 
 command to link the new assets. To start editing a new preset, move the old `camera.blend` aside
 as well. Coverage reads a private copy of the edited file and the verified plate and cache.
 Coverage requires Linux with Landlock ABI 2 or newer, and confines Baku before opening the file.
+ABI 2 (kernels before 6.2) blocks reading and writing outside files but not emptying them, so open
+scenes only from people you trust there.
 Keep other assets embedded and leave the bundled references and Cloud Points modifiers intact.
 Coverage refuses linked Blender libraries,
 external images and fonts, disk caches, and non-bundle clip or PLY inputs. Append linked objects
@@ -585,9 +587,9 @@ bun run shot run shots/take-a coverage
 
 Open `stages.coverage.output` for one row per frame and `coverage.png` beside it for the three
 worst frames by each metric, with duplicates shown once. The CPU check renders the full cloud,
-the original subject, and the reflected subject separately at up to 192 pixels on the long edge,
-using four samples. Magenta shows pixels with no point hit. Orange shows gaps in the union of the
-original and reflected subjects' separate convex hulls, even if the set fills those pixels. The
+and each subject copy and its reflection separately, at up to 192 pixels on the long edge, using
+four samples. Magenta shows pixels with no point hit. Orange shows gaps in the union of the
+separate convex hulls of those subjects, even if the set fills those pixels. The
 space between disjoint hulls does not count. Each hull can still include intentional gaps and
 cannot locate a wholly missing subject or missing silhouette edges. A frame with no subject hits
 reports `null` for the subject share. Off-screen points do not count. The preview can miss small
@@ -601,13 +603,13 @@ report keeps its exact reviewed `camera.blend`, `plate.mov`, and `cloud-full/` b
 result records the approver and the reviewed report's path and bundle hash. Use that path to reopen
 the approved move after editing the working file. Copy the bundle elsewhere before editing it.
 
-Before coverage ran in a confined daemon, one cold CPU run of `shot run … coverage` on the
-checksum-pinned 73-frame Take A took
-**21.8 seconds**. The Blender daemon's sampled peak RSS was **610,076 KiB**. The run used
-Baku 0.7.5 on a two-core orb, with the working camera matching the source. It used
-6,400,527 made-up points from the same fixture as the scene benchmark and verified 73 rows and
-their contact sheet at 192 × 108. The time includes snapshotting, rendering and writing the
-report. It excludes building the scene and is no claim about real reconstruction quality.
+On 2026-12-25, one cold CPU run of `shot run … coverage` on the checksum-pinned 73-frame Take A
+took **35.3 seconds**. The confined Blender daemon peaked at **634,000 KiB RSS**. The run used Baku
+0.7.5 on a two-core orb that was also running another build (load average 5.5), so expect less time
+on an idle machine. The working camera matched the source. The scene held 6,400,527 made-up points
+from the same fixture as the scene benchmark, and the report had 73 rows at 192 × 108. The time
+includes snapshotting, rendering and writing the report. It excludes building the scene and is no
+claim about real reconstruction quality. Each extra copy of the subject adds two render passes.
 
 ## Render guide passes
 

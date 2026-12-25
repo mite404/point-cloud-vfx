@@ -21,6 +21,7 @@ const work = D.objects.get('Working Camera');
 if (work?.name !== s.camera?.name) throw new Error('Expected the approved Working Camera');
 const layer = s.view_layers.values().find(v => v.use);
 if (!layer) throw new Error('No active guide view layer');
+const scales = params.scales ?? [];
 if (params.setup) {
   r.engine = 'CYCLES';
   const shader = D.materials.new('Guide Emission');
@@ -61,10 +62,10 @@ if (params.setup) {
       const source = radius.links[0]?.from_socket;
       const scale = group.nodes.new('ShaderNodeMath');
       scale.operation = 'MULTIPLY';
-      scale.label = 'Guide radius scale';
       if (source) group.links.new(source, scale.inputs[0]);
       else scale.inputs[0].default_value = radius.default_value;
       group.links.new(scale.outputs[0], radius);
+      scales.push([name, scale.name]);
     }
   }
   for (const v of s.view_layers.values()) v.use = v.name === layer.name;
@@ -72,10 +73,8 @@ if (params.setup) {
   layer.use_pass_z = true;
   layer.update_render_passes();
 }
-for (const group of D.node_groups)
-  for (const node of group.nodes)
-    if (node.bl_idname === 'ShaderNodeMath' && node.label === 'Guide radius scale')
-      node.inputs[1].default_value = params.radius;
+for (const [group, node] of scales)
+  D.node_groups.get(group).nodes.get(node).inputs[1].default_value = params.radius;
 r.resolution_x = params.plate.width;
 r.resolution_y = params.plate.height;
 r.resolution_percentage = params.percentage;
@@ -94,11 +93,11 @@ r.image_settings.media_type = 'MULTI_LAYER_IMAGE';
 r.image_settings.color_depth = '32';
 r.image_settings.exr_codec = 'ZIP';
 r.filepath = params.path;
-if (params.setup) return layer.name;
+if (params.setup) return { layer: layer.name, scales };
 const bpy = await import('bpy');
 if (![...bpy.ops.render.render({write_still:true})].includes('FINISHED'))
   throw new Error('Guide render did not finish');
-return layer.name;
+return true;
 `;
 
 /** Frame-store filenames in hash order, including the radius comparison for frame one. */
@@ -132,12 +131,20 @@ export async function renderGuide(
     const path = join(root, "raw.exr");
     const configured = join(root, "guide.blend");
     // Baku must reload geometry edits before Cycles evaluates the changed graph.
-    await call("script_run", {
+    const setup = await call("script_run", {
       ...reviewedScriptSettings,
       code: render,
       params: { frame: frames[0], radius: 1, plate, percentage, path, setup: true },
       post: { save: configured },
     });
+    const { layer, scales } = z
+      .object({
+        result: z.object({
+          layer: z.string(),
+          scales: z.array(z.tuple([z.string(), z.string()])).min(1),
+        }),
+      })
+      .parse(setup).result;
     await call("session_open", {
       path: configured,
       run_scripts: false,
@@ -148,13 +155,12 @@ export async function renderGuide(
       const variants = [];
       for (const radius of frame === 1 ? [0.75, 1, 1.5] : [1]) {
         await rm(path, { force: true });
-        const reply = await call("script_run", {
+        await call("script_run", {
           ...reviewedScriptSettings,
           code: render,
-          params: { frame, radius, plate, percentage, path },
+          params: { frame, radius, plate, percentage, path, scales },
           timeout_ms: 300_000,
         });
-        const { result: layer } = z.object({ result: z.string() }).parse(reply);
         const bytes = await probeCommand(
           [
             "uv",
