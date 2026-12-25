@@ -92,13 +92,20 @@ test("a hard cut between sampled thumbnails requires a new trim and cannot be ov
   });
 }, 60_000);
 
-test("finds a hard cut even when coarse luminance matches", async () => {
-  await withTake("matched-cut", async (dir) => {
-    const { report } = await assess(dir);
-    expect(report.verdict).toBe("new-trim-required");
-    expect(report.findings.cuts.ranges).toEqual([{ start: 22, end: 23 }]);
-  });
-}, 60_000);
+test.each(["matched-cut", "moving-cut"])(
+  "finds the hard cut in %s",
+  async (mode) => {
+    await withTake(mode, async (dir) => {
+      const { report } = await assess(dir);
+      expect(report.findings.cuts).toMatchObject({
+        status: "risk",
+        ranges: [{ start: 22, end: 23 }],
+      });
+      expect(report.verdict).toBe("new-trim-required");
+    });
+  },
+  60_000,
+);
 
 test.each([
   ["framing-cut", "new-trim-required", "risk"],
@@ -122,6 +129,7 @@ test.each([
 test.each([
   ["steady-sweep", "clear"],
   ["slat-pan", "unknown"],
+  ["blurred-pan", "unknown"],
 ])(
   "does not call the continuous %s a cut",
   async (mode, status) => {

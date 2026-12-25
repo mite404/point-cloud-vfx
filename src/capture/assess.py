@@ -12,6 +12,9 @@ import numpy as np
 
 SHEET = "contact-sheet.jpg"
 ANALYSIS_WIDTH = 640
+# Fewer features than this agree on one motion across a real cut. Measured on made-up clips: 0 to 9
+# across cuts, 17 or more across blurred, flashed and whipped pans.
+SURVIVING_DETAIL = 12
 # Allow only containers that can be decoded from the pinned descriptor. Even if a container
 # requests external data, the decoder can neither open a pathname nor connect to a network.
 INPUT = ["-protocol_whitelist", "fd", "-format_whitelist", "mov,matroska", "-i", "fd:"]
@@ -118,7 +121,8 @@ def residual_support(coherent, supported):
     return "localized" if localized else "none"
 
 
-def fitted_motion(before, after, shape):
+def matched_motion(before, after):
+    """Fits one motion to the matching features and marks which of them support it."""
     points, descriptors = before
     next_points, next_descriptors = after
     if descriptors is None or next_descriptors is None or len(next_descriptors) < 2:
@@ -126,17 +130,22 @@ def fitted_motion(before, after, shape):
 
     matches = cv.BFMatcher().knnMatch(descriptors, next_descriptors, k=2)
     good = [a for a, b in matches if a.distance < 0.72 * b.distance]
-    if len(good) < 24:
+    if len(good) < 4:
         return None
     start = np.float32([points[m.queryIdx].pt for m in good])
     stop = np.float32([next_points[m.trainIdx].pt for m in good])
     model, inlier = cv.findHomography(start, stop, cv.USAC_MAGSAC, 2.0)
-    if model is None:
+    return None if model is None else (start, stop, model, inlier.ravel().astype(bool))
+
+
+def fitted_motion(before, after, shape):
+    match = matched_motion(before, after)
+    if match is None or len(match[0]) < 24:
         return None
+    start, stop, model, inlier = match
 
     height, width = shape
     cells = np.minimum((start / [width, height] * [4, 8]).astype(int), [3, 7])
-    inlier = inlier.ravel().astype(bool)
     supported = cells[inlier]
     if len(supported) < 20 or len(np.unique(supported // [1, 2], axis=0)) < 6:
         return None
@@ -224,8 +233,8 @@ def discontinuity(sift, before, previous, current, after, sharp):
     if jump is not None and jump.displacement < max(current.shape) * 0.0125:
         return None
 
-    # Repetitive edges can defeat all three fits. Only a collapse between trackable still
-    # pairs, or an isolated framing jump between those pairs, supports a cut.
+    # Both shots must track on their own. Then a cut is a jump between still frames, or a join
+    # that almost no detail survives. A weak fit alone can be a blurred or flashed pan.
     left = (
         fitted_motion(sift.detectAndCompute(before, None), previous_features, current.shape)
         if before is not None
@@ -237,8 +246,10 @@ def discontinuity(sift, before, previous, current, after, sharp):
         else None
     )
     neighbors = [fit.displacement for fit in (left, right) if fit is not None]
-    if sharp and len(neighbors) == 2 and max(neighbors) <= 1:
-        return "cut"
+    if sharp and len(neighbors) == 2:
+        match = matched_motion(previous_features, current_features)
+        if max(neighbors) <= 1 or match is None or match[3].sum() < SURVIVING_DETAIL:
+            return "cut"
     if jump is None or not neighbors or jump.displacement > 3 * max(neighbors):
         return "unknown"
     return None
@@ -359,7 +370,7 @@ def assess(source):
         cut_finding = finding(
             "risk",
             cuts,
-            "Abrupt scene change or an isolated framing jump between still frames.",
+            "Tracking broke between trackable shots, or the framing jumped between still frames.",
             "Make a new trim on one side of each cut. Assess that trim as a new shot.",
         )
     elif unknown_cuts or not enough:

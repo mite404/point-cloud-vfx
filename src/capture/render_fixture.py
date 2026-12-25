@@ -39,8 +39,21 @@ def render(path, mode):
         back, other = (matched_luminance(seed) for seed in (63, 97))
     if mode in {"modest-cut", "steady-sweep"}:
         wall = np.hstack([back, front, other])
+    if mode == "moving-cut":
+        walls = (np.hstack([back, front]), np.hstack([other, texture(157)]))
+    if mode == "blurred-pan":
+        wall = np.hstack([back, front, other, texture(157)])
     length = {"arc-tail": 73, "slow-zoom": 171, "zoom-cut": 102}.get(mode, 49)
     for index in range(length):
+        if mode == "blurred-pan":
+            # A whip pan of 180 pixels per frame, smeared by a half-frame exposure.
+            strip = np.roll(wall, -180 * index, axis=1)[:, : WIDTH + 90]
+            writer.write(cv.blur(strip, (90, 1), anchor=(0, 0))[:, :WIDTH])
+            continue
+        if mode == "moving-cut":
+            wall, offset = (walls[0], 6 * index) if index < 23 else (walls[1], 6 * (48 - index))
+            writer.write(wall[:, offset : offset + WIDTH])
+            continue
         if mode in {"modest-cut", "steady-sweep"}:
             offset = 16 * (index if mode == "steady-sweep" else int(index >= 23))
             writer.write(wall[:, offset : offset + WIDTH])

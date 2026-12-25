@@ -276,7 +276,7 @@ const managed = ".shot";
 const artifact = "result.json";
 const defaultTarget: Stage = "finish";
 const fixtureVersion = 2;
-const assessmentVersion = 4;
+const assessmentVersion = 5;
 const cutAssessment = z.object({
   verdict: z.literal("new-trim-required"),
   findings: z.object({
