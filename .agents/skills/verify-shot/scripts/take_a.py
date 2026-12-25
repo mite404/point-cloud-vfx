@@ -8,6 +8,7 @@ Run from the repository root:
 """
 
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -82,26 +83,47 @@ def judged_area(plate, size):
 
 
 def guide_frames(folder):
-    """Maps each sampled index to the guide's picture and the pixels its points cover."""
-    return {
-        i: (
-            cv2.imread(str(folder / f"{i + 1:05}-colour.png")),
-            cv2.imread(str(folder / f"{i + 1:05}-coverage.png"), cv2.IMREAD_GRAYSCALE) > 127,
+    """Lists the guide's picture and the pixels its points cover, for every frame."""
+    return [
+        (
+            cv2.imread(str(path)),
+            cv2.imread(str(path).replace("-colour", "-coverage"), cv2.IMREAD_GRAYSCALE) > 127,
         )
-        for i in SAMPLES
-    }
+        for path in sorted(folder.glob("*-colour.png"))
+    ]
+
+
+def write_comparison(source, pictures, name, path):
+    """Plays the plate on the left and the result on the right, locked to the same frame."""
+    height, width = source[0].shape[:2]
+    label = "fontsize=20:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=6:y=10"
+    # Both halves are sRGB here, so they are converted to BT.709 together.
+    filters = (
+        "scale=out_color_matrix=bt709:out_range=pc,format=yuv444p10le,"
+        "colorspace=ispace=bt709:iprimaries=bt709:itrc=iec61966-2-1:irange=pc"
+        ":all=bt709:range=tv:format=yuv420p,"
+        f"drawtext=text='original  frame %{{n}}':x=10:{label},"
+        f"drawtext=text='{name}  frame %{{n}}':x={width}+10:{label}"
+    )
+    command = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24"]
+    command += ["-video_size", f"{2 * width}x{height}", "-framerate", "24", "-i", "pipe:0"]
+    command += ["-vf", filters, "-c:v", "libx264", "-crf", "16", "-movflags", "+faststart"]
+    pairs = [np.hstack([a, b]) for a, (b, _) in zip(source, pictures, strict=True)]
+    subprocess.run([*command, str(path)], input=np.stack(pairs).tobytes(), check=True)
 
 
 def judge(result, plate, sheet):
     """Fails unless the source-camera guide or neutral master looks like the plate."""
     if result.is_dir():
-        pictures = guide_frames(result)
+        name, pictures = "point cloud", guide_frames(result)
     else:
         master = plate_frames(result, (768, 432))
-        pictures = {i: (p, np.full(p.shape[:2], True)) for i, p in enumerate(master)}
+        name, pictures = "master", [(p, np.full(p.shape[:2], True)) for p in master]
     size = pictures[0][0].shape[1::-1]
     area = judged_area(plate, size)
     source = list(plate_frames(plate, size))
+    movie = sheet.with_suffix(".mp4")
+    write_comparison(source, pictures, name, movie)
     errors, late, rows = [], [], []
     for i in SAMPLES:
         cloud, covered = pictures[i]
@@ -117,7 +139,9 @@ def judge(result, plate, sheet):
             late.append(i)
         rows.append(np.hstack([source[i], cloud]))
     cv2.imwrite(str(sheet), np.vstack(rows), [cv2.IMWRITE_JPEG_QUALITY, 90])
-    report = dict(meanError=errors, limit=MAX_ERROR, wrongFrame=late, sheet=str(sheet))
+    report = dict(
+        meanError=errors, limit=MAX_ERROR, wrongFrame=late, sheet=str(sheet), movie=str(movie)
+    )
     print(json.dumps(report), flush=True)
     if late or max(errors) > MAX_ERROR:
         raise SystemExit("FAIL: the picture does not look like the plate. Open the sheet.")

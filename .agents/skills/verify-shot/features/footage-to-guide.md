@@ -33,6 +33,8 @@ Preconditions: none beyond the map's.
   31 because each frame was a flat wall at a different distance.
 - The room sliding against the plate means the camera path is wrong. That case measured 11.7 to
   17.2.
+- Plate frames 0 and 1 both show the clip's first frame, because Take A runs at 23.976 fps and the
+  plate at 24. So the plate and cloud run one frame behind the downloaded file.
 - The guide stores sRGB and the plate is BT.709. Comparing them without converting adds about 12.
 - `judge` assumes an unmoved camera. After a camera move, look at the stills instead.
 - `judge` scores the central 1280 x 720 of the plate. In a full 1920 x 1080 frame, look at the edges

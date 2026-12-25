@@ -59,6 +59,12 @@ It takes about 4 minutes on a two-core orb and must print `PASS`. Then open `$OU
 plate is on the left and the point cloud on the right, for frames 0, 20, 44 and 72. Expect one
 dancer with sharp edges, in the same pose on both sides.
 
+Then play `$OUT/sheet.mp4`. It shows the same two pictures for all 73 frames, locked together, with
+the frame number on both halves.
+
+This tests data flow, not film quality. Keep test renders of the point cloud at or below 960 x 540.
+The drive renders 640 x 360.
+
 [The feature map](features/README.md) sets what to cover, not whichever command is convenient.
 
 To judge a guide that another run made, with the camera unmoved. Pass `preview-master.mov` instead
@@ -71,7 +77,7 @@ PYTHONPATH=. uv run --locked --offline python -B "$VERIFY" \
 
 ## Evidence
 
-- Show `sheet.jpg` in the reply. The number alone is not proof of a good picture.
+- Show `sheet.mp4` and `sheet.jpg` in the reply. The number alone is not proof of a good picture.
 - Keep the printed JSON. `meanError` compares cloud and plate in 8-bit levels, and `wrongFrame`
   lists samples that match a different moment better than their own.
 - Say what was made up. The helper replaces the GPU solve and the mattes with a flat room, one box
@@ -81,5 +87,5 @@ PYTHONPATH=. uv run --locked --offline python -B "$VERIFY" \
 
 ## Cleanup
 
-Copy `sheet.jpg` to `.amp/in/artifacts/` first, then run `rm -r "$OUT"`. Each run uses about 1 GB.
+Copy both sheets to `.amp/in/artifacts/` first, then run `rm -r "$OUT"`. Each run uses about 1 GB.
 The runner closes its own Blender sessions, so do not kill Blender by name.
