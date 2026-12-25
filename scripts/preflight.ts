@@ -9,7 +9,7 @@ import {
   graphIssues,
   type NodeSchemas,
 } from "../src/comfy/client.ts";
-import { lanczosIssue } from "../src/comfy/upscale.ts";
+import { lanczosIssue, upscaleGraph } from "../src/comfy/upscale.ts";
 import { permissions } from "../src/preflight/permissions.ts";
 import { readinessReport, type Facts, type Frames } from "../src/preflight/report.ts";
 import { solvePreflight } from "../src/solve/solve.ts";
@@ -21,25 +21,15 @@ const generationLoaderInputs = Object.values(meridian)
   .flatMap(({ class_type: loader, inputs }) =>
     Object.entries(inputs).map(([input, value]) => ({ loader, input, value })),
   );
-const finishing = {
-  source: { class_type: "LoadImage", inputs: { image: "" } },
-  model: { class_type: "UpscaleModelLoader", inputs: { model_name: "" } },
-  upscale: {
-    class_type: "ImageUpscaleWithModel",
-    inputs: { upscale_model: ["model", 0], image: ["source", 0] },
-  },
-  fit: {
-    class_type: "ImageScale",
-    inputs: {
-      image: ["upscale", 0],
-      upscale_method: "lanczos",
-      width: 1920,
-      height: 1080,
-      crop: "center",
-    },
-  },
-  save: { class_type: "SaveImage", inputs: { images: ["fit", 0], filename_prefix: "" } },
-};
+// Two padded frames through a model use every node the upscale stage can send.
+const finishing = upscaleGraph(
+  ["first.png", "second.png"],
+  "preflight",
+  { width: 1344, height: 768 },
+  { width: 1344, height: 756, x: 0, y: 6 },
+  { width: 1080, height: 1080 },
+  "model.safetensors",
+);
 type ComfyStage = "generation" | "finishing";
 
 function reason(error: unknown) {

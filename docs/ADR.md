@@ -90,7 +90,7 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 
 - Decision: Split one multipart EXR into four passes and save hashes after writing the full frame.
 - Why: Passes must agree on visibility, and losing a late frame should not invalidate earlier ones.
-- Consequence: The bundle and settings identify the store. Publication verifies each frame.
+- Consequence: Each checkpoint names its approval and frame. Publication verifies each frame.
 - Status: Implemented for the approved working camera.
 
 ## Record ComfyUI submission before sending the prompt
