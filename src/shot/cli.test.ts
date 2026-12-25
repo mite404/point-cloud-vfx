@@ -19,7 +19,7 @@ const repo = join(import.meta.dir, "../..");
 const scratch = join(repo, ".amp/in");
 const take = "Original take, including audio";
 
-function start(dir: string, args: string[], env?: Record<string, string>, direct = false) {
+function start(dir: string, args: string[], env?: NodeJS.ProcessEnv, direct = false) {
   const entry = direct ? ["src/shot/cli.ts"] : ["run", "shot"];
   const child = Bun.spawn([process.execPath, ...entry, args[0]!, dir, ...args.slice(1)], {
     cwd: repo,
@@ -95,7 +95,7 @@ async function waitFor<T>(read: () => Promise<T | undefined>, description: strin
   throw new Error(`Never observed ${description}`);
 }
 
-async function localShot(dir: string, url: string, command: string, stage?: string) {
+async function localShot(dir: string, url: string | undefined, command: string, stage?: string) {
   const [code, stdout, stderr] = await start(dir, stage ? [command, stage] : [command], {
     COMFYUI_URL: url,
   }).result;
@@ -390,7 +390,7 @@ test.each([
           (await readdir(join(dir, ".shot"))).filter((name) => name.startsWith("tmp-")),
         ).toEqual([]);
       }
-      async function checkRecovery(id: string) {
+      async function checkRecovery({ id, failureReason }: { id: string; failureReason?: string }) {
         expect(views).toBe(scenario === "corrupt PNG" ? 2 : 0);
         if (scenario === "disconnect") {
           await localShot(dir, url, "resume");
@@ -401,6 +401,7 @@ test.each([
         }
         if (scenario === "no reply")
           await expect(localShot(dir, url, "resume")).rejects.toThrow(/operator decision/i);
+        if (scenario === "out of memory") expect(failureReason).toMatch(/out of memory/i);
         expect(submissions).toBe(1);
         if (scenario === "missing frame") await repairInvalidOutput();
         if (scenario === "corrupt PNG") await checkFailureEvidence(id);
@@ -477,7 +478,7 @@ test.each([
           );
         if (["missing frame", "corrupt PNG"].includes(scenario))
           expect(status.attempts[0].state).toBe("invalid-output");
-        await checkRecovery(status.attempts[0].id);
+        await checkRecovery(status.attempts[0]);
       } finally {
         await server.stop(true);
       }
@@ -622,6 +623,74 @@ test("finish refuses to promote an unconformed shot", () =>
   withShot(async (dir) => {
     await refused(dir, ["run", "finish"], /finish requires.*conform/i);
   }));
+
+test.skipIf(!Bun.env.COMFYUI_URL)(
+  "finish records an upscale rejection and regrades external frames without the recorded port",
+  () =>
+    withShot(async (dir) => {
+      await upscaleFixture(dir, 96, 64, 3);
+      const config = Bun.file(join(dir, "shot.json"));
+      await Bun.write(
+        config,
+        JSON.stringify({
+          ...(await config.json()),
+          conform: { startSeconds: 0, frameCount: 3 },
+          finishNotes: {
+            standIns: ["Synthetic external frames"],
+            generatedRegions: [],
+            aiAssistance: [],
+          },
+        }),
+      );
+      const reason = "fixture rejected the first upscale prompt";
+      let reject = true;
+      using server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const { pathname, search } = new URL(request.url);
+          if (reject && request.method === "POST" && pathname === "/prompt") {
+            reject = false;
+            return Response.json({ error: { message: reason } }, { status: 400 });
+          }
+          return fetch(new URL(pathname + search, Bun.env.COMFYUI_URL), {
+            method: request.method,
+            headers: request.headers,
+            body: request.body,
+          });
+        },
+      });
+      const url = server.url.origin;
+      await localShot(dir, url, "run", "prepare");
+      await expect(localShot(dir, url, "run", "upscale")).rejects.toThrow(reason);
+      const {
+        attempts: [failed],
+      } = await localShot(dir, url, "status");
+      expect(failed.state).toBe("failed");
+      const grade = join(dir, "grade.json");
+      await Bun.write(grade, "{}");
+      const finished = await localShot(dir, url, "run", "finish");
+      expect(finished.delivery).toBe("preview");
+      const record = await Bun.file(join(dir, finished.stages.finish.output)).json();
+      expect.soft(record.rejectedAttempts).toEqual([
+        {
+          stage: "upscale",
+          attemptId: failed.id,
+          state: "failed",
+          reason: expect.stringContaining(reason),
+        },
+      ]);
+      const accepted = await localShot(dir, url, "status");
+      await server.stop();
+      await Bun.write(grade, '{"brightness":0.1}');
+      const regraded = await localShot(dir, undefined, "run", "finish");
+      expect(regraded.delivery).toBe("preview");
+      expect(regraded.stages.finish.output).not.toBe(finished.stages.finish.output);
+      expect(regraded.stages.upscale.output).toBe(finished.stages.upscale.output);
+      expect((await localShot(dir, undefined, "status")).attempts).toEqual(accepted.attempts);
+    }),
+  90_000,
+);
 
 function checkEditAudio(sound: Buffer, hasAudio: boolean) {
   if (!hasAudio) {

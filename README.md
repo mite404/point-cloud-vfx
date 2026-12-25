@@ -262,15 +262,18 @@ picture and one frame for each conformed index at 24 fps. Upscale removes condit
 tail holds first. Finish keeps the artist's conform crop at its actual plate size. If requested,
 it applies the lens map once in the crop's coordinates. It takes sound from the conformed
 source range or adds digital silence. Changing only `grade.json` reruns finish and keeps the
-previous exports intact.
+previous exports intact. An unchanged, verified upscale can be reused with `COMFYUI_URL` unset.
+The report lists rejected attempts for the stages used, with reasons or evidence files when
+available.
 
 Set `finishNotes` in `shot.json` before exporting. Declare `standIns`, `generatedRegions`, and
 `aiAssistance` as arrays of strings. Use an empty array when you have nothing to add to the known
 provenance. For a local generated or repaired sequence, set `finishNotes.origin` to
 `{"stage":"generation","outputHash":"<stages.generation.outputHash>"}` or use `repair` and its
-corresponding hash. Finish checks the approved PNGs against that output, records the known local
-stand-in, and refuses stale approval when the guide changes. An external sequence on a shot with
-no guide or stand-in uses declarations only. The CLI reports `delivery: "preview"`; real
+corresponding hash. Finish checks the approved PNGs against that output and refuses stale approval
+when the guide changes. It accepts only local generation that used the verified shot guide;
+`standIn.guide` overrides remain available for standalone generation. A shot with external frames
+and no guide or stand-in uses declarations only. The CLI reports `delivery: "preview"`; real
 generation and editor approval remain open under ETH-188 and ETH-189.
 
 For an approved local origin, upscale reads the fit from the verified generation or repair.
@@ -299,8 +302,7 @@ TEST_TAKE_A_PREVIEW=.amp/in/artifacts/take-a-preview \
 The command prints the path to a fresh shot directory inside the evidence directory. Its
 `rehearsal.json` points to the neutral export report (`neutralFinish`) and the current grade's
 stage outputs. The reports sit beside their respective movies. To regrade the retained shot,
-edit its `grade.json` and run `bun run shot run <shot-directory> finish`. An unchanged, verified
-local upscale can be reused with `COMFYUI_URL` unset.
+edit its `grade.json` and run `bun run shot run <shot-directory> finish`.
 
 The separate finish tests decode wide, tall and square pictures. They allow six 8-bit RGB code
 values of error on the neutral patches, check frame order after dropping a tail hold, and locate

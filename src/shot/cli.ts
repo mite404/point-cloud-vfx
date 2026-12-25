@@ -181,6 +181,7 @@ const manifestSchema = z.strictObject({
           "cancelled",
         ]),
         address: z.string().optional(),
+        failureReason: z.string().max(1024).optional(),
         promptId: z
           .string()
           .regex(/^[\w-]+$/)
@@ -825,13 +826,17 @@ async function repairMattes(dir: string, defects: z.infer<typeof defectList>, ca
 }
 
 async function publishedGeneration(dir: string, manifest: Manifest, guide: Entry) {
-  if (!manifest.standIn || guide.state !== "verified") return;
   const verified = manifest.verified.generation;
+  if (!manifest.standIn || !verified) return;
+  if (manifest.standIn.guide)
+    throw new Error(
+      "Approved generation must use the current verified shot guide, not standIn.guide.",
+    );
   // Replay the published plan for provenance only. Dispatch still requires the live plan.
   const attempt = manifest.attempts.findLast(
-    (job) => !job.stage && job.state === "succeeded" && job.inputHash === verified?.inputHash,
+    (job) => !job.stage && job.state === "succeeded" && job.inputHash === verified.inputHash,
   );
-  if (verified && attempt?.address) {
+  if (attempt?.address) {
     const saved = await inspectGeneration(dir, manifest, guide, attempt.address);
     if (
       saved.dryRun &&
@@ -1059,7 +1064,7 @@ async function inspectUpscale(
       model: config.model,
       modelSha256,
     };
-    if (local && !process.env.COMFYUI_URL) {
+    if (!process.env.COMFYUI_URL) {
       const saved = publishedUpscale(manifest, sourceHash, upscale);
       if (saved) return saved;
     }
@@ -1112,13 +1117,14 @@ async function inspectFinish(dir: string, manifest: Manifest, plan: Record<Stage
     const inputHash = digest(
       JSON.stringify([
         "finish",
-        2,
+        3,
         deps,
         bytes,
         manifest.finishNotes,
         manifest.standIn,
         manifest.repair,
         manifest.finishNotes?.origin && plan.guide.outputHash,
+        rejectedFinishAttempts(manifest),
       ]),
     );
     return { inputHash, grade };
@@ -2018,6 +2024,25 @@ async function encodePreview(
   return result;
 }
 
+function rejectedFinishAttempts(manifest: Manifest) {
+  return manifest.attempts
+    .filter(({ state, stage }) => {
+      const rejected = state === "failed" || state === "invalid-output";
+      return rejected && (stage === "upscale" || manifest.finishNotes?.origin !== undefined);
+    })
+    .map(({ id, stage = "generation", state, promptId, failureReason }) => ({
+      stage,
+      attemptId: id,
+      state,
+      promptId,
+      reason: failureReason,
+      evidence:
+        state === "invalid-output"
+          ? `${managed}/${stage === "upscale" ? upscaleFailureName(id) : failureName(id)}`
+          : undefined,
+    }));
+}
+
 function finishDisclosures(manifest: Manifest) {
   const { origin, standIns, generatedRegions, aiAssistance } = manifest.finishNotes!;
   const generated = origin && manifest.verified.generation;
@@ -2038,6 +2063,7 @@ function finishDisclosures(manifest: Manifest) {
     guide: origin && manifest.verified.guide,
     generation: generated,
     repair: origin?.stage === "repair" ? manifest.verified.repair : undefined,
+    rejectedAttempts: rejectedFinishAttempts(manifest),
   };
 }
 
@@ -2431,6 +2457,11 @@ async function submitGeneration(
   return await submitComfy(root, manifest, attempt, client, graph);
 }
 
+function recordComfyFailure(attempt: Attempt, reason: string) {
+  attempt.state = "failed";
+  attempt.failureReason = reason.slice(0, 1024);
+}
+
 async function submitComfy(
   root: FileHandle,
   manifest: Manifest,
@@ -2442,7 +2473,7 @@ async function submitComfy(
     throw unknownComfy(`No prompt ID was recorded for ${attempt.id}: ${message(error)}.`);
   });
   if (reply.rejected !== undefined) {
-    attempt.state = "failed";
+    recordComfyFailure(attempt, reply.rejected);
     throw new Error(`ComfyUI rejected the prompt: ${reply.rejected}`);
   }
   attempt.promptId = reply.promptId;
@@ -2497,8 +2528,8 @@ function requireComfyProgress(
   if (job.state === "missing")
     throw unknownComfy(`Prompt ${promptId} is absent from queue and history.`);
   if (job.state === "failed" || job.state === "interrupted") {
-    attempt.state = "failed";
     const reason = job.state === "failed" ? job.reason : "It was interrupted in ComfyUI.";
+    recordComfyFailure(attempt, reason);
     throw new Error(`ComfyUI prompt ${promptId} failed: ${reason}`);
   }
   return job;

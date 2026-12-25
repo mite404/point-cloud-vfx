@@ -985,6 +985,41 @@ test.skipIf(!process.env.COMFYUI_URL)(
       expect(regraded.stages.upscale.output).toBe(finished.stages.upscale.output);
       expect(regraded.stages.repair.output).toBe(repaired.stages.repair.output);
       expect((await shot(dir, offline, "status")).attempts).toEqual(before.attempts);
+
+      const override = Bun.spawnSync([
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=blue:s=72x48:r=24",
+        "-frames:v",
+        "3",
+        "-threads",
+        "1",
+        join(dir, "override.mp4"),
+      ]);
+      expect(override.exitCode).toBe(0);
+      const original = await config.json();
+      await update({ standIn: { ...original.standIn, guide: "override.mp4" } });
+      const overridePlan = await shot(dir, env, "plan", "generation");
+      const { inputHash } = overridePlan.stages.generation;
+      await update({ approval: { inputHash, ceilingCents: 0 } });
+      const other = await shot(dir, env, "run", "generation");
+      expect(other.stages.guide.state).toBe("verified");
+      expect(other.stages.guide.output).toBe(finished.stages.guide.output);
+      const shifted = join(dir, other.stages.generation.output, "../frames");
+      for (let i = 0; i < 3; i++)
+        await copyFile(join(shifted, `0000${i + 1}.png`), join(approved, `0000${i}.png`));
+      await update({
+        finishNotes: {
+          ...original.finishNotes,
+          origin: { stage: "generation", outputHash: other.stages.generation.outputHash },
+        },
+      });
+      await expect(shot(dir, env, "run", "finish")).rejects.toThrow(/verified shot guide/i);
+      expect((await shot(dir, env, "status")).delivery).toBeUndefined();
     }),
   120_000,
 );
