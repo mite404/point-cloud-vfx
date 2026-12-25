@@ -6,7 +6,7 @@ import numpy as np
 import OpenEXR
 
 
-def split(path, layer, hole_colour, prefix=None):
+def split(path, layer, hole_colour, prefix=None, reference=None):
     with OpenEXR.File(path, separate_channels=True) as image:
         channels = {
             name: channel.pixels for part in image.parts for name, channel in part.channels.items()
@@ -32,10 +32,24 @@ def split(path, layer, hole_colour, prefix=None):
             ("coverage", covered.astype(np.uint8) * 255),
             ("subject", np.rint(matte * 255).astype(np.uint8)),
         ):
+            if reference is not None:
+                mode = cv2.IMREAD_COLOR if suffix == "colour" else cv2.IMREAD_GRAYSCALE
+                if not np.array_equal(cv2.imread(f"{reference}-{suffix}.png", mode), pixels):
+                    return dict(mismatch=suffix)
+                continue
             if not cv2.imwrite(f"{prefix}-{suffix}.png", pixels):
                 raise OSError(f"Could not write {suffix} PNG")
-        with OpenEXR.File({}, {"Z": depth}) as image:
-            image.write(f"{prefix}-depth.exr")
+        if reference is None:
+            with OpenEXR.File({}, {"Z": depth}) as image:
+                image.write(f"{prefix}-depth.exr")
+        else:
+            with OpenEXR.File(f"{reference}-depth.exr") as image:
+                approved = image.channels()["Z"].pixels
+                # A replayed quaternion can move a ray by a few float32 rounding steps.
+                if approved.shape != depth.shape or not np.allclose(
+                    depth, approved, atol=1e-6, rtol=1e-5
+                ):
+                    return dict(mismatch="depth")
     return dict(
         holeShare=float((~covered).mean()), softEdgeShare=float((covered & (alpha < 0.999)).mean())
     )

@@ -1572,7 +1572,7 @@ async function renderMissingGuideFrames(
 ) {
   const scratch = await mkdtemp(join(tmpdir(), "guide-render-"));
   try {
-    await snapshotCoverage(dir, manifest, scratch);
+    await snapshotSceneBundle(dir, manifest, scratch, "coverage");
     await cancellation();
     await renderGuide(await realpath(scratch), missing, settings, async (frame) => {
       await saveGuideFrame(scratch, store, frame);
@@ -1583,11 +1583,16 @@ async function renderMissingGuideFrames(
   }
 }
 
-async function snapshotCoverage(dir: string, manifest: Manifest, scratch: string) {
-  const reviewed = manifest.verified.coverage!;
-  const source = `${managed}/${outputDir("coverage", reviewed.id)}`;
+async function snapshotSceneBundle(
+  dir: string,
+  manifest: Manifest,
+  scratch: string,
+  stage: "scene" | "coverage",
+) {
+  const reviewed = manifest.verified[stage]!;
+  const source = `${managed}/${outputDir(stage, reviewed.id)}`;
   await mkdir(join(scratch, "cloud-full"));
-  for (const name of artifactNames("coverage", manifest)) {
+  for (const name of artifactNames(stage, manifest)) {
     await using input = await checked(dir, `${source}/${name}`);
     if (!input) throw new Error(`Missing reviewed guide input: ${name}`);
     await copyFile(
@@ -1596,7 +1601,7 @@ async function snapshotCoverage(dir: string, manifest: Manifest, scratch: string
       constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
     );
   }
-  await verifyOutput(scratch, "coverage", manifest, reviewed.outputHash);
+  await verifyOutput(scratch, stage, manifest, reviewed.outputHash);
 }
 
 async function writeGuideOutput(
@@ -2987,6 +2992,18 @@ async function readVista4dShot(root: FileHandle) {
   return { manifest, settings };
 }
 
+async function vista4dReference(dir: string, scene: string, manifest: Manifest) {
+  const built = `${managed}/${outputDir("scene", manifest.verified.scene!.id)}/camera.blend`;
+  await using baseline = await checked(dir, built);
+  if (!baseline) throw new Error("Missing the verified unedited scene.");
+  await using reviewed = await open(join(scene, "camera.blend"), readFlags);
+  if ((await fileHash(baseline)) === (await fileHash(reviewed))) return;
+  const reference = join(scene, "reference");
+  await mkdir(reference);
+  await snapshotSceneBundle(dir, manifest, reference, "scene");
+  return reference;
+}
+
 /** Reads the verified 49-frame shot under a shared lock and opens its approved inputs for export.
  * @throws On a stale or incomplete shot, an active writer, or a failed export. */
 export async function withVista4dInputs(
@@ -2996,6 +3013,7 @@ export async function withVista4dInputs(
     calibration: Manifest["scene"];
     plateRaster: z.infer<typeof maskShape.shape.plate>;
     scene: string;
+    reference?: string;
     plate: string;
     guide: string;
     masks: string;
@@ -3014,14 +3032,15 @@ export async function withVista4dInputs(
   await using sceneRecord = await input(`${bundle("scene")}/${artifact}`);
   await using guide = await input(bundle("guide"), true);
   await using masks = await input(`${bundle("masks")}/subject`, true);
-  const scene = await mkdtemp(join(tmpdir(), "vista4d-scene-"));
+  const scene = await realpath(await mkdtemp(join(tmpdir(), "vista4d-scene-")));
   try {
-    await snapshotCoverage(dir, manifest, scene);
+    await snapshotSceneBundle(dir, manifest, scene, "coverage");
     await consume({
       settings,
       calibration: manifest.scene,
       plateRaster: maskShape.parse(JSON.parse(await sceneRecord.readFile("utf8"))).plate,
-      scene: await realpath(scene),
+      scene,
+      reference: await vista4dReference(dir, scene, manifest),
       plate: fdPath(plate, process.pid),
       guide: fdPath(guide, process.pid),
       masks: fdPath(masks, process.pid),

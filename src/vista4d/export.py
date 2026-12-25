@@ -32,8 +32,8 @@ def fit(source, width, height):
 
 def camera_archive(path, frames, calibration, guide_size, fitted, padding):
     basis, origin, factor = scene_transform(calibration)
-    poses = np.array([frame["pose"] for frame in frames])
-    k = np.array([frame["k"] for frame in frames])
+    poses = np.array([frame["pose"] for frame in frames], dtype=np.float64)
+    k = np.array([frame["k"] for frame in frames], dtype=np.float64)
     rotations = poses[:, :3, :3].copy()
     if (
         not np.allclose(rotations.transpose(0, 2, 1) @ rotations, np.eye(3), atol=1e-5)

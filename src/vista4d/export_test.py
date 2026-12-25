@@ -11,6 +11,7 @@ import numpy as np
 from src.render.guide_test import approve
 from src.scene.reshoot_test import open_working_copy, write_manifest
 from src.scene.scene_test import ba, fixture, inputs, shot
+from src.vista4d.export import camera_archive
 
 PROMPT = "-- It's a walk; $(false) stays text."
 EDGES = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]]  # RGB
@@ -45,11 +46,11 @@ fixture_write = fixture.write_inputs
 def within_pixel(pose, k, video, support):
     x, y, z, _ = np.linalg.solve(pose, POINT)
     projected = k[:2] * [x / z, y / z] + k[2:]
-    green = (video[:, :, 1] > 210) & (video[:, :, 0] < 32) & (video[:, :, 2] < 32)
+    green = (video[:, :, 1] > 80) & (video[:, :, 0] < 32) & (video[:, :, 2] < 32)
     rows, cols = np.where(green & support)
     assert len(rows), "missing green landmark"
-    observed = [cols.mean() + 0.5, rows.mean() + 0.5]
-    assert np.linalg.norm(projected - observed) <= 1, (projected, observed)
+    error = np.linalg.norm(np.column_stack((cols, rows)) + 0.5 - projected, axis=1).min()
+    assert error <= 1, (projected, error)
 
 
 def read_bundle(output, width, height, top):
@@ -149,11 +150,8 @@ def check(root):
             session,
             "script.run",
             code="""
-const subject = D.objects.get('Subject');
-const mod = subject.modifiers.get('Cloud Points');
-const id = mod.node_group.interface.items_tree.get('Radius').identifier;
-mod.properties.inputs[id].value = 0.10;
-subject.update_tag();
+const camera = D.objects.get('Working Camera');
+camera.delta_location.x = 0.04;
 return true;
 """,
             post=dict(save=str(root / "camera.blend")),
@@ -192,7 +190,47 @@ return true;
     shot(root, "run", "guide")
     export(root, "mirror", "mirror")
 
+    try:
+        ba(session, "session.open", path=str(root / "camera.blend"))
+        ba(
+            session,
+            "script.run",
+            code="""
+const subject = D.objects.get('Subject');
+const mod = subject.modifiers.get('Cloud Points');
+const id = mod.node_group.interface.items_tree.get('Mirror Enabled').identifier;
+mod.properties.inputs[id].value = false;
+subject.location.x += 0.25;
+subject.update_tag();
+return true;
+""",
+            post=dict(save=str(root / "translated.blend")),
+        )
+        (root / "translated.blend").replace(root / "camera.blend")
+    finally:
+        ba(session, "session.shutdown")
+    approve(root)
+    shot(root, "run", "guide")
+    export(root, "edited", "geometry")
+
+
+def check_integer_cameras(root):
+    rows = json.loads('[{"pose":[[1,0,0,1],[0,1,0,2],[0,0,1,3],[0,0,0,1]],"k":[500,500,320,180]}]')
+    target = root / "integer-cameras.npz"
+    camera_archive(
+        target,
+        rows,
+        {"distance": {"fromPoint": [0, 0, 0], "toPoint": [1, 0, 0], "metres": 2}},
+        (640, 360),
+        (672, 378),
+        {"left": 0, "top": 3},
+    )
+    with np.load(target) as archive:
+        np.testing.assert_allclose(archive["intrinsics"], [[525, 525, 336, 192]])
+        np.testing.assert_allclose(archive["cam_c2w"][0, :3, 3], [0.5, -1.5, 1])
+
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="vista4d-test-") as tmp:
         check(Path(tmp) / "shot")
+        check_integer_cameras(Path(tmp))

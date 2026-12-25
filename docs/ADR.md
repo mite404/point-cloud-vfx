@@ -144,8 +144,8 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 
 ## Export Vista4D inputs from the approved guide
 
-- Decision: Read the evaluated Working Camera from verified coverage and undo scene alignment.
-- Why: Using the original solve camera would misalign an approved camera move with the guide.
+- Decision: Replay the evaluated Working Camera on verified unedited geometry for editable scenes.
+- Why: The source plate shows the unedited geometry even after an artist approves a guide change.
 - Consequence: Export both padded videos, all four masks, calibrated cameras and a pinned recipe.
 - Status: Implemented as a local dry run for 49-frame shots with unedited geometry.
 

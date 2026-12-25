@@ -13,12 +13,40 @@ export const guideOptions = z.strictObject({
 const repo = join(import.meta.dir, "../..");
 /** Lossless colour clip published with the verified guide. */
 export const guideCondition = "condition.mov";
+const row = z.tuple([z.number(), z.number(), z.number(), z.number()]);
+/** Evaluated perspective camera settings that can be replayed without the artist's scene. */
+export const guideCamera = z.object({
+  pose: z.tuple([row, row, row, row]),
+  data: z.object({
+    lens: z.number(),
+    sensor_fit: z.enum(["AUTO", "HORIZONTAL", "VERTICAL"]),
+    sensor_width: z.number(),
+    sensor_height: z.number(),
+    shift_x: z.number(),
+    shift_y: z.number(),
+    clip_start: z.number(),
+    clip_end: z.number(),
+  }),
+});
 
 const render = `
 const s = C.scene, r = s.render;
 s.frame_set(params.frame);
 const work = D.objects.get('Working Camera');
 if (work?.name !== s.camera?.name) throw new Error('Expected the approved Working Camera');
+if (params.camera) {
+  if (params.setup) {
+    work.animation_data_clear();
+    work.data.animation_data_clear();
+  }
+  const { Matrix } = await import('mathutils');
+  const pose = Matrix(params.camera.pose);
+  work.rotation_mode = 'QUATERNION';
+  work.rotation_quaternion = pose.to_quaternion();
+  work.location = pose.to_translation();
+  for (const [key, value] of Object.entries(params.camera.data)) work.data[key] = value;
+  [r.pixel_aspect_x, r.pixel_aspect_y] = params.aspect;
+}
 const layer = s.view_layers.values().find(v => v.use);
 if (!layer) throw new Error('No active guide view layer');
 if (params.setup) {
@@ -113,6 +141,16 @@ export function frameFiles(frame: number) {
   ].map((suffix) => `${label}-${suffix}`);
 }
 
+function guideStats(bytes: Uint8Array, frame: number) {
+  const stats: unknown = JSON.parse(new TextDecoder().decode(bytes));
+  const check = z.object({ mismatch: z.string() }).safeParse(stats);
+  if (check.success)
+    throw new Error(
+      `Vista4D guide differs from unedited geometry (frame ${frame}, ${check.data.mismatch}). Restore the scene geometry and approve again.`,
+    );
+  return z.object({ holeShare: z.number(), softEdgeShare: z.number() }).parse(stats);
+}
+
 /** Renders only requested frames and hands off each complete frame before starting the next.
  * @throws If Blender, EXR decoding, or the consumer fails. */
 export async function renderGuide(
@@ -122,8 +160,10 @@ export async function renderGuide(
     percentage,
     holeColour,
     plate,
+    replay,
   }: z.infer<typeof guideOptions> & {
     plate: { width: number; height: number };
+    replay?: { aspect: [number, number]; frames: z.infer<typeof guideCamera>[]; guide: string };
   },
   onFrame: (frame: number) => Promise<void>,
 ) {
@@ -131,11 +171,20 @@ export async function renderGuide(
   await withReviewedScene(root, async (call) => {
     const path = join(root, "raw.exr");
     const configured = join(root, "guide.blend");
+    const params = (frame: number, radius: number) => ({
+      frame,
+      radius,
+      plate,
+      percentage,
+      path,
+      camera: replay?.frames[frame - 1],
+      aspect: replay?.aspect,
+    });
     // Baku must reload geometry edits before Cycles evaluates the changed graph.
     await call("script_run", {
       ...reviewedScriptSettings,
       code: render,
-      params: { frame: frames[0], radius: 1, plate, percentage, path, setup: true },
+      params: { ...params(frames[0]!, 1), setup: true },
       post: { save: configured },
     });
     await call("session_open", {
@@ -145,13 +194,14 @@ export async function renderGuide(
       no_default_extensions: true,
     });
     for (const frame of frames) {
+      const label = String(frame).padStart(5, "0");
       const variants = [];
-      for (const radius of frame === 1 ? [0.75, 1, 1.5] : [1]) {
+      for (const radius of frame === 1 && !replay ? [0.75, 1, 1.5] : [1]) {
         await rm(path, { force: true });
         const reply = await call("script_run", {
           ...reviewedScriptSettings,
           code: render,
-          params: { frame, radius, plate, percentage, path },
+          params: params(frame, radius),
           timeout_ms: 300_000,
         });
         const { result: layer } = z.object({ result: z.string() }).parse(reply);
@@ -170,18 +220,14 @@ export async function renderGuide(
             path,
             layer,
             JSON.stringify(holeColour),
-            ...(radius === 1 ? [join(root, String(frame).padStart(5, "0"))] : []),
+            ...(radius === 1 ? [join(root, label)] : []),
+            ...(replay ? [join(replay.guide, label)] : []),
           ],
           60_000,
         );
-        variants.push({
-          factor: radius,
-          ...z
-            .object({ holeShare: z.number(), softEdgeShare: z.number() })
-            .parse(JSON.parse(new TextDecoder().decode(bytes))),
-        });
+        variants.push({ factor: radius, ...guideStats(bytes, frame) });
       }
-      if (frame === 1)
+      if (frame === 1 && !replay)
         await writeFile(join(root, "00001-radius.json"), JSON.stringify({ frame, variants }));
       await onFrame(frame);
     }

@@ -2,16 +2,20 @@ import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { publishDirectory } from "../publish.ts";
+import { guideCamera, guideOptions, renderGuide } from "../render/guide.ts";
 import { reviewedScriptSettings, withReviewedScene } from "../scene/coverage.ts";
 import { withVista4dInputs } from "../shot/cli.ts";
 
 const frameCount = 49;
 const picture = z.object({ width: z.int().positive(), height: z.int().positive() });
-const raster = picture.extend({ frameCount: z.literal(frameCount), fps: z.literal(24) });
+const raster = picture.extend({
+  ...guideOptions.shape,
+  frameCount: z.literal(frameCount),
+  fps: z.literal(24),
+});
 const row = z.tuple([z.number(), z.number(), z.number(), z.number()]);
-const cameras = z
-  .array(z.object({ pose: z.tuple([row, row, row, row]), k: row }))
-  .length(frameCount);
+const cameras = z.array(guideCamera.extend({ k: row })).length(frameCount);
+const cameraReplay = z.object({ frames: cameras, aspect: z.tuple([z.number(), z.number()]) });
 
 const readCameras = `
 const { Matrix, Vector } = await import('mathutils');
@@ -20,7 +24,7 @@ const s = C.scene, r = s.render;
 r.resolution_x = params.width;
 r.resolution_y = params.height;
 r.resolution_percentage = 100;
-return Array.from({length: params.frameCount}, (_, index) => {
+const frames = Array.from({length: params.frameCount}, (_, index) => {
   s.frame_set(index + 1);
   const deps = C.evaluated_depsgraph_get();
   for (const obj of s.objects) {
@@ -40,9 +44,28 @@ return Array.from({length: params.frameCount}, (_, index) => {
   };
   const [cx, cy] = project(0, 0);
   const fx = project(1, 0)[0] - cx, fy = project(0, -1)[1] - cy;
-  return {pose: Array.from({length: 4}, (_, i) => [...matrix[i]]), k: [fx, fy, cx, cy]};
+  const data = {};
+  for (const key of ['lens', 'sensor_fit', 'sensor_width', 'sensor_height', 'shift_x', 'shift_y',
+    'clip_start', 'clip_end']) data[key] = camera.data[key];
+  return {pose: Array.from({length: 4}, (_, i) => [...matrix[i]]), k: [fx, fy, cx, cy], data};
 });
+return {frames, aspect: [r.pixel_aspect_x, r.pixel_aspect_y]};
 `;
+
+async function verifyUneditedGuide(
+  reference: string,
+  guide: string,
+  plate: z.infer<typeof picture>,
+  guideRaster: z.infer<typeof raster>,
+  replay: z.infer<typeof cameraReplay>,
+) {
+  await renderGuide(
+    reference,
+    Array.from({ length: frameCount }, (_, i) => i + 1),
+    { ...guideRaster, plate, replay: { ...replay, guide: join(guide, "frames") } },
+    async () => {},
+  );
+}
 
 async function newTarget(destination: string) {
   const requested = resolve(destination);
@@ -61,16 +84,18 @@ async function dryRun(shot: string, destination: string) {
   try {
     await withVista4dInputs(
       dirname(shot),
-      async ({ settings, calibration, scene, plateRaster, plate, guide, masks }) => {
+      async ({ settings, calibration, scene, reference, plateRaster, plate, guide, masks }) => {
         const guideRaster = raster.parse(await Bun.file(join(guide, "result.json")).json());
-        const frames = await withReviewedScene(scene, async (call) => {
+        const replay = await withReviewedScene(scene, async (call) => {
           const reply = await call("script_run", {
             ...reviewedScriptSettings,
             code: readCameras,
             params: guideRaster,
           });
-          return z.object({ result: cameras }).parse(reply).result;
+          return z.object({ result: cameraReplay }).parse(reply).result;
         });
+        if (reference)
+          await verifyUneditedGuide(reference, guide, plateRaster, guideRaster, replay);
         const child = Bun.spawn(
           ["uv", "run", "--locked", "--offline", "python", "-B", "-m", "src.vista4d.export"],
           {
@@ -79,7 +104,7 @@ async function dryRun(shot: string, destination: string) {
               JSON.stringify({
                 settings,
                 calibration,
-                frames,
+                frames: replay.frames,
                 guideRaster,
                 plateRaster,
                 plate,
