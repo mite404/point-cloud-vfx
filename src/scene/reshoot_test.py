@@ -161,7 +161,9 @@ def check_repair(root, session):
     write_manifest(
         root, sceneApproval=dict(inputHash=first["guide"]["inputHash"], approvedBy="test")
     )
-    old = shot(root, "run", "guide")["stages"]["guide"]
+    refused(root, "Spend approval required.", "generation")
+    old = shot(root, "plan", "guide")["stages"]["guide"]
+    assert old["state"] == "verified"
     report = root / first["coverage"]["output"]
     report.with_name("camera.blend").unlink()
     fixed = shot(root, "run", "coverage")["stages"]["coverage"]

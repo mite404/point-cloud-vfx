@@ -1147,7 +1147,7 @@ async function runStages(
     await checkCancellation(fdPath(outputs), active.id);
     await publishStage(root, outputs, manifest, active, inputHash);
     if (
-      ["prepare", "solve", "masks", "cloud", "scene", "coverage"].includes(stage) &&
+      ["prepare", "solve", "masks", "cloud", "scene", "coverage", "guide"].includes(stage) &&
       manifest.conform &&
       stage !== queue.at(-1)
     ) {
