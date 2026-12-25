@@ -15,9 +15,12 @@ const previewEvidence = process.env.TEST_TAKE_A_PREVIEW;
 async function fixture(
   run: (dir: string, env: Record<string, string>) => Promise<void>,
   real = false,
+  evidence?: string,
 ) {
-  await mkdir(scratch, { recursive: true });
-  const dir = await mkdtemp(join(scratch, "solve-test-"));
+  const parent = evidence ?? scratch;
+  await mkdir(parent, { recursive: true });
+  const dir = await mkdtemp(join(parent, "solve-test-"));
+  let complete = false;
   const vista = join(dir, "vista");
   const script = join(vista, "scripts/preprocess/recon_and_seg_single.py");
   const model = join(dir, "Pi3X");
@@ -113,9 +116,11 @@ exec '${python}' "$@"
       VISTA4D_PYTHON: interpreter,
       PI3X_CHECKPOINT: join(model, "model.safetensors"),
     });
+    complete = true;
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    if (!evidence || !complete) await rm(dir, { recursive: true, force: true });
   }
+  if (evidence) console.log(`Reusable Take A shot: ${dir}`);
 }
 
 async function approve(dir: string, fromShot = false, sam3 = false) {
@@ -130,7 +135,7 @@ async function approve(dir: string, fromShot = false, sam3 = false) {
   );
 }
 
-function start(dir: string, env: Record<string, string>, action = "run", stage = "solve") {
+function start(dir: string, env: NodeJS.ProcessEnv, action = "run", stage = "solve") {
   const child = Bun.spawn(
     [
       process.execPath,
@@ -156,7 +161,7 @@ function start(dir: string, env: Record<string, string>, action = "run", stage =
   };
 }
 
-async function shot(dir: string, env: Record<string, string>, action?: string, stage?: string) {
+async function shot(dir: string, env: NodeJS.ProcessEnv, action?: string, stage?: string) {
   const [code, stdout, stderr] = await start(dir, env, action, stage).result;
   if (code) throw new Error(stderr);
   return JSON.parse(stdout);
@@ -885,7 +890,106 @@ async function interruptCoverage(dir: string, env: Record<string, string>) {
   }
 }
 
-async function finishTakeA(dir: string, env: Record<string, string>, evidence: string) {
+test.skipIf(!process.env.COMFYUI_URL)(
+  "synthetic guide to master removes local bars and regrades offline",
+  () =>
+    fixture(async (dir, env) => {
+      const config = Bun.file(join(dir, "shot.json"));
+      const update = async (values: object) =>
+        Bun.write(config, JSON.stringify({ ...(await config.json()), ...values }));
+      await approve(dir);
+      await artistMattes(dir);
+      await update({
+        guide: { holeColour: [248, 16, 208] },
+        standIn: { width: 72, height: 72, frameCount: 3 },
+        repair: [
+          {
+            id: "fixture",
+            type: "retain native",
+            likelyStage: "guide",
+            firstFrame: 0,
+            lastFrame: 0,
+            matte: "unused",
+            feather: 0,
+            decision: "decline",
+          },
+        ],
+      });
+      await reviewGuide(dir, env);
+      await shot(dir, env, "run", "guide");
+      const planned = await shot(dir, env, "plan", "generation");
+      await update({
+        approval: { inputHash: planned.stages.generation.inputHash, ceilingCents: 0 },
+      });
+      const generated = await shot(dir, env, "run", "generation");
+      const repaired = await shot(dir, env, "run", "repair");
+      const native = join(dir, generated.stages.generation.output, "../frames");
+      const approved = join(dir, "approved");
+      await mkdir(approved);
+      for (let i = 0; i < 3; i++)
+        await copyFile(join(native, `0000${i + 1}.png`), join(approved, `0000${i}.png`));
+      await update({
+        upscale: { frames: "approved" },
+        finishNotes: {
+          standIns: ["Synthetic solve and mattes"],
+          generatedRegions: [],
+          aiAssistance: [],
+          origin: { stage: "generation", outputHash: generated.stages.generation.outputHash },
+        },
+      });
+      const grade = join(dir, "grade.json");
+      await Bun.write(grade, "{}\n");
+      const finished = await shot(dir, env, "run", "finish");
+      const readPixels = (path: string) => {
+        const decoded = Bun.spawnSync([
+          "ffmpeg",
+          "-v",
+          "error",
+          "-threads",
+          "1",
+          "-i",
+          path,
+          "-frames:v",
+          "1",
+          "-pix_fmt",
+          "rgb24",
+          "-threads",
+          "1",
+          "-f",
+          "rawvideo",
+          "-",
+        ]);
+        expect(decoded.exitCode).toBe(0);
+        return decoded.stdout;
+      };
+      const raw = readPixels(join(native, "00001.png"));
+      const master = readPixels(join(dir, finished.stages.finish.output, "../preview-master.mov"));
+      const report = await Bun.file(join(dir, finished.stages.finish.output)).json();
+      const offline = { ...env, COMFYUI_URL: undefined };
+      const before = await shot(dir, offline, "status");
+      expect.soft(before.delivery).toBe("preview");
+      expect.soft(report.upscale.crop).toEqual({ x: 0, y: 12, width: 72, height: 48 });
+      for (const [y, inputY] of [
+        [0, 12],
+        [47, 59],
+      ] as const) {
+        const byte = (y * 72 + 4) * 3;
+        const inputByte = (inputY * 72 + 4) * 3;
+        expect.soft(Math.abs(master[byte]! - raw[inputByte]!)).toBeLessThan(18);
+        expect.soft(Math.abs(master[byte + 2]! - raw[inputByte + 2]!)).toBeLessThan(18);
+      }
+      await Bun.write(grade, '{"brightness":0.1}\n');
+      const regraded = await shot(dir, offline, "run", "finish");
+      expect(regraded.delivery).toBe("preview");
+      expect(regraded.stages.finish.output).not.toBe(finished.stages.finish.output);
+      expect(regraded.stages.upscale.output).toBe(finished.stages.upscale.output);
+      expect(regraded.stages.repair.output).toBe(repaired.stages.repair.output);
+      expect((await shot(dir, offline, "status")).attempts).toEqual(before.attempts);
+    }),
+  120_000,
+);
+
+async function finishTakeA(dir: string, env: Record<string, string>) {
   const config = Bun.file(join(dir, "shot.json"));
   const update = async (values: object) =>
     Bun.write(config, JSON.stringify({ ...(await config.json()), ...values }));
@@ -942,25 +1046,14 @@ async function finishTakeA(dir: string, env: Record<string, string>, evidence: s
   await update({ approval: { inputHash: planned.stages.generation.inputHash, ceilingCents: 0 } });
   await shot(dir, local, "run", "generation");
   const repaired = await shot(dir, local, "run", "repair");
-  const repair = await Bun.file(join(dir, repaired.stages.repair.output)).json();
   await cp(
     join(dirname(join(dir, repaired.stages.repair.output)), "frames"),
     join(dir, "approved"),
     { recursive: true },
   );
-  await Bun.write(
-    join(dir, "stand-in-fit.json"),
-    JSON.stringify({
-      stage: "pair",
-      plate: pair.plate,
-      frameCount: 73,
-      inputFrameCount: 73,
-      target: { ...repair.canvas, content: repair.fit },
-    }),
-  );
   const { finishNotes } = await config.json();
   await update({
-    upscale: { frames: "approved", pairRecord: "stand-in-fit.json" },
+    upscale: { frames: "approved" },
     finishNotes: undefined,
   });
   await Bun.write(join(dir, "grade.json"), "{}\n");
@@ -989,19 +1082,24 @@ async function finishTakeA(dir: string, env: Record<string, string>, evidence: s
   const { finish: nextFinish, ...upstream } = regrade.stages;
   expect(nextFinish.output).not.toBe(previousFinish.output);
   expect(upstream).toEqual(previous);
-  await Bun.write(join(dir, "camera.blend"), "changed camera fixture");
-  const stale = await shot(dir, local, "status");
-  expect(stale.stages.finish.state).toBe("stale");
-  expect(stale.delivery).toBeUndefined();
-  await expect(shot(dir, local, "run", "finish")).rejects.toThrow(/approval is stale/);
-  expect((await shot(dir, local, "status")).attempts).toEqual(stale.attempts);
-  await mkdir(evidence, { recursive: true });
-  for (const name of ["result.json", "preview-master.mov", "preview-review.mp4"])
-    await copyFile(join(dirname(report), name), join(evidence, name));
+  const camera = join(dir, "camera.blend");
+  await writeFile(camera, "changed camera fixture", { flag: "wx" });
+  try {
+    const stale = await shot(dir, local, "status");
+    expect(stale.stages.finish.state).toBe("stale");
+    expect(stale.delivery).toBeUndefined();
+    await expect(shot(dir, local, "run", "finish")).rejects.toThrow(/approval is stale/);
+    expect((await shot(dir, local, "status")).attempts).toEqual(stale.attempts);
+  } finally {
+    await rm(camera);
+  }
+  const restored = await shot(dir, local, "resume", "finish");
+  expect(restored.delivery).toBe("preview");
+  expect(restored.stages.finish.output).toBe(nextFinish.output);
   const disk = Bun.spawnSync(["du", "-sk", join(dir, ".shot"), join(dir, "approved")]);
   expect(disk.exitCode).toBe(0);
   await Bun.write(
-    join(evidence, "rehearsal.json"),
+    join(dir, "rehearsal.json"),
     JSON.stringify(
       {
         KiB: disk.stdout
@@ -1012,7 +1110,8 @@ async function finishTakeA(dir: string, env: Record<string, string>, evidence: s
         comfyui: system.system.comfyui_version,
         guide: await Bun.file(join(dir, guide.stages.guide.output)).json(),
         pair,
-        stages: result.stages,
+        neutralFinish: previousFinish.output,
+        stages: restored.stages,
       },
       null,
       2,
@@ -1023,13 +1122,14 @@ async function finishTakeA(dir: string, env: Record<string, string>, evidence: s
 test.skipIf(!takeA)(
   "Take A's pinned 73-frame conform runs through solve and imports hand-drawn mattes",
   () =>
-    fixture(async (dir, env) => {
-      await approve(dir);
-      await verified(dir, env, 73, 1920, 1080);
-      const sample = Bun.spawnSync([
-        python,
-        "-c",
-        `
+    fixture(
+      async (dir, env) => {
+        await approve(dir);
+        await verified(dir, env, 73, 1920, 1080);
+        const sample = Bun.spawnSync([
+          python,
+          "-c",
+          `
 import cv2, numpy as np, sys
 from pathlib import Path
 root = Path(sys.argv[1]) / 'mattes'
@@ -1059,39 +1159,44 @@ for kind in ('subject', 'sky'):
             cv2.fillPoly(matte, [2 * np.array(polygons[i], np.int32)], 255)
         assert cv2.imwrite(str(root / kind / f'{i:05}.png'), matte)
 `,
-        dir,
-      ]);
-      expect(sample.stderr.toString()).toBe("");
-      expect(sample.exitCode).toBe(0);
-      const after = await shot(dir, {}, "run", "masks");
-      const result = join(dir, after.stages.masks.output);
-      expect(await Bun.file(result).json()).toMatchObject({
-        width: 1920,
-        height: 1080,
-        frameCount: 73,
-        generation: null,
-        noSubject: Array.from({ length: 73 }, (_, i) => i).filter((i) => ![0, 36, 72].includes(i)),
-      });
-      if (previewEvidence) await finishTakeA(dir, env, resolve(previewEvidence));
-      const evidence = join(scratch, "artifacts/f006-take-a");
-      await mkdir(evidence, { recursive: true });
-      for (const frame of ["00000", "00036", "00072"]) {
-        const preview = Bun.spawnSync([
-          "ffmpeg",
-          "-v",
-          "error",
-          "-y",
-          "-i",
-          join(dirname(result), "overlays", `${frame}.png`),
-          "-vf",
-          "crop=240:320:760:440",
-          "-frames:v",
-          "1",
-          join(evidence, `${frame}.png`),
+          dir,
         ]);
-        expect(preview.stderr.toString()).toBe("");
-        expect(preview.exitCode).toBe(0);
-      }
-    }, true),
+        expect(sample.stderr.toString()).toBe("");
+        expect(sample.exitCode).toBe(0);
+        const after = await shot(dir, {}, "run", "masks");
+        const result = join(dir, after.stages.masks.output);
+        expect(await Bun.file(result).json()).toMatchObject({
+          width: 1920,
+          height: 1080,
+          frameCount: 73,
+          generation: null,
+          noSubject: Array.from({ length: 73 }, (_, i) => i).filter(
+            (i) => ![0, 36, 72].includes(i),
+          ),
+        });
+        if (previewEvidence) await finishTakeA(dir, env);
+        const evidence = join(scratch, "artifacts/f006-take-a");
+        await mkdir(evidence, { recursive: true });
+        for (const frame of ["00000", "00036", "00072"]) {
+          const preview = Bun.spawnSync([
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            join(dirname(result), "overlays", `${frame}.png`),
+            "-vf",
+            "crop=240:320:760:440",
+            "-frames:v",
+            "1",
+            join(evidence, `${frame}.png`),
+          ]);
+          expect(preview.stderr.toString()).toBe("");
+          expect(preview.exitCode).toBe(0);
+        }
+      },
+      true,
+      previewEvidence ? resolve(previewEvidence) : undefined,
+    ),
   previewEvidence ? 900_000 : 240_000,
 );

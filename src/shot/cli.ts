@@ -824,7 +824,8 @@ async function repairMattes(dir: string, defects: z.infer<typeof defectList>, ca
   return mattes;
 }
 
-async function repairGeneration(dir: string, manifest: Manifest, guide: Entry) {
+async function publishedGeneration(dir: string, manifest: Manifest, guide: Entry) {
+  if (!manifest.standIn || guide.state !== "verified") return;
   const verified = manifest.verified.generation;
   // Replay the published plan for provenance only. Dispatch still requires the live plan.
   const attempt = manifest.attempts.findLast(
@@ -837,10 +838,17 @@ async function repairGeneration(dir: string, manifest: Manifest, guide: Entry) {
       saved.inputHash === verified.inputHash &&
       (await verifiedFile(dir, "generation", manifest))
     ) {
-      return { guide: saved.dryRun.inputs[0].dimensions, outputHash: verified.outputHash };
+      return { plan: saved.dryRun, verified };
     }
   }
-  throw new Error("Repair requires verified generation output from the current guide and canvas.");
+}
+
+function repairCanvas({ conform, standIn }: Manifest) {
+  if (!conform || !standIn || standIn.guide || standIn.frameCount !== conform.frameCount)
+    throw new Error(
+      "Repair requires conformed plate indexes and native frames from the verified guide (no standIn.guide override).",
+    );
+  return { width: standIn.width, height: standIn.height, frameCount: conform.frameCount };
 }
 
 async function inspectRepair(dir: string, manifest: Manifest, stagesPlan: Record<Stage, Entry>) {
@@ -848,26 +856,29 @@ async function inspectRepair(dir: string, manifest: Manifest, stagesPlan: Record
   const defects = manifest.repair;
   const inputs = ["repair", 3, dependencies, defects];
   try {
-    const { conform, standIn } = manifest;
-    if (!conform || !standIn || standIn.guide || standIn.frameCount !== conform.frameCount)
-      throw new Error(
-        "Repair requires conformed plate indexes and native frames from the verified guide (no standIn.guide override).",
-      );
+    const { frameCount, ...canvas } = repairCanvas(manifest);
     if (!defects) throw new Error("Set the repair defect list in shot.json.");
     if (!verifiedDependencies("repair", manifest, stagesPlan))
       throw new Error(
         "Repair requires verified prepare, solve and guide outputs. Run those stages separately.",
       );
     const invalid = defects.find(
-      ({ firstFrame, lastFrame }) => firstFrame > lastFrame || lastFrame >= conform.frameCount,
+      ({ firstFrame, lastFrame }) => firstFrame > lastFrame || lastFrame >= frameCount,
     );
     if (invalid) throw new Error(`Repair ${invalid.id}: invalid inclusive frame range.`);
-    const canvas = { width: standIn.width, height: standIn.height };
-    const { guide, outputHash } = await repairGeneration(dir, manifest, stagesPlan.guide);
+    const generation = await publishedGeneration(dir, manifest, stagesPlan.guide);
+    if (!generation)
+      throw new Error(
+        "Repair requires verified generation output from the current guide and canvas.",
+      );
+    const guide = generation.plan.inputs[0].dimensions;
     const fit = standInFit(guide, canvas);
     const mattes = await repairMattes(dir, defects, canvas);
     const repair = { canvas, guide, fit, mattes };
-    return { repair, inputHash: digest(JSON.stringify([...inputs, outputHash, repair])) };
+    return {
+      repair,
+      inputHash: digest(JSON.stringify([...inputs, generation.verified.outputHash, repair])),
+    };
   } catch (error) {
     const inputError = message(error);
     return { inputError, inputHash: digest(JSON.stringify([...inputs, inputError])) };
@@ -895,7 +906,7 @@ async function upscaleFrameNames(
 async function upscaleSequence(
   dir: string,
   folder: string,
-  pair: z.infer<typeof upscalePair> | undefined,
+  framing: Pick<z.infer<typeof upscalePair>, "target" | "frameCount"> | undefined,
   deliveryCount: number,
 ) {
   if (managedPath.test(folder)) throw new Error("Upscale frames must use an external shot folder.");
@@ -903,8 +914,8 @@ async function upscaleSequence(
   if (!sequence) throw new Error(`Missing approved frame folder: ${folder}`);
   const sequenceDir = fdPath(sequence);
   const frames: UpscalePlan["frames"] = [];
-  let canvas = pair && videoDimensions.parse(pair.target);
-  for (const name of await upscaleFrameNames(sequenceDir, deliveryCount, pair?.frameCount)) {
+  let canvas = framing && videoDimensions.parse(framing.target);
+  for (const name of await upscaleFrameNames(sequenceDir, deliveryCount, framing?.frameCount)) {
     const { size, sha256 } = await approvedFrame(sequenceDir, name);
     canvas ??= size;
     if (size.width !== canvas.width || size.height !== canvas.height)
@@ -941,6 +952,88 @@ async function upscaleModelHash(model?: string) {
   return await fileHash(file);
 }
 
+async function localUpscaleSource(dir: string, manifest: Manifest, plan: Record<Stage, Entry>) {
+  const origin = manifest.finishNotes?.origin;
+  if (!origin) return;
+  if (origin.stage === "generation") {
+    const saved = await publishedGeneration(dir, manifest, plan.guide);
+    if (saved && saved.verified.outputHash === origin.outputHash) {
+      const canvas = saved.plan.output;
+      return {
+        origin,
+        canvas,
+        frameCount: canvas.frameCount,
+        fit: standInFit(saved.plan.inputs[0].dimensions, canvas),
+        output: outputPath("generation", saved.verified.id),
+      };
+    }
+  } else if (plan.repair.state === "verified" && plan.repair.outputHash === origin.outputHash) {
+    const { canvas, fit } = plan.repair.repair!;
+    return {
+      origin,
+      canvas,
+      fit,
+      frameCount: manifest.standIn!.frameCount,
+      output: plan.repair.output!,
+    };
+  }
+  throw new Error(
+    "Derived sequence approval is stale. Verify the current guide and approve its new output.",
+  );
+}
+
+async function upscaleFraming(dir: string, manifest: Manifest, plan: Record<Stage, Entry>) {
+  const local = await localUpscaleSource(dir, manifest, plan);
+  if (local) {
+    const { plate, deliveryCount } = await upscalePlate(
+      dir,
+      manifest,
+      plan.prepare,
+      manifest.conform?.frameCount,
+    );
+    if (local.frameCount !== deliveryCount)
+      throw new Error("The approved local sequence must cover exactly the conformed plate.");
+    return {
+      local,
+      plate,
+      deliveryCount,
+      framing: { frameCount: deliveryCount, target: { ...local.canvas, content: local.fit } },
+    };
+  }
+  const framing = await readUpscalePair(dir, manifest, plan.pair);
+  const knownCount = manifest.conform?.frameCount ?? framing?.inputFrameCount;
+  const { plate, deliveryCount } = await upscalePlate(dir, manifest, plan.prepare, knownCount);
+  if (framing) checkUpscalePair(framing, plate, deliveryCount);
+  return { plate, deliveryCount, framing };
+}
+
+function upscaleInputHash(sourceHash: string, upscale: UpscalePlan) {
+  return digest(JSON.stringify(["upscale", 3, sourceHash, upscale]));
+}
+
+function upscaleClient(requiredAddress?: string) {
+  const client = comfyClient(process.env.COMFYUI_URL || "http://127.0.0.1:8188");
+  if (requiredAddress && requiredAddress !== client.address)
+    throw new ShotStop(
+      "blocked",
+      "Set COMFYUI_URL to the recorded upscale address to run it again.",
+    );
+  return client;
+}
+
+function publishedUpscale(manifest: Manifest, sourceHash: string, upscale: UpscalePlan) {
+  const verified = manifest.verified.upscale;
+  if (!verified) return;
+  const firstBatch = digest(JSON.stringify([verified.inputHash, 0]));
+  const attempt = manifest.attempts.findLast(
+    (job) => job.stage === "upscale" && job.inputHash === firstBatch && job.state === "completed",
+  );
+  if (!attempt?.address) return;
+  const saved = { ...upscale, address: comfyClient(attempt.address).address };
+  if (upscaleInputHash(sourceHash, saved) === verified.inputHash)
+    return { inputHash: verified.inputHash, upscale: saved };
+}
+
 async function inspectUpscale(
   dir: string,
   manifest: Manifest,
@@ -950,13 +1043,11 @@ async function inspectUpscale(
   try {
     const config = manifest.upscale;
     if (!config) throw new Error("Configure upscale.frames with an approved PNG sequence.");
-    const address = comfyClient(process.env.COMFYUI_URL || "http://127.0.0.1:8188").address;
-    const pair = await readUpscalePair(dir, manifest, plan.pair);
-    const knownCount = manifest.conform?.frameCount ?? pair?.inputFrameCount;
-    const { plate, deliveryCount } = await upscalePlate(dir, manifest, plan.prepare, knownCount);
-    if (pair) checkUpscalePair(pair, plate, deliveryCount);
-    const { canvas, frames } = await upscaleSequence(dir, config.frames, pair, deliveryCount);
-    const crop = pair?.target.content ?? { ...canvas, x: 0, y: 0 };
+    const { address } = upscaleClient();
+    const { plate, deliveryCount, framing, local } = await upscaleFraming(dir, manifest, plan);
+    const { canvas, frames } = await upscaleSequence(dir, config.frames, framing, deliveryCount);
+    if (local) await checkApprovedFrameCopies(dir, local.origin.stage, local.output, frames);
+    const crop = framing?.target.content ?? { ...canvas, x: 0, y: 0 };
     const modelSha256 = await upscaleModelHash(config.model);
     const upscale: UpscalePlan = {
       address,
@@ -968,8 +1059,12 @@ async function inspectUpscale(
       model: config.model,
       modelSha256,
     };
+    if (local && !process.env.COMFYUI_URL) {
+      const saved = publishedUpscale(manifest, sourceHash, upscale);
+      if (saved) return saved;
+    }
     return {
-      inputHash: digest(JSON.stringify(["upscale", 3, sourceHash, upscale])),
+      inputHash: upscaleInputHash(sourceHash, upscale),
       upscale,
     };
   } catch (error) {
@@ -977,26 +1072,12 @@ async function inspectUpscale(
   }
 }
 
-async function checkFinishOrigin(dir: string, manifest: Manifest, plan: Record<Stage, Entry>) {
+function checkFinishOrigin(manifest: Manifest, upscale: Entry) {
   const notes = manifest.finishNotes;
   if (!notes) throw new Error("Declare finishNotes before publishing a preview.");
-  const origin = notes.origin;
-  if (!origin) {
-    if (manifest.standIn || manifest.verified.guide)
-      throw new Error("Approve the current derived sequence in finishNotes.origin.");
-    return;
-  }
-  const selected = plan[origin.stage];
-  if (selected.state !== "verified" || selected.outputHash !== origin.outputHash)
-    throw new Error(
-      "Derived sequence approval is stale. Verify the current guide and approve its new output.",
-    );
-  await checkApprovedFrameCopies(
-    dir,
-    origin.stage,
-    selected.output!,
-    plan.upscale.upscale?.frames ?? [],
-  );
+  if (!notes.origin && (manifest.standIn || manifest.verified.guide))
+    throw new Error("Approve the current derived sequence in finishNotes.origin.");
+  if (notes.origin && upscale.inputError) throw new Error(upscale.inputError);
 }
 
 async function checkApprovedFrameCopies(
@@ -1019,7 +1100,7 @@ async function checkApprovedFrameCopies(
 async function inspectFinish(dir: string, manifest: Manifest, plan: Record<Stage, Entry>) {
   try {
     if (!manifest.conform) throw new Error("Finish requires a conformed plate.");
-    await checkFinishOrigin(dir, manifest, plan);
+    checkFinishOrigin(manifest, plan.upscale);
     await using file = await checked(dir, "grade.json");
     if (!file) throw new Error("Create grade.json (use {} for a neutral grade).");
     if ((await file.stat()).size > 4096) throw new Error("grade.json exceeds 4096 bytes.");
@@ -2923,7 +3004,7 @@ async function writeUpscale(
   const plan = upscale!;
   const { address, plate, crop, frames, model, batchSize } = plan;
   const candidate = fdPath(staging);
-  const client = comfyClient(address);
+  const client = upscaleClient(address);
   const checkpoint = await pinUpscaleModel(plan);
   const nodes = await upscaleNodes(client, checkpoint);
   const folders = upscaleFolders(model);
