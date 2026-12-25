@@ -88,9 +88,10 @@ unapproved entries out. For H3, confirm that the licence covers the operator, th
 the outputs. Do not put tokens in this file. A ready result only covers the checks listed in the
 report and does not authorize inference, downloads, uploads of footage or spending.
 
-General preflight makes no ComfyUI writes if any prerequisite is blocked. Use
-`bun run preflight --stage=generation` or `bun run preflight --stage=finishing` to allow a probe
-based on that stage's prerequisites alone. The report still lists all stages. Generation and
+Preflight judges generation and finishing separately, so one can be ready while the other is
+blocked. It makes no ComfyUI writes unless at least one of them has met all its other
+prerequisites. Use `bun run preflight --stage=generation` or `bun run preflight --stage=finishing`
+to allow a probe based on that stage alone. The report still lists all stages. Generation and
 finishing require a successful roundtrip through `LoadImage` and `SaveImage`, which checks the
 dimensions and RGBA pixels of a generated 2 × 2 PNG by prompt ID. The probe leaves its
 `preflight-*.png` input and output on the server. To check transport alone on a trusted local CPU

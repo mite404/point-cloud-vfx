@@ -39,7 +39,7 @@ const checks = {
   ],
   roundtrip: [
     "ComfyUI image roundtrip",
-    "Check the loopback instance and rerun preflight, or select an eligible stage with --stage=generation or --stage=finishing.",
+    "Clear this stage's other blockers, check the loopback instance, then rerun preflight without --stage or with this stage selected.",
   ],
 } as const;
 
@@ -99,10 +99,15 @@ export function readinessReport(facts: Facts, timestamp: string, frames: Frames 
   const outcomes: Partial<Record<CheckId, Outcome>> = {
     ...facts,
     generationMemory: memory,
-    roundtrip: facts.roundtrip ?? "Not run. The preflight scope has unmet prerequisites.",
   };
-  const stageFor = (name: keyof typeof stageChecks) =>
-    stage(stageChecks[name].map((id) => check(id, outcomes[id])));
+  const notRun = "Not run. This stage or the selected stage has unmet prerequisites.";
+  const stageFor = (name: keyof typeof stageChecks) => {
+    const ids: readonly CheckId[] = stageChecks[name];
+    // The stages share one roundtrip, so a stage with another blocker must not show its result.
+    const eligible = ids.every((id) => id === "roundtrip" || outcomes[id] === true);
+    const roundtrip = (eligible && facts.roundtrip) || notRun;
+    return stage(ids.map((id) => check(id, id === "roundtrip" ? roundtrip : outcomes[id])));
+  };
 
   return {
     version: 1,

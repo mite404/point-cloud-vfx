@@ -9,6 +9,8 @@ const stageByCase: Record<string, "generation" | "finishing"> = {
   "generation only": "generation",
   "finishing only": "finishing",
 };
+// "selected generation" leaves finishing eligible, but --stage=generation must not probe for it.
+const unprobed = new Set(["generation and finishing", "selected generation"]);
 const skippedRoundtrip = {
   id: "roundtrip",
   status: "blocked",
@@ -78,6 +80,8 @@ test.each([
   "missing lanczos",
   "missing batch node",
   "none",
+  "generation and finishing",
+  "selected generation",
   "generation only",
   "finishing only",
   "missing embedding",
@@ -90,7 +94,8 @@ test.each([
   async (blocked) => {
     const requests: string[] = [];
     const stage = stageByCase[blocked];
-    const upside = blocked === "upscale model" || blocked === "generation only";
+    const both = blocked === "generation and finishing";
+    const upside = both || blocked === "upscale model" || blocked === "generation only";
     const nodes: typeof generationNodes = structuredClone(generationNodes);
     nodes.UNETLoader = {
       input: {
@@ -193,12 +198,15 @@ test.each([
               devices: [
                 {
                   type: "cuda",
-                  vram_free: (blocked === "memory" || stage === "finishing" ? 87 : 120) * 1024 ** 3,
+                  vram_free:
+                    (both || blocked === "memory" || stage === "finishing" ? 87 : 120) * 1024 ** 3,
                 },
               ],
             });
           default:
-            return stage ? transport(request, path) : new Response(null, { status: 404 });
+            return blocked === "none"
+              ? new Response(null, { status: 404 })
+              : transport(request, path);
         }
       },
     });
@@ -212,24 +220,26 @@ test.each([
         stages: { preview: { status: "ready" } },
       });
       const reads = ["GET /object_info", "GET /system_stats"];
+      const probe = ["GET /history/fixture", "GET /view", "POST /prompt", "POST /upload/image"];
       if (stage) {
         const other = stage === "generation" ? "finishing" : "generation";
         expect(report).toMatchObject({
-          stages: { [stage]: { status: "ready" }, [other]: { status: "blocked" } },
+          stages: {
+            [stage]: { status: "ready" },
+            [other]: {
+              status: "blocked",
+              checks: expect.arrayContaining([expect.objectContaining(skippedRoundtrip)]),
+            },
+          },
         });
-        expect(requests.sort()).toEqual(
-          [
-            ...reads,
-            "GET /history/fixture",
-            "GET /view",
-            "POST /prompt",
-            "POST /upload/image",
-          ].sort(),
-        );
+        expect(requests.sort()).toEqual([...reads, ...probe].sort());
         return;
       }
       expect(requests.sort()).toEqual(
-        blocked === "none" ? [...reads, "POST /upload/image"] : reads,
+        (unprobed.has(blocked)
+          ? reads
+          : [...reads, ...(blocked === "none" ? ["POST /upload/image"] : probe)]
+        ).sort(),
       );
       expectBlocker(report, blocked);
     } finally {
@@ -275,12 +285,14 @@ async function runFixture(cwd: string, blocked: string, url: string): Promise<un
     vista4d: approval,
     pi3x: approval,
     sam3: { ...approval, checkpointAccess: true },
-    ...(blocked !== "approval" && stage !== "finishing" && { "minimax-h3": approval }),
+    ...(!["approval", "selected generation"].includes(blocked) &&
+      stage !== "finishing" && { "minimax-h3": approval }),
   };
   await Bun.write(join(cwd, ".amp/in/preflight-approvals.json"), JSON.stringify(approvals));
   const env = await assetFixture(cwd, blocked);
   const args = ["--json"];
   if (stage) args.push(`--stage=${stage}`);
+  if (blocked === "selected generation") args.push("--stage=generation");
   if (blocked === "missing embedding") args.push("--frames=243");
   const subprocess = Bun.spawn([process.execPath, join(cwd, "scripts/preflight.ts"), ...args], {
     cwd,
@@ -313,6 +325,8 @@ function expectBlocker(report: unknown, blocked: string) {
     "broken import": ["reconstruction", "vistaEnvironment"],
     "networking import": ["reconstruction", "vistaEnvironment"],
     none: ["finishing", "roundtrip", "HTTP 404"],
+    "generation and finishing": ["finishing", "finishingNodes"],
+    "selected generation": ["generation", "h3Approval"],
   };
   const [name, id, detail] = blockers[blocked]!;
   const failed = {
@@ -329,12 +343,15 @@ function expectBlocker(report: unknown, blocked: string) {
       },
     },
   });
+  const shared = blocked === "none" || unprobed.has(blocked);
   for (const stage of ["generation", "finishing"]) {
+    const stopped = shared || stage === name;
+    const check = stopped ? transportCheck : { id: "roundtrip", status: "ready" };
     expect(report).toMatchObject({
       stages: {
         [stage]: {
-          status: "blocked",
-          checks: expect.arrayContaining([expect.objectContaining(transportCheck)]),
+          status: stopped ? "blocked" : "ready",
+          checks: expect.arrayContaining([expect.objectContaining(check)]),
         },
       },
     });

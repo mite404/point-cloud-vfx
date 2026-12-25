@@ -177,8 +177,9 @@ async function preflight(frames: Frames, selected?: ComfyStage) {
 
   const timestamp = new Date().toISOString();
   const report = readinessReport(facts, timestamp, frames);
-  const scope = selected ? [report.stages[selected]] : Object.values(report.stages);
-  const canProbe = scope.every(({ checks }) =>
+  const { generation, finishing } = report.stages;
+  const scope = selected ? [report.stages[selected]] : [generation, finishing];
+  const canProbe = scope.some(({ checks }) =>
     checks.every((check) => check.id === "roundtrip" || check.status === "ready"),
   );
   if (!comfy || !nodes || !canProbe) return report;

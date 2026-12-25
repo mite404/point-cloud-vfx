@@ -44,6 +44,7 @@ test("a missing node, permission, or environment blocks only the stages that nee
   expect(failures.map((check) => check.detail)).toEqual([
     "No H3 approval",
     "Missing MiniMaxH3ReferenceToVideo",
+    expect.stringMatching(/not run/i),
   ]);
   expect(failures.every((check) => !!check.nextAction)).toBe(true);
 });
