@@ -52,7 +52,7 @@ const frames = Array.from({length: params.count}, (_, i) => {
   const deps = C.evaluated_depsgraph_get();
   return objects.map(o => {
     const ob = o.evaluated_get(deps), matrix = Matrix(ob.matrix_world);
-    return [o.name, o.type, o.data?.name, ob.hide_render, o.instance_collection?.name,
+    return [o.name, o.type, o.data?.name, ob.hide_render, ob.visible_camera, o.instance_collection?.name,
       Array.from({length: 4}, (_, row) => [...matrix[row]]), ob.modifiers.values().map(modifierState)];
   });
 });

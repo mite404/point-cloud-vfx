@@ -3,6 +3,7 @@ import shlex
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 from unittest.mock import patch
 
 import cv2
@@ -32,6 +33,32 @@ def export(root, name, failure=None):
     else:
         assert run.returncode == 0, run.stderr
     return output
+
+
+def check_moved_parent(root):
+    parent, original = root / "export-parent", root / "original-parent"
+    parent.mkdir()
+    args = ["bun", "run", "vista4d", str(root / "shot.json"), str(parent / "trial")]
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+        deadline = monotonic() + 20
+        while run.poll() is None and monotonic() < deadline:
+            if list(parent.glob(".vista4d-*")):
+                parent.rename(original)
+                parent.mkdir()
+                break
+            sleep(0.01)
+        else:
+            if run.poll() is None:
+                run.kill()
+            raise AssertionError(f"export did not stage: {run.communicate()}")
+        try:
+            _, error = run.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            run.kill()
+            run.communicate()
+            raise
+    assert not list(parent.iterdir()) and not list(original.iterdir()), error
+    assert run.returncode and "output parent moved" in error.lower(), error
 
 
 def mark_plate(root, scenes):
@@ -182,6 +209,7 @@ return true;
     read_bundle(export(root, "trial-384p"), 672, 384, 3)
     write_manifest(root, vista4d=settings | dict(size="720p"))
     read_bundle(export(root, "trial-720p"), 1280, 720, 0)
+    check_moved_parent(root)
     mask = guide.parent / "frames/00049-subject.png"
     mask.rename(mask.with_suffix(".held"))
     export(root, "missing-mask", "mask")
@@ -209,8 +237,15 @@ return true;
     shot(root, "run", "guide")
     export(root, "mirror", "mirror")
 
+    mirror = root / "mirror-reference.blend"
+    (root / "camera.blend").rename(mirror)
+    for edit in ("camera-rays", "translation"):
+        check_offscreen_edit(root, session, mirror, edit)
+
+
+def check_offscreen_edit(root, session, mirror, edit):
     try:
-        ba(session, "session.open", path=str(root / "camera.blend"))
+        ba(session, "session.open", path=str(mirror))
         ba(
             session,
             "script.run",
@@ -219,11 +254,15 @@ const subject = D.objects.get('Subject');
 const mod = subject.modifiers.get('Cloud Points');
 const id = mod.node_group.interface.items_tree.get('Mirror Enabled').identifier;
 mod.properties.inputs[id].value = false;
-subject.location.x += 0.25;
+if (params.edit === 'camera-rays') subject.visible_camera = false;
+else subject.location.x += 0.25;
 subject.update_tag();
 const { Vector } = await import('mathutils');
 const { world_to_camera_view } = await import('bpy_extras.object_utils');
 C.scene.frame_set(1);
+const evaluated = subject.evaluated_get(C.evaluated_depsgraph_get());
+if (evaluated.visible_camera !== (params.edit !== 'camera-rays'))
+  throw new Error('Unexpected Subject camera-ray visibility');
 for (const x of [0.75, 1.0]) {
   const p = world_to_camera_view(C.scene, D.objects.get('Source Camera'), Vector([x, 0.6, 3.3]));
   if (!(p.z > 0 && p.x > 0 && p.x < 1 && p.y > 0 && p.y < 1))
@@ -232,9 +271,10 @@ for (const x of [0.75, 1.0]) {
 D.objects.get('Working Camera').delta_location.x = 100;
 return true;
 """,
-            post=dict(save=str(root / "translated.blend")),
+            params=dict(edit=edit),
+            post=dict(save=str(root / "offscreen.blend")),
         )
-        (root / "translated.blend").replace(root / "camera.blend")
+        (root / "offscreen.blend").replace(root / "camera.blend")
     finally:
         ba(session, "session.shutdown")
     approve(root)
@@ -243,7 +283,7 @@ return true;
     assert len(masks) == 49
     for path in masks:
         assert not cv2.imread(str(path), cv2.IMREAD_GRAYSCALE).any()
-    export(root, "edited", "geometry")
+    export(root, edit, "geometry")
 
 
 def check_integer_cameras(root):

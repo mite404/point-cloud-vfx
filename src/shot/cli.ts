@@ -39,6 +39,7 @@ import {
   matteNames,
   processMasks,
 } from "../masks/masks.ts";
+import { directoryFlags, fdPath } from "../publish.ts";
 import {
   frameFiles,
   guideClips,
@@ -257,7 +258,6 @@ const maskShape = z.object({
   plate: z.object({ width: z.int().positive(), height: z.int().positive() }),
 });
 const managedPath = /^(?:\.shot(?:\/|[-]|$)|shot\.json(?:\/|$))/;
-const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const now = () => new Date().toISOString();
 const digest = (bytes: string | Uint8Array) =>
@@ -272,7 +272,6 @@ const message = (error: unknown) =>
     : error instanceof Error
       ? error.message
       : String(error);
-const fdPath = (file: FileHandle, pid: number | "self" = "self") => `/proc/${pid}/fd/${file.fd}`;
 const outputDir = (stage: Stage, id: string) => `${stage}-${id}`;
 const outputPath = (stage: Stage, id: string) => `${managed}/${outputDir(stage, id)}/${artifact}`;
 const matteOutputs = [...matteKinds, "overlays"];

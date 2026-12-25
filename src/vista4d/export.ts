@@ -1,7 +1,7 @@
-import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
+import { lstat, mkdtemp, open, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
-import { isInside, publishDirectory } from "../publish.ts";
+import { directoryFlags, fdPath, isInside, publishDirectory } from "../publish.ts";
 import { guideCamera, guideOptions, renderGuide } from "../render/guide.ts";
 import { reviewedScriptSettings, withReviewedScene } from "../scene/coverage.ts";
 import { withVista4dInputs } from "../shot/cli.ts";
@@ -68,22 +68,24 @@ async function verifyUneditedGuide(
   );
 }
 
-async function newTarget(shot: string, destination: string) {
-  const requested = resolve(destination);
-  const parent = await realpath(dirname(requested));
-  if (!isInside(await realpath(dirname(shot)), parent))
+async function checkTarget(shot: string, folder: string, target: string, destination: string) {
+  if (!isInside(await realpath(dirname(shot)), await realpath(folder)))
     throw new Error(`Output must be inside the shot directory: ${destination}`);
-  const target = join(parent, basename(requested));
   const exists = await lstat(target).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
   });
   if (exists) throw new Error(`Output directory already exists: ${destination}`);
-  return target;
 }
 
 async function dryRun(shot: string, destination: string) {
-  const target = await newTarget(shot, destination);
-  const staging = await mkdtemp(join(dirname(target), ".vista4d-"));
+  const requested = resolve(destination);
+  const name = basename(requested);
+  const parent = await realpath(dirname(requested));
+  await using output = await open(parent, directoryFlags);
+  const folder = fdPath(output);
+  const target = join(folder, name);
+  await checkTarget(shot, folder, target, destination);
+  const staging = await mkdtemp(join(folder, ".vista4d-"));
   try {
     await withVista4dInputs(
       dirname(shot),
@@ -115,8 +117,8 @@ async function dryRun(shot: string, destination: string) {
                 plate,
                 guide,
                 masks,
-                staging,
-                name: basename(target),
+                staging: join(fdPath(output, process.pid), basename(staging)),
+                name,
               }),
             ]),
             stdout: "ignore",
@@ -132,9 +134,10 @@ async function dryRun(shot: string, destination: string) {
         if (status !== 0) throw new Error(error.trim() || "Could not write Vista4D inputs.");
       },
     );
+    if ((await realpath(folder)) !== parent) throw new Error("Vista4D output parent moved.");
     if (publishDirectory(staging, target) !== 0)
       throw new Error(`Could not publish ${destination}`);
-    console.log(target);
+    console.log(join(parent, name));
   } finally {
     await rm(staging, { recursive: true, force: true });
   }

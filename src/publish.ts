@@ -1,5 +1,14 @@
 import { dlopen } from "bun:ffi";
+import { constants } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { relative } from "node:path";
+
+/** Opens directories without following a symlink at the final path component. */
+export const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW;
+
+/** Addresses an open file by descriptor. Pass the owner PID when a child needs the path. */
+export const fdPath = (file: FileHandle, pid: number | "self" = "self") =>
+  `/proc/${pid}/fd/${file.fd}`;
 
 /** Checks containment of already resolved paths, including the root itself. */
 export function isInside(root: string, path: string) {
