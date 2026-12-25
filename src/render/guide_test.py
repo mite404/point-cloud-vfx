@@ -150,9 +150,9 @@ def read(path):
     return cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
 
 
-def point_centres(directory, frame):
+def point_centres(directory, frame, kind=""):
     with OpenEXR.File(str(directory / f"{frame:05}-repair.exr"), separate_channels=True) as image:
-        return np.stack([image.channels()[key].pixels for key in "XYZ"], axis=-1)
+        return np.stack([image.channels()[f"{kind}{key}"].pixels for key in "XYZ"], axis=-1)
 
 
 def check_passes(directory, size, count, offset=0, *, subject_z=0, fy_over_fx=1):
@@ -306,6 +306,7 @@ def check(root):
         np.eye(3),
         np.array([48, 48, 24, 24]),
         centres[..., [0, 2, 1]],
+        point_centres(directory, 1, "mean")[..., [0, 2, 1]],
         [-0.5, 0.5, -0.5, 0.5],
         np.diag([1, -1, -1, 1]),
         (0, 0, 48, 48),
@@ -329,22 +330,28 @@ def check_boundary(directory):
         expected = np.where(mix <= 0.0031308, 12.92 * mix, 1.055 * mix ** (1 / 2.4) - 0.055)
         mixed = np.max(np.abs(rgb - expected), axis=-1) <= 1 / 255
         plate_depth[mixed] = (2 * hits + 6 * (8 - hits)) / 8
-    assert np.count_nonzero(plate_depth), "fixture must render a rail/wall mixed pixel"
-    native = np.zeros((48, 48, 3), dtype=np.uint8)
-    blend(
-        native,
-        (plate_depth > 0).astype(np.uint8),
-        0,
-        np.full_like(native, 219),
-        plate_depth,
-        np.eye(3),
-        np.array([48, 48, 24, 24]),
-        point_centres(directory, 1)[..., [0, 2, 1]],
-        [-0.5, 0.5, -0.5, 0.5],
-        np.diag([1, -1, -1, 1]),
-        (0, 0, 48, 48),
-    )
-    assert not native.any(), "unrelated intermediate-depth plate colour entered the repair"
+    edge = plate_depth > 0
+    centres = point_centres(directory, 1)[..., [0, 2, 1]]
+    selected = np.where(edge, centres[..., 2], 0).astype(np.float16)
+    assert np.isfinite(selected[edge]).any(), "fixture must sample one surface of a mixed pixel"
+    # The plate can hold a surface at the blended depth, or the one real surface that was sampled.
+    for depth in (plate_depth, np.nan_to_num(selected)):
+        native = np.zeros((48, 48, 3), dtype=np.uint8)
+        blend(
+            native,
+            edge.astype(np.uint8),
+            0,
+            np.full_like(native, 219),
+            depth,
+            np.eye(3),
+            np.array([48, 48, 24, 24]),
+            centres,
+            point_centres(directory, 1, "mean")[..., [0, 2, 1]],
+            [-0.5, 0.5, -0.5, 0.5],
+            np.diag([1, -1, -1, 1]),
+            (0, 0, 48, 48),
+        )
+        assert not native.any(), "a repair replaced a pixel that mixes the rail and the wall"
 
 
 def check_repair(root, guide, count):
@@ -415,6 +422,12 @@ def check_repair(root, guide, count):
         else:
             np.testing.assert_array_equal(read(old)[matte == 0], read(new)[matte == 0])
             np.testing.assert_array_equal(read(old)[:, :4], read(new)[:, :4])
+            before, after = read(old), read(new)
+            weight = cv2.distanceTransform(matte, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+            copied = after[(weight >= 2) & (before != after).any(axis=-1)]
+            # The plate's green is BT.709 code 128. The guide shows that light as sRGB code 140.
+            np.testing.assert_allclose(copied[:, 1].astype(int), 140, atol=2)
+            assert len(copied), "fixture must repair a pixel at full strength"
     before = stamp([first, *repaired])
     defect["decision"] = "decline"
     write_manifest(root, repair=[defect])

@@ -41,6 +41,10 @@ def split(path, layer, hole_colour, prefix=None, sample_path=None):
         with OpenEXR.File({}, {"Z": depth}) as image:
             image.write(f"{prefix}-depth.exr")
         original = covered & (channels[f"{layer}.F016Reflection.X"] == 0)
+        mean = {
+            axis: channels[f"{layer}.F016PointCentre.{c}"]
+            for axis, c in zip("XYZ", "RGB", strict=True)
+        }
         del channels
         single = read_passes(sample_path)
         native = (
@@ -53,6 +57,10 @@ def split(path, layer, hole_colour, prefix=None, sample_path=None):
             centre = np.full_like(alpha, np.nan)
             centre[native] = single[f"{layer}.F016PointCentre.{colour}"][native]
             centres[axis] = centre
+            # The colour samples average onto another surface when the pixel mixes two of them.
+            average = np.full_like(alpha, np.nan)
+            average[native] = mean[axis][native] / alpha[native]
+            centres[f"mean{axis}"] = average
         with OpenEXR.File({}, centres) as image:
             image.write(f"{prefix}-repair.exr")
     return dict(

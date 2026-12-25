@@ -9,7 +9,7 @@ import numpy as np
 import OpenEXR
 
 from src.conform.plate import decoded_pictures
-from src.scene.inputs import world_from_solve
+from src.scene.inputs import SRGB, world_from_solve
 from src.solve.validate import cameras, read_depth
 
 ROUTES = dict(noGuideDepth="new mask", outsidePlate="new camera", depthMismatch="paid repair")
@@ -48,7 +48,7 @@ def surface(centres, x, y, depth_type):
     return point, np.where((coplanar & opposite)[:, None], normal, [0, 0, 1])
 
 
-def guide_surface(centres, u, v, depth_type):
+def guide_surface(centres, means, u, v, depth_type):
     height, width = centres.shape[:2]
     # Comfy ImageScale uses bilinear interpolation with half-pixel centres and clamped edges.
     gx = (u * width - 0.5).clip(0, width - 1)
@@ -65,8 +65,9 @@ def guide_surface(centres, u, v, depth_type):
         (np.floor, np.ceil),
         (np.ceil, np.ceil),
     ):
-        tap = centres[ys(gy).astype(int), xs(gx).astype(int)]
-        valid &= guide_depth_matches(tap, normal, offset, depth_type)
+        tap = ys(gy).astype(int), xs(gx).astype(int)
+        for points in (centres, means):
+            valid &= guide_depth_matches(points[tap], normal, offset, depth_type)
     return normal, offset, valid, x, y
 
 
@@ -124,7 +125,7 @@ def guide_support(centres, x, y, normal, offset, lens, dtype):
     return np.where(valid[..., None], indices, np.nan), stored
 
 
-def blend(image, matte, feather, plate, source_depth, pixel, lens, centres, rays, pose, fit):
+def blend(image, matte, feather, plate, source_depth, pixel, lens, centres, means, rays, pose, fit):
     counts = dict(repaired=0, **dict.fromkeys(ROUTES, 0))
     x0, y0, width, height = fit
     left, right, bottom, top = rays
@@ -138,7 +139,7 @@ def blend(image, matte, feather, plate, source_depth, pixel, lens, centres, rays
         y += row
         u, v = (x + 0.5 - x0) / width, (y + 0.5 - y0) / height
         content = (u >= 0) & (v >= 0) & (u < 1) & (v < 1)
-        normal, offset, valid, gx, gy = guide_surface(centres, u, v, source_depth.dtype)
+        normal, offset, valid, gx, gy = guide_surface(centres, means, u, v, source_depth.dtype)
         keep = content & valid
         counts["noGuideDepth"] += int((~keep).sum())
         x, y, u, v, normal, offset = (a[keep] for a in (x, y, u, v, normal, offset))
@@ -200,10 +201,14 @@ def repair_frame(
     image = pixels(path, canvas, (3, 4))
     if camera is not None:
         with OpenEXR.File(f"{prefix}-repair.exr", separate_channels=True) as exr:
-            world = np.stack([exr.channels()[key].pixels for key in "XYZ"], axis=-1)
-        if world.shape[:2] != guide:
+            centres, means = (
+                np.stack([exr.channels()[f"{kind}{axis}"].pixels for axis in "XYZ"], axis=-1)
+                @ solve_from_world[:3, :3].T
+                + solve_from_world[:3, 3]
+                for kind in ("", "mean")
+            )
+        if centres.shape[:2] != guide:
             raise ValueError("Repair pass dimensions do not match the guide clip")
-        centres = world @ solve_from_world[:3, :3].T + solve_from_world[:3, 3]
         pose = solve_from_world @ np.asarray(camera["worldFromCamera"])
     claimed = np.zeros(canvas, dtype=bool)
     reports = []
@@ -231,6 +236,7 @@ def repair_frame(
                 pixel,
                 lens,
                 centres,
+                means,
                 camera["rays"],
                 pose,
                 fit,
@@ -274,7 +280,7 @@ def repair(root, plan):
                         root,
                         frame,
                         selected,
-                        picture,
+                        SRGB[picture],
                         depth,
                         pixel,
                         lens,

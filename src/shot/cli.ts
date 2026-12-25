@@ -257,7 +257,7 @@ const masksVersion = 1;
 const cloudVersion = 1;
 const sceneVersion = 9;
 const coverageVersion = 3;
-const guideVersion = 5;
+const guideVersion = 6;
 const pairVersion = 3;
 const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.json`;
 const generationFrame = (frame: number) => `frames/${String(frame).padStart(5, "0")}.png`;
@@ -830,7 +830,7 @@ async function repairGeneration(dir: string, manifest: Manifest, guide: Entry) {
 async function inspectRepair(dir: string, manifest: Manifest, stagesPlan: Record<Stage, Entry>) {
   const dependencies = stages.repair.deps.map((dep) => dependencyHash(dep, stagesPlan[dep]));
   const defects = manifest.repair;
-  const inputs = ["repair", 2, dependencies, defects];
+  const inputs = ["repair", 3, dependencies, defects];
   try {
     const { conform, standIn } = manifest;
     if (!conform || !standIn || standIn.guide || standIn.frameCount !== conform.frameCount)

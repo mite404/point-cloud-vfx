@@ -187,6 +187,9 @@ Repair projects against the sampled cloud point centre, using a local slope when
 centres support it. All contributing guide taps must agree with that surface, and each plate tap
 must match its own expected depth at the solve's half-float precision. Reflected samples have no
 confirmed plate correspondence and prevent repair even if they contribute only part of a pixel.
+A guide pixel that mixes two surfaces, such as a rail and the wall behind it, also stays untouched.
+Plate colours are converted from BT.709 to sRGB, as the guide does. If your guide was built before
+this check, rebuild it and the generation first.
 Repair uses perspective working cameras and routes other camera types to a new camera.
 
 Run `bun run shot run shots/take-a repair`. Find the new zero-based PNG sequence in `frames/` beside
