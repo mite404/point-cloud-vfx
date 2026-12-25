@@ -541,6 +541,18 @@ test(
   10000,
 );
 
+async function approveExternalFrames(dir: string, plateInputHash: string) {
+  const config = Bun.file(join(dir, "shot.json"));
+  const manifest = await config.json();
+  manifest.finishNotes = {
+    standIns: ["Synthetic external frames"],
+    generatedRegions: [],
+    aiAssistance: [],
+    plateInputHash,
+  };
+  await Bun.write(config, JSON.stringify(manifest));
+}
+
 async function upscaleFixture(
   dir: string,
   width: number,
@@ -635,11 +647,6 @@ test.skipIf(!Bun.env.COMFYUI_URL)(
         JSON.stringify({
           ...(await config.json()),
           conform: { startSeconds: 0, frameCount: 3 },
-          finishNotes: {
-            standIns: ["Synthetic external frames"],
-            generatedRegions: [],
-            aiAssistance: [],
-          },
         }),
       );
       const reason = "fixture rejected the first upscale prompt";
@@ -661,7 +668,8 @@ test.skipIf(!Bun.env.COMFYUI_URL)(
         },
       });
       const url = server.url.origin;
-      await localShot(dir, url, "run", "prepare");
+      const { stages } = await localShot(dir, url, "run", "prepare");
+      await approveExternalFrames(dir, stages.prepare.inputHash);
       await expect(localShot(dir, url, "run", "upscale")).rejects.toThrow(reason);
       const {
         attempts: [failed],
@@ -808,7 +816,6 @@ test.skipIf(!Bun.env.COMFYUI_URL).each([
         JSON.stringify({
           ...(await manifest.json()),
           upscale: { frames: "approved", pairRecord: "pair.json" },
-          finishNotes: { standIns: ["Synthetic chart"], generatedRegions: [], aiAssistance: [] },
           conform: {
             startSeconds: "1/12",
             frameCount: 5,
@@ -817,7 +824,8 @@ test.skipIf(!Bun.env.COMFYUI_URL).each([
           },
         }),
       );
-      await localShot(dir, url, "run", "prepare");
+      const { stages } = await localShot(dir, url, "run", "prepare");
+      await approveExternalFrames(dir, stages.prepare.inputHash);
       const original = await localShot(dir, url, "run", "upscale");
       const grade = join(dir, "grade.json");
       await Bun.write(grade, "{}");
@@ -833,7 +841,7 @@ test.skipIf(!Bun.env.COMFYUI_URL).each([
       expect(await Bun.file(record).json()).toMatchObject({
         status: "preview",
         frameCount: 5,
-        standIns: ["Synthetic chart"],
+        standIns: ["Synthetic external frames"],
       });
       for (const [file, codec, profile] of [
         ["preview-master.mov", "prores", "HQ"],
@@ -948,7 +956,68 @@ test.skipIf(!Bun.env.COMFYUI_URL).each([
         expect(neutral[row + 12 * 3]).toBeGreaterThan(220);
         expect(pixels[row + 7 * 3]).toBeGreaterThan(190);
         expect(pixels[row + 12 * 3]).toBeLessThan(75);
+        const approved = await manifest.json();
+        const conform = { ...approved.conform, startSeconds: "1/8" };
+        await Bun.write(manifest, JSON.stringify({ ...approved, conform }));
+        await localShot(dir, url, "run", "prepare");
+        await refused(dir, ["run", "finish"], /approve.*external frames/i);
+        expect((await localShot(dir, url, "status")).delivery).toBeUndefined();
       }
+    }),
+  90_000,
+);
+
+test.skipIf(!Bun.env.COMFYUI_URL)(
+  "finish covers all 73 frames with sound recorded at 8 kHz",
+  () =>
+    withShot(async (dir) => {
+      const url = Bun.env.COMFYUI_URL!;
+      await upscaleFixture(dir, 96, 64, 73);
+      const silent = join(dir, "silent.mov");
+      await rename(join(dir, "take.mov"), silent);
+      await probeCommand(
+        [
+          "ffmpeg",
+          "-v",
+          "error",
+          "-i",
+          silent,
+          "-f",
+          "lavfi",
+          "-i",
+          "sine=frequency=440:sample_rate=8000:duration=4",
+          "-c:v",
+          "copy",
+          "-c:a",
+          "pcm_s16le",
+          join(dir, "take.mov"),
+        ],
+        10_000,
+      );
+      const config = Bun.file(join(dir, "shot.json"));
+      const conform = { startSeconds: 0, frameCount: 73 };
+      await Bun.write(config, JSON.stringify({ ...(await config.json()), conform }));
+      const { stages } = await localShot(dir, url, "run", "prepare");
+      await approveExternalFrames(dir, stages.prepare.inputHash);
+      await Bun.write(join(dir, "grade.json"), "{}");
+      const finished = await localShot(dir, url, "run", "finish");
+      const track = async (file: string) => {
+        const movie = join(dir, finished.stages.finish.output, "..", file);
+        const command = ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_streams"];
+        const probe = await probeCommand([...command, "-of", "json", movie], 10_000);
+        return JSON.parse(new TextDecoder().decode(probe)).streams[0];
+      };
+      // 73 frames at 24 fps last 3.041667 s: 146,000 samples at 48 kHz, 24,333 whole ones at 8 kHz.
+      expect(await track("preview-review.mp4")).toMatchObject({
+        codec_name: "aac",
+        time_base: "1/48000",
+        duration_ts: 146_000,
+      });
+      expect(await track("preview-master.mov")).toMatchObject({
+        codec_name: "pcm_s24le",
+        time_base: "1/8000",
+        duration_ts: 24_333,
+      });
     }),
   90_000,
 );

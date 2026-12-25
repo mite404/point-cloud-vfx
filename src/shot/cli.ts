@@ -119,6 +119,8 @@ const gradeSettings = z.strictObject({
 });
 const finishNotes = z.strictObject({
   origin: z.strictObject({ stage: z.enum(["generation", "repair"]), outputHash: hash }).optional(),
+  // External frames have no output to trace, so their approval names the plate they were made for.
+  plateInputHash: hash.optional(),
   standIns: z.array(z.string().trim().min(1).max(500)).max(32),
   generatedRegions: z.array(z.string().trim().min(1).max(500)).max(32),
   aiAssistance: z.array(z.string().trim().min(1).max(500)).max(32),
@@ -1076,11 +1078,15 @@ async function inspectUpscale(
   }
 }
 
-function checkFinishOrigin(manifest: Manifest, upscale: Entry) {
+function checkFinishOrigin(manifest: Manifest, { prepare, upscale }: Record<Stage, Entry>) {
   const notes = manifest.finishNotes;
   if (!notes) throw new Error("Declare finishNotes before publishing a preview.");
   if (!notes.origin && (manifest.standIn || manifest.verified.guide))
     throw new Error("Approve the current derived sequence in finishNotes.origin.");
+  if (!notes.origin && notes.plateInputHash !== prepare.inputHash)
+    throw new Error(
+      "Approve the external frames against the current plate: check them, then copy stages.prepare.inputHash into finishNotes.plateInputHash.",
+    );
   if (notes.origin && upscale.inputError) throw new Error(upscale.inputError);
 }
 
@@ -1104,7 +1110,7 @@ async function checkApprovedFrameCopies(
 async function inspectFinish(dir: string, manifest: Manifest, plan: Record<Stage, Entry>) {
   try {
     if (!manifest.conform) throw new Error("Finish requires a conformed plate.");
-    checkFinishOrigin(manifest, plan.upscale);
+    checkFinishOrigin(manifest, plan);
     await using file = await checked(dir, "grade.json");
     if (!file) throw new Error("Create grade.json (use {} for a neutral grade).");
     if ((await file.stat()).size > 4096) throw new Error("grade.json exceeds 4096 bytes.");
@@ -2009,6 +2015,7 @@ async function encodePreview(
   scratch: string,
   destination: string,
   selected: string,
+  encoding: "srgb" | "bt709",
   grade: Entry["grade"],
 ) {
   const output = await probeCommand(
@@ -2025,6 +2032,7 @@ async function encodePreview(
       scratch,
       destination,
       join(scratch, selected),
+      encoding,
       JSON.stringify(grade),
     ],
     300_000,
@@ -2109,7 +2117,8 @@ async function writeFinishOutput(
       if (name.startsWith(`${selected}/`)) return join(scratch, name);
     });
     await cancellation();
-    const result = await encodePreview(scratch, candidate, selected, grade);
+    const encoding = manifest.finishNotes!.origin ? "srgb" : "bt709";
+    const result = await encodePreview(scratch, candidate, selected, encoding, grade);
     await writeNew(
       join(candidate, artifact),
       `${JSON.stringify(

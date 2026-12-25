@@ -978,6 +978,10 @@ test.skipIf(!process.env.COMFYUI_URL)(
         expect.soft(Math.abs(master[byte]! - raw[inputByte]!)).toBeLessThan(18);
         expect.soft(Math.abs(master[byte + 2]! - raw[inputByte + 2]!)).toBeLessThan(18);
       }
+      // Guide frames are sRGB and the master is BT.709: code 53 in one is code 37 in the other.
+      const patch = (23 * 72 + 36) * 3;
+      expect.soft(Math.abs(raw[patch + 12 * 72 * 3]! - 53)).toBeLessThan(4);
+      expect.soft(Math.abs(master[patch]! - 37)).toBeLessThan(6);
       await Bun.write(grade, '{"brightness":0.1}\n');
       const regraded = await shot(dir, offline, "run", "finish");
       expect(regraded.delivery).toBe("preview");

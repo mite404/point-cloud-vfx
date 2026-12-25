@@ -103,7 +103,7 @@ def inspect(path, width, height, count, codec, profile):
             raise ValueError(f"{path.name}: track does not cover the conformed range")
 
 
-def export(scratch, destination, frames_dir, grade):
+def export(scratch, destination, frames_dir, encoding, grade):
     plate = json.loads((scratch / "prepare.json").read_text())
     picture = plate["picture"]
     crop = picture["crop"]
@@ -132,7 +132,6 @@ def export(scratch, destination, frames_dir, grade):
     review = destination / "preview-review.mp4"
     review_pix = "yuv444p" if width % 2 or height % 2 else "yuv420p"
     review_profile = "high444" if review_pix == "yuv444p" else "high"
-    audio = "1:a:0"
     sound = (
         ["-i", str(scratch / "plate.mov")]
         if plate["audio"]
@@ -143,7 +142,14 @@ def export(scratch, destination, frames_dir, grade):
             "anullsrc=r=48000:cl=stereo",
         ]
     )
-    filters = "scale=out_color_matrix=bt709:out_range=tv,format=yuv444p,setsar=1"
+    # Frames made from the guide are sRGB. External frames follow the BT.709 clips a generator gets.
+    filters = (
+        "scale=out_color_matrix=bt709:out_range=pc,format=yuv444p10le,"
+        "colorspace=ispace=bt709:iprimaries=bt709:itrc=iec61966-2-1:irange=pc"
+        ":all=bt709:range=tv:format=yuv444p,setsar=1"
+        if encoding == "srgb"
+        else "scale=out_color_matrix=bt709:out_range=tv,format=yuv444p,setsar=1"
+    )
     if grade["brightness"] or grade["contrast"] != 1 or grade["saturation"] != 1:
         filters += ",eq=" + ":".join(
             f"{key}={grade[key]}" for key in ("brightness", "contrast", "saturation")
@@ -153,10 +159,15 @@ def export(scratch, destination, frames_dir, grade):
     filters += (
         ",setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,split[v0][v1]"
     )
-    if not plate["audio"]:
-        filters += f";[1:a]atrim=end_sample={count * 2000},asplit[a0][a1]"
+    trim = f"atrim=end_sample={count * 2000}"
+    # A source rate such as 8 kHz cannot end exactly on a frame, so the review copy is padded to it.
+    filters += (
+        f";[1:a:0]aresample=48000,apad,{trim}[a1]"
+        if plate["audio"]
+        else f";[1:a]{trim},asplit[a0][a1]"
+    )
     pcm = output(
-        master, "[v0]", audio if plate["audio"] else "[a0]", "prores_ks", "yuv422p10le", "3"
+        master, "[v0]", "1:a:0" if plate["audio"] else "[a0]", "prores_ks", "yuv422p10le", "3"
     )
     if not plate["audio"]:
         pcm[pcm.index("copy")] = "pcm_s24le"
@@ -186,7 +197,7 @@ def export(scratch, destination, frames_dir, grade):
         *output(
             review,
             "[v1]",
-            audio if plate["audio"] else "[a1]",
+            "[a1]",
             "libx264",
             review_pix,
             review_profile,
@@ -227,6 +238,7 @@ def export(scratch, destination, frames_dir, grade):
         "frameCount": count,
         "fps": 24,
         "picture": picture,
+        "frameEncoding": encoding,
         "grainSeed": GRAIN_SEED,
         "sourceRange": [plate["sourceStart"], plate["sourceEnd"]],
         "audio": "conformed source" if plate["audio"] else "silence",
@@ -239,7 +251,8 @@ def export(scratch, destination, frames_dir, grade):
 
 if __name__ == "__main__":
     try:
-        inputs, destination, frames, grade = sys.argv[1:]
-        print(json.dumps(export(Path(inputs), Path(destination), Path(frames), json.loads(grade))))
+        inputs, destination, frames, encoding, grade = sys.argv[1:]
+        paths = (Path(inputs), Path(destination), Path(frames))
+        print(json.dumps(export(*paths, encoding, json.loads(grade))))
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print(json.dumps({"error": str(error)}))

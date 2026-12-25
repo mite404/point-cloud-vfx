@@ -272,9 +272,20 @@ provenance. For a local generated or repaired sequence, set `finishNotes.origin`
 `{"stage":"generation","outputHash":"<stages.generation.outputHash>"}` or use `repair` and its
 corresponding hash. Finish checks the approved PNGs against that output and refuses stale approval
 when the guide changes. It accepts only local generation that used the verified shot guide;
-`standIn.guide` overrides remain available for standalone generation. A shot with external frames
-and no guide or stand-in uses declarations only. The CLI reports `delivery: "preview"`; real
-generation and editor approval remain open under ETH-188 and ETH-189.
+`standIn.guide` overrides remain available for standalone generation. The CLI reports
+`delivery: "preview"`; real generation and editor approval remain open under ETH-188 and ETH-189.
+
+A shot with external frames and no guide or stand-in has no output to check them against. Run
+`prepare`, check the frames against `plate.mov`, then copy `stages.prepare.inputHash` into
+`finishNotes.plateInputHash`. Moving the trim, crop or lens changes that hash, so finish refuses
+the old frames until you approve them again.
+
+Frames from a local generation or repair are sRGB, like the guide, so finish converts them to
+BT.709. It treats external frames as BT.709 already, because `pair` gives a generator BT.709 clips.
+If your external frames are sRGB, convert them first or the master comes out too bright.
+
+The master copies the conformed sound unchanged. The review copy is resampled to 48 kHz and padded
+or cut to end exactly on the last frame.
 
 For an approved local origin, upscale reads the fit from the verified generation or repair.
 It ignores the Meridian pair and checks that every approved PNG matches the declared output.
