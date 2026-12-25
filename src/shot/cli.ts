@@ -189,6 +189,9 @@ const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.jso
 const generationFrame = (frame: number) => `frames/${String(frame).padStart(5, "0")}.png`;
 const standInUploadLimit = 100 * 1024 * 1024;
 const standInPixelLimit = 96 * 1024 * 1024;
+// A checkpoint names its approval and frame, so files restored from elsewhere never match.
+const checkpointRecord = (inputHash: string, frame: number, hashes: string[]) =>
+  `${JSON.stringify({ inputHash, frame, hashes })}\n`;
 const frameRange = (count: number) => Array.from({ length: count }, (_, i) => i + 1);
 const matteFolder = "mattes";
 const maskShape = z.object({
@@ -1233,16 +1236,21 @@ async function writeCoverageOutput(
   }
 }
 
-async function guideCheckpoint(cache: string, frame: number) {
+async function guideCheckpoint(cache: string, inputHash: string, frame: number) {
   await using record = await checked(cache, checkpointName(frame));
   if (!record || (await record.stat()).size > 1024) return;
   const bytes = await record.readFile("utf8");
   const names = frameFiles(frame);
   const hashes = await artifactHashes(cache, names, false);
-  if (hashes && bytes === `${JSON.stringify(hashes)}\n`) return hashes;
+  if (hashes && bytes === checkpointRecord(inputHash, frame, hashes)) return hashes;
 }
 
-async function saveGuideFrame(scratch: string, store: FileHandle, frame: number) {
+async function saveGuideFrame(
+  scratch: string,
+  store: FileHandle,
+  inputHash: string,
+  frame: number,
+) {
   const cache = fdPath(store);
   const names = frameFiles(frame);
   const record = checkpointName(frame);
@@ -1257,15 +1265,15 @@ async function saveGuideFrame(scratch: string, store: FileHandle, frame: number)
   if (!hashes) throw new Error(`Guide frame ${frame} is incomplete.`);
   const temp = join(cache, "checkpoint.tmp");
   await rm(temp, { force: true });
-  await writeNew(temp, `${JSON.stringify(hashes)}\n`);
+  await writeNew(temp, checkpointRecord(inputHash, frame, hashes));
   await rename(temp, join(cache, record));
   await store.sync();
 }
 
-async function copyGuideFrames(cache: string, frames: string, count: number) {
+async function copyGuideFrames(cache: string, frames: string, inputHash: string, count: number) {
   await mkdir(frames);
   for (const frame of frameRange(count)) {
-    const hashes = await guideCheckpoint(cache, frame);
+    const hashes = await guideCheckpoint(cache, inputHash, frame);
     if (!hashes) throw new Error(`Guide frame ${frame} lost verification.`);
     const names = frameFiles(frame);
     for (const name of names) {
@@ -1275,7 +1283,7 @@ async function copyGuideFrames(cache: string, frames: string, count: number) {
     }
     if (JSON.stringify(await artifactHashes(frames, names, true)) !== JSON.stringify(hashes))
       throw new Error(`Guide frame ${frame} changed during publication.`);
-    await writeNew(join(frames, checkpointName(frame)), `${JSON.stringify(hashes)}\n`);
+    await writeNew(join(frames, checkpointName(frame)), checkpointRecord(inputHash, frame, hashes));
   }
 }
 
@@ -1283,6 +1291,7 @@ async function renderMissingGuideFrames(
   dir: string,
   manifest: Manifest,
   store: FileHandle,
+  inputHash: string,
   missing: number[],
   settings: Parameters<typeof renderGuide>[2],
   cancellation: () => Promise<void>,
@@ -1300,7 +1309,7 @@ async function renderMissingGuideFrames(
     await verifyOutput(scratch, "coverage", manifest, reviewed.outputHash);
     await cancellation();
     await renderGuide(await realpath(scratch), missing, settings, async (frame) => {
-      await saveGuideFrame(scratch, store, frame);
+      await saveGuideFrame(scratch, store, inputHash, frame);
       await cancellation();
     });
   } finally {
@@ -1339,19 +1348,20 @@ async function writeGuideOutput(
   const cache = fdPath(store);
   const missing = [];
   for (const frame of frameRange(count))
-    if (!(await guideCheckpoint(cache, frame))) missing.push(frame);
+    if (!(await guideCheckpoint(cache, inputHash, frame))) missing.push(frame);
   if (missing.length)
     await renderMissingGuideFrames(
       dir,
       manifest,
       store,
+      inputHash,
       missing,
       { ...settings, plate: provenance.plate },
       cancellation,
     );
   const candidate = fdPath(staging, process.pid);
   const frames = join(candidate, "frames");
-  await copyGuideFrames(cache, frames, count);
+  await copyGuideFrames(cache, frames, inputHash, count);
   await cancellation();
   await guideClips(frames, candidate, settings.percentage);
   await using image = await checked(frames, frameFiles(1)[0]!);
