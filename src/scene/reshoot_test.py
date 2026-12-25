@@ -347,6 +347,43 @@ for (const [frame, x] of [[1, -0.45], [2, 0.15], [3, 0.15], [4, -1]]) {
     assert gaps[3] is not None and gaps[3] < 0.17, gaps
 
 
+def check_copies(root, session):
+    inputs(root, 160, 90, 3, False, False, markers=True)
+    output = root / shot(root, "run", "scene")["stages"]["scene"]["output"]
+    open_working_copy(root, session, output.with_name("camera.blend"))
+    ba(session, "script.run", code=GEOMETRY, params=dict(x=0))
+    ba(
+        session,
+        "script.run",
+        code=EVALUATE,
+        params=dict(density="Preview", radius=0.18, render=True),
+    )
+    ba(
+        session,
+        "script.run",
+        code="""
+for (const name of ['Subject 00000', 'Subject 00001', 'Subject 00002']) {
+  const points = D.objects.get(name).data;
+  points.vertices[0].co = [-1, 4, 0];
+  points.vertices[1].co = [-1, 4, 0];
+  points.update();
+}
+const copy = D.objects.get('Subject').copy();
+C.scene.collection.objects.link(copy);
+copy.location = [2, 0, 0];
+copy.hide_render = true;
+copy.keyframe_insert('hide_render', {frame: 1});
+copy.hide_render = false;
+copy.keyframe_insert('hide_render', {frame: 2});
+""",
+        post=dict(save=str(root / "camera.blend")),
+    )
+    output = root / shot(root, "run", "coverage")["stages"]["coverage"]["output"]
+    rows = json.loads(output.read_text())["frames"]
+    assert rows[1]["frameHoleShare"] < rows[0]["frameHoleShare"], rows
+    assert all(row["subjectHoleShare"] < 0.17 for row in rows), rows
+
+
 def check_external(root, session):
     inputs(root, 160, 90, 3, False, False, markers=True)
     output = root / shot(root, "run", "scene")["stages"]["scene"]["output"]
@@ -419,6 +456,7 @@ if __name__ == "__main__":
             for case in (
                 check_blocked_stage,
                 check_mirror,
+                check_copies,
                 check_external,
                 check,
                 check_editable,
