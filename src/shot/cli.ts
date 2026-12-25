@@ -1261,7 +1261,8 @@ async function inspect(dir: string, manifest: Manifest, selected: Stage[] = name
   return {
     sourceHash,
     stages: plan,
-    delivery: plan.finish.state === "verified" ? "preview" : undefined,
+    delivery:
+      selected.includes("finish") && plan.finish.state === "verified" ? "preview" : undefined,
   };
 }
 
