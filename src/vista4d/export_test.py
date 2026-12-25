@@ -28,7 +28,7 @@ def export(root, name, failure=None):
     )
     if failure:
         assert run.returncode and failure in run.stderr.lower(), run.stderr
-        assert not output.exists() and not list(root.glob(".vista4d-*"))
+        assert not output.exists() and not list(output.parent.glob(".vista4d-*"))
     else:
         assert run.returncode == 0, run.stderr
     return output
@@ -46,11 +46,15 @@ fixture_write = fixture.write_inputs
 def within_pixel(pose, k, video, support):
     x, y, z, _ = np.linalg.solve(pose, POINT)
     projected = k[:2] * [x / z, y / z] + k[2:]
-    green = (video[:, :, 1] > 80) & (video[:, :, 0] < 32) & (video[:, :, 2] < 32)
-    rows, cols = np.where(green & support)
+    b, g, r = video.astype(np.int16).transpose(2, 0, 1)
+    green = np.maximum(g - np.maximum(b, r), 0)
+    rows, cols = np.where((green > 0) & support)
     assert len(rows), "missing green landmark"
-    error = np.linalg.norm(np.column_stack((cols, rows)) + 0.5 - projected, axis=1).min()
-    assert error <= 1, (projected, error)
+    weights = green[rows, cols]
+    centre = np.average([cols, rows], axis=1, weights=weights) + 0.5
+    error = np.linalg.norm(projected - centre)
+    assert error <= 1, (projected, centre, error)
+    return projected, centre
 
 
 def read_bundle(output, width, height, top):
@@ -103,7 +107,16 @@ def read_bundle(output, width, height, top):
             ]
             np.testing.assert_allclose(edge_pixels, EDGES, atol=4)
             if i in (0, 1, 48):
-                within_pixel(poses[i], intrinsics[i], point_cloud, dynamic_pc)
+                projected, centre = within_pixel(poses[i], intrinsics[i], point_cloud, dynamic_pc)
+                wrong_k = intrinsics[i].copy()
+                # Push away from the observed centre so the extra error cannot cancel raster noise.
+                wrong_k[2] += 1.1 if projected[0] >= centre[0] else -1.1
+                try:
+                    within_pixel(poses[i], wrong_k, point_cloud, dynamic_pc)
+                except AssertionError:
+                    pass
+                else:
+                    raise AssertionError("a 1.1 pixel principal-point offset must miss the centre")
             if i == 1:
                 wrong = poses[i].copy()
                 wrong[:3, 1] *= -1
@@ -139,7 +152,7 @@ def check(root):
     root.rmdir()
     with patch.multiple(fixture, write_inputs=mark_plate, W=320, H=180, DX=0, DY=0):
         inputs(root, 320, 180, 49, True, False, lenses=[(260, 216, 148, 96)] * 49, markers=True)
-    write_manifest(root, vista4d=settings, guide=dict(holeColour=[117, 117, 117], percentage=80))
+    write_manifest(root, vista4d=settings, guide=dict(holeColour=[117, 117, 117]))
     manifest = json.loads((root / "shot.json").read_text())
     write_manifest(root, scene=manifest["scene"] | dict(move=dict(kind="slide", amount=0.3)))
     scene = root / shot(root, "run", "scene")["stages"]["scene"]["output"]
@@ -160,6 +173,12 @@ return true;
         ba(session, "session.shutdown")
     approve(root)
     guide = root / shot(root, "run", "guide")["stages"]["guide"]["output"]
+    outside = root.parent / "sibling"
+    outside.mkdir()
+    (root / "escape").symlink_to(outside, target_is_directory=True)
+    for destination in (outside / "raw", root / "escape" / "redirected"):
+        export(root, destination, "inside the shot directory")
+    assert not list(outside.iterdir())
     read_bundle(export(root, "trial-384p"), 672, 384, 3)
     write_manifest(root, vista4d=settings | dict(size="720p"))
     read_bundle(export(root, "trial-720p"), 1280, 720, 0)
@@ -202,6 +221,15 @@ const id = mod.node_group.interface.items_tree.get('Mirror Enabled').identifier;
 mod.properties.inputs[id].value = false;
 subject.location.x += 0.25;
 subject.update_tag();
+const { Vector } = await import('mathutils');
+const { world_to_camera_view } = await import('bpy_extras.object_utils');
+C.scene.frame_set(1);
+for (const x of [0.75, 1.0]) {
+  const p = world_to_camera_view(C.scene, D.objects.get('Source Camera'), Vector([x, 0.6, 3.3]));
+  if (!(p.z > 0 && p.x > 0 && p.x < 1 && p.y > 0 && p.y < 1))
+    throw new Error('The source camera must see both Subject positions');
+}
+D.objects.get('Working Camera').delta_location.x = 100;
 return true;
 """,
             post=dict(save=str(root / "translated.blend")),
@@ -210,7 +238,11 @@ return true;
     finally:
         ba(session, "session.shutdown")
     approve(root)
-    shot(root, "run", "guide")
+    offscreen = root / shot(root, "run", "guide")["stages"]["guide"]["output"]
+    masks = list((offscreen.parent / "frames").glob("*-subject.png"))
+    assert len(masks) == 49
+    for path in masks:
+        assert not cv2.imread(str(path), cv2.IMREAD_GRAYSCALE).any()
     export(root, "edited", "geometry")
 
 

@@ -786,8 +786,9 @@ Check the [licence](experiments/meridian/LICENSE) before using weights.
 ## Prepare a Vista4D trial
 
 Conform exactly 49 frames, review and approve the working camera, then run `guide`. Keep the
-scene geometry unedited. For an editable Blender scene, export replays the approved camera on the
-original geometry and checks the guide passes before publishing. An enabled mirror is refused.
+scene geometry unedited. Export checks geometry even outside the working camera's view, then
+replays the approved camera on the original geometry and checks the guide passes before publishing.
+An enabled mirror is refused. Choose a new output folder inside the shot directory.
 Add this setting to `shot.json` and choose `720p` if needed:
 
 ```json

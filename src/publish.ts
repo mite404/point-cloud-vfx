@@ -1,4 +1,11 @@
 import { dlopen } from "bun:ffi";
+import { relative } from "node:path";
+
+/** Checks containment of already resolved paths, including the root itself. */
+export function isInside(root: string, path: string) {
+  const location = relative(root, path);
+  return location !== ".." && !location.startsWith("../");
+}
 
 /** Atomically renames a completed directory without replacing any existing destination.
  * @throws On unsupported platforms or when the native rename API cannot be loaded. */

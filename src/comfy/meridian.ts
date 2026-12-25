@@ -1,10 +1,10 @@
 import { constants } from "node:fs";
 import { access, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import official from "../../experiments/meridian/graph.json";
-import { publishDirectory } from "../publish.ts";
+import { isInside, publishDirectory } from "../publish.ts";
 import { meridianSettings, shotConfig, type MeridianSettings } from "../shot/config.ts";
 import { comfyClient, graphIssues, type Graph, type NodeSchemas } from "./client.ts";
 import snapshot from "./meridian-object-info.json";
@@ -46,11 +46,6 @@ export function chooseCanvas(width: number, height: number) {
   const distance = ([w, h]: (typeof canvases)[number]) =>
     Math.abs(Math.log((w / h) * (height / width)));
   return canvases.reduce((best, row) => (distance(row) < distance(best) ? row : best));
-}
-
-function isInside(root: string, path: string) {
-  const location = relative(root, path);
-  return location !== ".." && !location.startsWith("../");
 }
 
 async function checkFile(root: string, filename: string) {

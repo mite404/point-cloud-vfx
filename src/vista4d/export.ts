@@ -1,10 +1,11 @@
 import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
-import { publishDirectory } from "../publish.ts";
+import { isInside, publishDirectory } from "../publish.ts";
 import { guideCamera, guideOptions, renderGuide } from "../render/guide.ts";
 import { reviewedScriptSettings, withReviewedScene } from "../scene/coverage.ts";
 import { withVista4dInputs } from "../shot/cli.ts";
+import { verifyGeometry } from "./geometry.ts";
 
 const frameCount = 49;
 const picture = z.object({ width: z.int().positive(), height: z.int().positive() });
@@ -67,9 +68,11 @@ async function verifyUneditedGuide(
   );
 }
 
-async function newTarget(destination: string) {
+async function newTarget(shot: string, destination: string) {
   const requested = resolve(destination);
   const parent = await realpath(dirname(requested));
+  if (!isInside(await realpath(dirname(shot)), parent))
+    throw new Error(`Output must be inside the shot directory: ${destination}`);
   const target = join(parent, basename(requested));
   const exists = await lstat(target).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
@@ -79,7 +82,7 @@ async function newTarget(destination: string) {
 }
 
 async function dryRun(shot: string, destination: string) {
-  const target = await newTarget(destination);
+  const target = await newTarget(shot, destination);
   const staging = await mkdtemp(join(dirname(target), ".vista4d-"));
   try {
     await withVista4dInputs(
@@ -94,8 +97,10 @@ async function dryRun(shot: string, destination: string) {
           });
           return z.object({ result: cameraReplay }).parse(reply).result;
         });
-        if (reference)
+        if (reference) {
+          await verifyGeometry(scene, reference, frameCount);
           await verifyUneditedGuide(reference, guide, plateRaster, guideRaster, replay);
+        }
         const child = Bun.spawn(
           ["uv", "run", "--locked", "--offline", "python", "-B", "-m", "src.vista4d.export"],
           {
