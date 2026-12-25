@@ -14,6 +14,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
 import { cloudFiles, cloudOptions, cloudSettings, runCloud } from "../cloud/cloud.ts";
@@ -1393,21 +1395,73 @@ function unknownComfy(reason: string) {
   );
 }
 
+async function countGuideFrames(log: Readable, source: Dimensions, frameCount: number) {
+  let seen = 0;
+  for await (const line of createInterface({ input: log })) {
+    const size = /^\[Parsed_showinfo_\d+ @ [^\]]+\]\s+n:\s*\d+ .*\bs:(\d+)x(\d+)\b/.exec(line);
+    if (!size) continue;
+    if (++seen > frameCount)
+      throw new ShotStop("blocked", `Guide clip has more than ${frameCount} frames.`);
+    if (+size[1]! !== source.width || +size[2]! !== source.height)
+      throw new ShotStop("blocked", "Guide clip frame dimensions change within the video.");
+  }
+  return seen;
+}
+
 async function validateGuideSnapshot(path: string, plan: GenerationPlan) {
   const { frameCount, width, height } = plan.output;
   const source = plan.inputs[0].dimensions;
   if (Math.max(source.width * source.height, width * height) * frameCount > standInPixelLimit)
     throw new ShotStop("blocked", "Stand-in exceeds the decoded pixel budget.");
-  const { frames } = z
-    .object({ frames: z.array(videoDimensions) })
-    .parse(await probeGuide(path, ["-show_frames", "-show_entries", "frame=width,height"]));
-  if (frames.length !== frameCount)
-    throw new ShotStop(
-      "blocked",
-      `Guide clip frame count is ${frames.length}; expected ${frameCount}.`,
-    );
-  if (frames.some((frame) => frame.width !== source.width || frame.height !== source.height))
-    throw new ShotStop("blocked", "Guide clip frame dimensions change within the video.");
+  const signal = AbortSignal.timeout(15_000);
+  const decoder = Bun.spawn(
+    [
+      "ffmpeg",
+      "-hide_banner",
+      "-nostats",
+      "-v",
+      "info",
+      "-max_error_rate",
+      "0",
+      "-threads",
+      "1",
+      "-filter_threads",
+      "1",
+      "-max_alloc",
+      "134217728",
+      "-protocol_whitelist",
+      "file",
+      "-format_whitelist",
+      "mov,matroska,webm",
+      "-noautorotate",
+      "-i",
+      path,
+      "-map",
+      "0:v:0",
+      "-vf",
+      "showinfo=checksum=0",
+      "-fps_mode",
+      "passthrough",
+      "-frames:v",
+      String(frameCount + 1),
+      "-f",
+      "null",
+      "-",
+    ],
+    { stdin: "ignore", stdout: "ignore", stderr: "pipe", signal, killSignal: "SIGKILL" },
+  );
+  let seen: number;
+  try {
+    seen = await countGuideFrames(Readable.from(decoder.stderr), source, frameCount);
+    const exit = await decoder.exited;
+    if (signal.aborted) throw new Error("FFmpeg timed out checking guide frames.");
+    if (exit !== 0) throw new Error(`FFmpeg could not check guide frames (exit ${exit}).`);
+  } finally {
+    if (decoder.exitCode === null) decoder.kill("SIGKILL");
+    await decoder.exited;
+  }
+  if (seen !== frameCount)
+    throw new ShotStop("blocked", `Guide clip frame count is ${seen}; expected ${frameCount}.`);
 }
 
 async function submitGeneration(
@@ -1587,6 +1641,9 @@ async function collectGeneration(
   throw unknownComfy(`Timed out waiting for ${promptId}. Use resume to check the same prompt.`);
 }
 
+const failureName = (id: string) => `generation-failure-${id}.json`;
+class GenerationEvidenceError extends Error {}
+
 function recoverableAttempt(attempts: Attempt[], inputHash: string, address: string) {
   const openAttempt = attempts.find(({ state }) => state === "unknown");
   if (openAttempt && (openAttempt.inputHash !== inputHash || openAttempt.address !== address))
@@ -1599,7 +1656,7 @@ function recoverableAttempt(attempts: Attempt[], inputHash: string, address: str
   if (recorded?.state === "invalid-output")
     throw new ShotStop(
       "blocked",
-      "ComfyUI returned invalid frames. Correct the plan and approve it again.",
+      `ComfyUI returned invalid frames. See ${managed}/${failureName(recorded.id)}. Correct the plan and approve it again.`,
     );
   if (recorded && ["unknown", "completed", "succeeded"].includes(recorded.state)) return recorded;
 }
@@ -1640,9 +1697,55 @@ async function validateGenerationFrames(staging: FileHandle) {
   if (exit !== 0) throw new Error(`FFmpeg could not check ComfyUI frames (exit ${exit}).`);
 }
 
+type FrameEvidence = {
+  downloaded: number;
+  frames: { index: number; bytes: number; sha256: string }[];
+};
+
+async function saveGenerationFailure(
+  workDir: FileHandle,
+  attempt: Attempt,
+  plan: GenerationPlan,
+  reason: string,
+  history: unknown,
+  captured: FrameEvidence,
+) {
+  const images = z.object({ images: z.custom<unknown[]>(Array.isArray) }).safeParse(history)
+    .data?.images;
+  const evidence = {
+    attemptId: attempt.id,
+    promptId: attempt.promptId,
+    outputNode: plan.save.node,
+    outputPrefix: `shot-${attempt.id}`,
+    reason,
+    expected: plan.output,
+    reported: images?.length,
+    filenames: images
+      ?.slice(0, 8)
+      .map(
+        (item) =>
+          z.object({ filename: z.string() }).safeParse(item).data?.filename.slice(0, 128) ?? null,
+      ),
+    ...captured,
+  };
+  try {
+    await writeNew(
+      join(fdPath(workDir), failureName(attempt.id)),
+      `${JSON.stringify(evidence, null, 2)}\n`,
+    );
+    await workDir.sync();
+  } catch (cause) {
+    throw new GenerationEvidenceError(
+      `${reason} Could not save failure evidence: ${message(cause)}`,
+      { cause },
+    );
+  }
+  attempt.state = "invalid-output";
+}
+
 async function writeGeneration(
   root: FileHandle,
-  work: string,
+  workDir: FileHandle,
   staging: FileHandle,
   manifest: Manifest,
   active: Run,
@@ -1651,6 +1754,7 @@ async function writeGeneration(
 ) {
   const plan = entry.dryRun!;
   const { inputHash } = entry;
+  const work = fdPath(workDir);
   const client = comfyClient(plan.address);
   const attempt =
     recoverableAttempt(manifest.attempts, inputHash, plan.address) ??
@@ -1659,19 +1763,20 @@ async function writeGeneration(
   await checkCancellation(work, active.id);
   const candidate = fdPath(staging);
   await mkdir(join(candidate, "frames"), { mode: 0o700 });
+  const history = outputs[plan.save.node];
+  const captured: FrameEvidence = { downloaded: 0, frames: [] };
   try {
-    await client.frames(
-      outputs[plan.save.node],
-      `shot-${attempt.id}`,
-      plan.output,
-      async (index, png) => {
-        await checkCancellation(work, active.id);
-        await writeNew(join(candidate, generationFrame(index)), png);
-      },
-    );
+    await client.frames(history, `shot-${attempt.id}`, plan.output, async (index, png) => {
+      await checkCancellation(work, active.id);
+      await writeNew(join(candidate, generationFrame(index)), png);
+      captured.downloaded++;
+      if (captured.frames.length < 8)
+        captured.frames.push({ index, bytes: png.length, sha256: digest(png) });
+    });
     await validateGenerationFrames(staging);
   } catch (error) {
-    if (error instanceof InvalidComfyOutput) attempt.state = "invalid-output";
+    if (error instanceof InvalidComfyOutput)
+      await saveGenerationFailure(workDir, attempt, plan, error.message, history, captured);
     throw error;
   }
   await writeNew(
@@ -1770,14 +1875,15 @@ async function publishStage(
   const generation = isStandIn(stage, manifest)
     ? await writeGeneration(
         root,
-        work,
+        outputs,
         staging,
         manifest,
         active,
         await checkStageInputs(root, manifest, stage, inputHash),
         files,
       ).catch(async (error: unknown) => {
-        await discardGeneration(temp, staging).catch(() => {});
+        if (!(error instanceof GenerationEvidenceError))
+          await discardGeneration(temp, staging).catch(() => {});
         throw error;
       })
     : undefined;

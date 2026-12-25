@@ -179,7 +179,8 @@ bun run shot status shots/take-a
 Read `stages.generation.output` for the job record and the sibling `frames/` directory for the
 ordered PNGs. ComfyUI fits the guide proportionally, pads any gaps with gray, and runs no model.
 Before upload, the runner checks that the guide has square pixels, fixed dimensions, and exactly
-the approved number of frames. It limits the upload to 100 MiB and the decoded sequence to 96 Mi
+the approved number of frames. It stops checking at the first extra frame or size change.
+It limits the upload to 100 MiB and the decoded sequence to 96 Mi
 pixels at either size. The record labels the frames `stand-in`. ComfyUI keeps its own copies of
 the uniquely named upload and PNGs in its local input and output directories.
 
@@ -189,9 +190,11 @@ and inspect the recorded attempt on the original server before deciding what to 
 attempt record intact. Use `shot cancel` to stop an active or disconnected job even if the source
 clip is offline. Cancellation targets only that job. If the runner cannot confirm the stop, it
 keeps the attempt blocked. If collection stops after ComfyUI records success, `resume` fetches
-frames from that same prompt. If the runner confirms invalid output, it discards the staged frames
-and does not fetch them again. Correct the inputs or settings and approve the new plan. If the
-local decoder cannot run or times out, fix the local issue and resume the same prompt.
+frames from that same prompt. If the runner confirms invalid output, it first writes the reason,
+prompt ID, and a bounded sample of frame identifiers and hashes to the private
+`.shot/generation-failure-<attempt-id>.json` record. It then discards the staged frames and does
+not fetch them again. Correct the inputs or settings and approve the new plan. If the local
+decoder cannot run or times out, fix the local issue and resume the same prompt.
 
 ## Assess a take before reconstruction
 

@@ -7,6 +7,7 @@ import {
   readdir,
   rename,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -190,7 +191,7 @@ test.each([
   "ComfyUI %s preserves the exact attempt and never publishes bad frames",
   (scenario) =>
     withShot(async (dir) => {
-      await standIn(dir, "red", scenario === "overlong clip" ? 3 : 2);
+      await standIn(dir, "red", scenario === "overlong clip" ? 30 : 2);
       const promptId = crypto.randomUUID();
       let submissions = 0;
       let views = 0;
@@ -318,7 +319,9 @@ test.each([
             views++;
             if (scenario === "cancel view" && views === 1)
               await localShot(dir, server.url.origin, "cancel");
-            return new Response(scenario === "corrupt PNG" ? png.slice(0, -24) : png);
+            return new Response(
+              scenario === "corrupt PNG" && submissions === 1 ? png.slice(0, -24) : png,
+            );
           },
         },
         fetch: () => new Response(null, { status: 404 }),
@@ -337,7 +340,37 @@ test.each([
         expect((await localShot(dir, url, "resume")).stages.generation.state).toBe("verified");
         expect(submissions).toBe(2);
       }
-      async function checkRecovery() {
+      async function checkFailureEvidence(id: string) {
+        const path = join(dir, ".shot", `generation-failure-${id}.json`);
+        const original = await readFile(path, "utf8");
+        const badPng = png.slice(0, -24);
+        expect((await stat(path)).mode & 0o777).toBe(0o600);
+        expect(JSON.parse(original)).toMatchObject({
+          attemptId: id,
+          promptId,
+          reason: "ComfyUI returned corrupt PNG frames.",
+          downloaded: 2,
+          frames: [1, 2].map((index) => ({
+            index,
+            bytes: badPng.length,
+            sha256: Bun.CryptoHasher.hash("sha256", badPng, "hex"),
+          })),
+        });
+        await expect(localShot(dir, url, "resume")).rejects.toThrow(/correct.*approve/i);
+        expect(views).toBe(2);
+        expect(await readFile(path, "utf8")).toBe(original);
+        await rm(join(dir, "guide.mp4"));
+        await standIn(dir, "blue");
+        await approveStandIn(dir, url);
+        expect((await localShot(dir, url, "run", "generation")).stages.generation.state).toBe(
+          "verified",
+        );
+        expect(await readFile(path, "utf8")).toBe(original);
+        expect(
+          (await readdir(join(dir, ".shot"))).filter((name) => name.startsWith("tmp-")),
+        ).toEqual([]);
+      }
+      async function checkRecovery(id: string) {
         expect(views).toBe(scenario === "corrupt PNG" ? 2 : 0);
         if (scenario === "disconnect") {
           await localShot(dir, url, "resume");
@@ -346,17 +379,11 @@ test.each([
           const nodes = Object.keys(prompt.prompt);
           expect(nodes.every((node) => /^\d+$/.test(node))).toBe(true);
         }
-        if (scenario === "corrupt PNG") {
-          await expect(localShot(dir, url, "resume")).rejects.toThrow(/correct.*approve/i);
-          expect(views).toBe(2);
-          expect(
-            (await readdir(join(dir, ".shot"))).filter((name) => name.startsWith("tmp-")),
-          ).toEqual([]);
-        }
         if (scenario === "no reply")
           await expect(localShot(dir, url, "resume")).rejects.toThrow(/operator decision/i);
         expect(submissions).toBe(1);
         if (scenario === "missing frame") await repairInvalidOutput();
+        if (scenario === "corrupt PNG") await checkFailureEvidence(id);
       }
       async function cancelProviderJob() {
         const running = start(dir, ["run", "generation"], { COMFYUI_URL: url }, true);
@@ -396,7 +423,7 @@ test.each([
         });
         if (scenario === "overlong clip") {
           await expect(localShot(dir, url, "run", "generation")).rejects.toThrow(
-            /guide.*frame count/i,
+            /guide clip has more than 2 frames/i,
           );
           expect({ uploads, submissions }).toEqual({ uploads: 0, submissions: 0 });
           return;
@@ -431,7 +458,7 @@ test.each([
         if (cancels) expect(status.attempts[0].state).toBe("cancelled");
         if (["missing frame", "corrupt PNG"].includes(scenario))
           expect(status.attempts[0].state).toBe("invalid-output");
-        await checkRecovery();
+        await checkRecovery(status.attempts[0].id);
       } finally {
         await server.stop(true);
       }
