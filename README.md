@@ -111,13 +111,13 @@ CPU orb report, version 1, recorded at `2026-12-23T07:14:14.005Z` for 73 frames:
 - Roundtrip: **skipped** by the command. The separate live test on ComfyUI 0.50.0 retrieved
   prompt `78f16351-2a80-4d45-b55f-667867e3bacf` and matched all four RGBA pixels.
 
-## Plan and resume a local fixture shot
+## Plan and resume a local shot
 
 The shot runner requires Linux with `/proc` and util-linux `flock`. An unconfigured shot writes
 small JSON fixtures without running Blender, contacting a provider or spending money. The `assess`
 target and an explicit `prepare` trim read video locally using FFmpeg, FFprobe and OpenCV. With an
-explicit trim, `solve` runs the local depth and camera job described below. Set `standIn` to run
-the free local ComfyUI job.
+explicit trim, `solve` runs the local depth and camera job described below. For `generation`,
+set `standIn` to run the free local ComfyUI job. Meridian is planning-only and `finish` cannot run.
 
 Put a source clip and this `shot.json` in a shot directory, for example `shots/take-a/`:
 
@@ -150,13 +150,6 @@ uncommitted staging files left by unsuccessful runs and does not delete them aut
 `.shot/` and the runner-managed fields in `shot.json` intact so resume can verify results and
 account for attempts.
 
-To try fixture generation, copy `stages.generation.inputHash` from `plan` into an `approval` object
-in `shot.json` while the runner is idle. Set `ceilingCents` on that object to at least `800`. Each
-fake dispatch reserves 800 cents for that exact input hash, even if it fails. A changed input needs
-new approval. An unknown attempt blocks further dispatches. This fixture runner has no provider
-reconciliation command. `SHOT_FIXTURE_RESULT=failed` or `unknown` lets you exercise those paths
-without a remote service.
-
 ## Run a stand-in on local ComfyUI
 
 Use a private ComfyUI 0.50.0 instance on this machine. Add `standIn` to `shot.json` with the target
@@ -183,16 +176,20 @@ bun run shot status shots/take-a
 ```
 
 Read `stages.generation.output` for the job record and the sibling `frames/` directory for the
-ordered PNGs. ComfyUI scales the guide without cropping or running any model. The record labels
-the frames `stand-in`, and the runner refuses to use them for `finish`. ComfyUI keeps its own
-copies of the uniquely named upload and PNGs in its local input and output directories.
+ordered PNGs. ComfyUI fits the guide proportionally, pads any gaps with gray, and runs no model.
+Before upload, the runner checks that the guide has square pixels, fixed dimensions, and exactly
+the approved number of frames. It limits the upload to 100 MiB and the decoded sequence to 96 Mi
+pixels at either size. The record labels the frames `stand-in`. ComfyUI keeps its own copies of
+the uniquely named upload and PNGs in its local input and output directories.
 
 Use `shot resume` after a disconnect. The runner checks the saved prompt ID and never resubmits an
 unresolved job. If the reply contained no prompt ID, or ComfyUI no longer knows the prompt, stop
 and inspect the recorded attempt on the original server before deciding what to do. Keep the
 attempt record intact. Use `shot cancel` to stop an active or disconnected job even if the source
 clip is offline. Cancellation targets only that job. If the runner cannot confirm the stop, it
-keeps the attempt blocked.
+keeps the attempt blocked. If collection stops after ComfyUI records success, `resume` fetches
+frames from that same prompt. If output fails validation and the attempt is marked `invalid-output`,
+correct the inputs or settings and approve the new plan before running again.
 
 ## Assess a take before reconstruction
 
@@ -269,9 +266,8 @@ source.
 
 Set `track` inside `conform` to a shot-relative file path to preserve a supplied track. Conform
 copies the track byte for byte as `track`. It does not solve, retime or convert camera data.
-If you exercise fixture generation on a real plate, [review coverage](#review-a-camera-move)
-and run `guide` before taking the spend approval hash from `plan`. Scene approval and spend
-approval are separate.
+To use the rendered guide for the stand-in, [review coverage](#review-a-camera-move) and run `guide`
+before taking the job approval hash from `plan`. Scene approval and job approval are separate.
 
 To rerun the Take A acceptance check, run `bash scripts/verify-take-a.sh` with `jq` installed.
 The script uses the checksum-pinned `shots/source/mixkit-43213.mp4` by default. Pass a local path

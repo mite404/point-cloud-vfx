@@ -100,4 +100,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: Resume reads the same job and holds if its identity or status cannot be confirmed.
 - Status: Implemented for loopback stand-ins. Meridian and paid dispatch remain out of scope.
 
+## Record provider completion before collecting frames
+
+- Decision: Persist known ComfyUI success before downloading or publishing any output.
+- Why: Cancellation or a disconnect during collection must not hide a completed prompt.
+- Consequence: Resume fetches the same prompt. A known invalid result requires a corrected plan.
+- Status: Implemented for loopback stand-ins.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

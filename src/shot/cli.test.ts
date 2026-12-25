@@ -22,7 +22,7 @@ function start(dir: string, args: string[], env?: Record<string, string>, direct
   const entry = direct ? ["src/shot/cli.ts"] : ["run", "shot"];
   const child = Bun.spawn([process.execPath, ...entry, args[0]!, dir, ...args.slice(1)], {
     cwd: repo,
-    env: { ...process.env, SHOT_FIXTURE_DELAY: "", SHOT_FIXTURE_RESULT: "", ...env },
+    env: { ...process.env, SHOT_FIXTURE_DELAY: "", ...env },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -94,11 +94,15 @@ async function localShot(dir: string, url: string, command: string, stage?: stri
   return JSON.parse(stdout);
 }
 
-async function standIn(dir: string, color = "red") {
+async function standIn(dir: string, color = "red", frames = 2) {
   const path = join(dir, "shot.json");
   const manifest = await Bun.file(path).json();
   manifest.standIn = { guide: "guide.mp4", width: 32, height: 20, frameCount: 2 };
   await Bun.write(path, JSON.stringify(manifest));
+  await standInClip(dir, color, frames);
+}
+
+async function standInClip(dir: string, color: string, frames: number) {
   await probeCommand(
     [
       "ffmpeg",
@@ -107,9 +111,9 @@ async function standIn(dir: string, color = "red") {
       "-f",
       "lavfi",
       "-i",
-      `color=${color}:s=16x16:r=24`,
+      `color=${color}:s=16x16:r=24,drawbox=x=4:y=4:w=8:h=8:color=white:t=fill`,
       "-frames:v",
-      "2",
+      String(frames),
       "-threads",
       "1",
       join(dir, "guide.mp4"),
@@ -143,6 +147,19 @@ const coreInfo = {
     output: ["IMAGE"],
   },
   SaveImage: { input: { required: { images: ["IMAGE"], filename_prefix: ["STRING"] } } },
+  ImagePadForOutpaint: {
+    input: {
+      required: {
+        image: ["IMAGE"],
+        left: ["INT"],
+        right: ["INT"],
+        top: ["INT"],
+        bottom: ["INT"],
+        feathering: ["INT"],
+      },
+    },
+    output: ["IMAGE", "MASK"],
+  },
 };
 
 function droppedReply() {
@@ -166,14 +183,17 @@ test.each([
   "foreign history",
   "cancel",
   "cancel offline",
+  "cancel view",
+  "overlong clip",
 ])(
   "ComfyUI %s preserves the exact attempt and never publishes bad frames",
   (scenario) =>
     withShot(async (dir) => {
-      await standIn(dir);
+      await standIn(dir, "red", scenario === "overlong clip" ? 3 : 2);
       const promptId = crypto.randomUUID();
       let submissions = 0;
       let views = 0;
+      let uploads = 0;
       let cancelled = false;
       let disconnected = false;
       const cancels = scenario === "cancel" || scenario === "cancel offline";
@@ -211,6 +231,7 @@ test.each([
         routes: {
           "/object_info": () => Response.json(coreInfo),
           "/upload/image": async (request) => {
+            uploads++;
             const clip = (await request.formData()).get("image");
             if (!(clip instanceof File) || !clip.size) return new Response(null, { status: 400 });
             return Response.json({ name: clip.name, subfolder: "", type: "input" });
@@ -292,14 +313,66 @@ test.each([
               },
             });
           },
-          "/view": () => {
+          "/view": async () => {
             views++;
+            if (scenario === "cancel view" && views === 1)
+              await localShot(dir, server.url.origin, "cancel");
             return new Response(png);
           },
         },
         fetch: () => new Response(null, { status: 404 }),
       });
       const url = server.url.origin;
+      async function repairInvalidOutput() {
+        await expect(localShot(dir, url, "resume")).rejects.toThrow(/correct.*approve/i);
+        expect(submissions).toBe(1);
+        const file = join(dir, "shot.json");
+        const manifest = await Bun.file(file).json();
+        manifest.standIn.frameCount = 1;
+        await Bun.write(file, JSON.stringify(manifest));
+        await rm(join(dir, "guide.mp4"));
+        await standInClip(dir, "red", 1);
+        await approveStandIn(dir, url);
+        expect((await localShot(dir, url, "resume")).stages.generation.state).toBe("verified");
+        expect(submissions).toBe(2);
+      }
+      async function checkRecovery() {
+        if (scenario === "disconnect") {
+          await localShot(dir, url, "resume");
+          expect(views).toBe(2);
+          expect((await localShot(dir, url, "status")).stages.generation.state).toBe("verified");
+        }
+        if (scenario === "no reply")
+          await expect(localShot(dir, url, "resume")).rejects.toThrow(/operator decision/i);
+        expect(submissions).toBe(1);
+        if (scenario === "missing frame") await repairInvalidOutput();
+      }
+      async function cancelProviderJob() {
+        const running = start(dir, ["run", "generation"], { COMFYUI_URL: url }, true);
+        try {
+          const progress = scenario === "cancel" ? "queued" : "running";
+          await waitFor(async () => {
+            const status = await localShot(dir, url, "status");
+            return status.attempts[0]?.progress === progress ? true : undefined;
+          }, "active ComfyUI job");
+          if (scenario === "cancel offline") {
+            running.child.kill("SIGKILL");
+            await running.result;
+            const { run } = await localShot(dir, url, "status");
+            expect(run.state).toBe("interrupted");
+            const { target } = await localShot(dir, url, "resume", "solve");
+            expect(target).toBe("solve");
+            expect((await localShot(dir, url, "status")).run.state).toBe("interrupted");
+          }
+          await rename(join(dir, "take.mov"), join(dir, "offline.mov"));
+          await localShot(dir, "http://127.0.0.1:1", "cancel");
+          if (scenario === "cancel") expect((await running.result)[2]).toMatch(/cancelled/i);
+          expect(cancelled).toBe(true);
+        } finally {
+          running.child.kill();
+          await running.result;
+        }
+      }
       try {
         const plan = await approveStandIn(dir, url);
         expect(plan.dryRun).toMatchObject({
@@ -310,34 +383,22 @@ test.each([
           output: { width: 32, height: 20, frameCount: 2 },
           graph: expect.any(Object),
         });
+        if (scenario === "overlong clip") {
+          await expect(localShot(dir, url, "run", "generation")).rejects.toThrow(
+            /guide.*frame count/i,
+          );
+          expect({ uploads, submissions }).toEqual({ uploads: 0, submissions: 0 });
+          return;
+        }
+        if (scenario === "cancel view") {
+          await expect(localShot(dir, url, "run", "generation")).rejects.toThrow(/cancelled/i);
+          expect((await localShot(dir, url, "status")).stages.generation.state).toBe("pending");
+          expect((await localShot(dir, url, "resume")).stages.generation.state).toBe("verified");
+          expect(submissions).toBe(1);
+          return;
+        }
         if (cancels) {
-          const running = start(dir, ["run", "generation"], { COMFYUI_URL: url }, true);
-          try {
-            await waitFor(async () => {
-              const status = await localShot(dir, url, "status");
-              return status.attempts[0]?.progress === (scenario === "cancel" ? "queued" : "running")
-                ? true
-                : undefined;
-            }, "active ComfyUI job");
-            if (scenario === "cancel offline") {
-              running.child.kill("SIGKILL");
-              await running.result;
-              await waitFor(
-                async () =>
-                  (await localShot(dir, url, "status")).run.state === "interrupted"
-                    ? true
-                    : undefined,
-                "runner lock release",
-              );
-            }
-            await rename(join(dir, "take.mov"), join(dir, "offline.mov"));
-            await localShot(dir, "http://127.0.0.1:1", "cancel");
-            if (scenario === "cancel") expect((await running.result)[2]).toMatch(/cancelled/i);
-            expect(cancelled).toBe(true);
-          } finally {
-            running.child.kill();
-            await running.result;
-          }
+          await cancelProviderJob();
         } else {
           const reasons = {
             disconnect: /provider status|disconnect/i,
@@ -356,15 +417,9 @@ test.each([
           { costCents: 0, ...(["rejected", "no reply"].includes(scenario) ? {} : { promptId }) },
         ]);
         if (cancels) expect(status.attempts[0].state).toBe("cancelled");
+        if (scenario === "missing frame") expect(status.attempts[0].state).toBe("invalid-output");
         expect(views).toBe(0);
-        if (scenario === "disconnect") {
-          await localShot(dir, url, "resume");
-          expect(views).toBe(2);
-          expect((await localShot(dir, url, "status")).stages.generation.state).toBe("verified");
-        }
-        if (scenario === "no reply")
-          await expect(localShot(dir, url, "resume")).rejects.toThrow(/operator decision/i);
-        expect(submissions).toBe(1);
+        await checkRecovery();
       } finally {
         await server.stop(true);
       }
@@ -392,7 +447,8 @@ test(
         await expect(localShot(dir, url, "run", "generation")).rejects.toThrow(/stale approval/i);
       }
       await Bun.write(path, JSON.stringify(manifest));
-      await writeFile(join(dir, "guide.mp4"), "different bytes");
+      await rm(join(dir, "guide.mp4"));
+      await standInClip(dir, "blue", 2);
       await expect(localShot(dir, url, "run", "generation")).rejects.toThrow(/stale approval/i);
       expect((await localShot(dir, url, "status")).attempts).toEqual([]);
     }),
@@ -435,9 +491,18 @@ test.skipIf(!Bun.env.COMFYUI_URL)(
             5000,
           );
           expect(pixels.length).toBe(32 * 20 * 3 * 2);
-          for (let i = 0; i < pixels.length; i += 3) {
-            if (pixels[i + channel * 2]! < 230 || pixels[i + (1 - channel) * 2]! > 20)
-              throw new Error(`Frame contains a pixel from the wrong shot (${color})`);
+          for (let frame = 0; frame < 2; frame++) {
+            const pixel = (x: number, y: number) => {
+              const offset = (frame * 640 + y * 32 + x) * 3;
+              return pixels.subarray(offset, offset + 3);
+            };
+            expect(pixel(1, 10).every((value) => value > 115 && value < 140)).toBe(true);
+            expect(pixel(30, 10).every((value) => value > 115 && value < 140)).toBe(true);
+            expect(pixel(9, 2)[channel * 2]).toBeGreaterThan(210);
+            expect(pixel(9, 2)[(1 - channel) * 2]).toBeLessThan(35);
+            expect(pixel(9, 10)[(1 - channel) * 2]).toBeLessThan(100);
+            expect(pixel(22, 10)[(1 - channel) * 2]).toBeLessThan(100);
+            expect(pixel(16, 10).every((value) => value > 230)).toBe(true);
           }
           await expect(localShot(dir, url, "run", "finish")).rejects.toThrow(/stand-in.*finish/i);
         }),
@@ -514,12 +579,12 @@ test("authoring from shot.json binds a seed change to generation without dispatc
     expect(await Bun.file(join(destination, "graph.json")).json()).toMatchObject({
       ks: { inputs: { seed: 77 } },
     });
-    await refused(dir, ["run", "generation"], /Stale approval/);
+    await refused(dir, ["run", "generation"], /Meridian.*dry-run only/i);
     expect((await shot(dir, "status")).attempts).toEqual([]);
   }));
 
 test.each(["input/plate.mov", "input/guide.mov", "assets/fixed_embed_73.pt"])(
-  "replacing %s under the same name needs a new approval, and a missing file cannot run",
+  "Meridian dry-run planning detects replaced or missing %s",
   (name) =>
     withShot(async (dir) => {
       const files = ["input/plate.mov", "input/guide.mov", "assets/fixed_embed_73.pt"];
@@ -539,29 +604,41 @@ test.each(["input/plate.mov", "input/guide.mov", "assets/fixed_embed_73.pt"])(
         join(dir, "shot.json"),
         JSON.stringify({ version: 1, source: "take.mov", meridian }),
       );
-      await approve(dir, 1600);
+      const before = (await shot(dir, "plan", "generation")).stages.generation;
       await refused(dir, ["run", "generation"], /Meridian.*dry-run only/i);
       await Bun.write(join(dir, name), "other bytes");
-      await refused(dir, ["run", "generation"], /Stale approval/);
+      const after = (await shot(dir, "plan", "generation")).stages.generation;
+      expect(after.inputHash).not.toBe(before.inputHash);
       await rm(join(dir, name));
-      await approve(dir, 1600);
       const { generation } = (await shot(dir, "plan", "generation")).stages;
       expect(generation.inputError).toContain(name);
-      await refused(dir, ["run", "generation"], new RegExp(name));
       expect((await shot(dir, "status")).attempts).toHaveLength(0);
     }),
 );
 
-test("bare plan and run agree after a partial run, including approved generation", () =>
+test("normal shot commands refuse generation without a checked job even with legacy approval", () =>
   withShot(async (dir) => {
     await shot(dir, "run", "guide");
     await approve(dir, 800);
     const plan = await shot(dir, "plan");
-    const result = await shot(dir, "run");
-    expect(plan.target).toBe(result.target);
     expect(plan.target).toBe("finish");
-    expect(result.stages.finish.state).toBe("verified");
-    expect((await shot(dir, "status")).attempts).toMatchObject([{ state: "succeeded" }]);
+    const file = join(dir, "shot.json");
+    const manifest = await Bun.file(file).json();
+    const id = crypto.randomUUID();
+    const inputHash = plan.stages.generation.inputHash;
+    const bytes = `${JSON.stringify({ stage: "generation", inputHash })}\n`;
+    await Bun.write(join(dir, `.shot/generation-${id}/result.json`), bytes);
+    manifest.verified.generation = {
+      id,
+      inputHash,
+      outputHash: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+      verifiedAt: new Date().toISOString(),
+    };
+    await Bun.write(file, JSON.stringify(manifest));
+    expect((await shot(dir, "status")).stages.generation.state).toBe("stale");
+    await refused(dir, ["run", "generation"], /configure standIn/i);
+    await refused(dir, ["run"], /configure standIn/i);
+    expect((await shot(dir, "status")).attempts).toEqual([]);
   }));
 
 test("resume completes a cancelled target when its prior output verifies again", () =>
@@ -589,30 +666,13 @@ test("resume completes a cancelled target when its prior output verifies again",
 test("a fresh run from cache replaces the recorded target without dispatching generation", () =>
   withShot(async (dir) => {
     const first = await shot(dir, "run", "guide");
-    await refused(dir, ["run", "generation"], /approval required/i);
-    await approve(dir, 800);
+    await shot(dir, "run", "solve");
     expect((await shot(dir, "run", "guide")).stages.guide.output).toBe(first.stages.guide.output);
     const after = await shot(dir, "resume");
     const status = await shot(dir, "status");
     expect(status.attempts).toEqual([]);
     expect(after.target).toBe("guide");
     expect(status.run).toMatchObject({ target: "guide", state: "complete" });
-  }));
-
-test("status retains published paths and attempts when the source is moved offline", () =>
-  withShot(async (dir) => {
-    await approve(dir, 800);
-    const before = await shot(dir, "run", "generation");
-    await rename(join(dir, "take.mov"), join(dir, "offline.mov"));
-    const status = await shot(dir, "status");
-    expect(status.inputError).toMatch(/source not found/i);
-    expect(status.run).toMatchObject({ target: "generation", state: "complete" });
-    expect(status.attempts).toMatchObject([{ state: "succeeded" }]);
-    expect(status.stages.generation).toMatchObject({
-      state: "stale",
-      output: before.stages.generation.output,
-    });
-    await refused(dir, ["resume"], /source not found/i);
   }));
 
 test("SIGKILL leaves the prior guide intact; resume reuses the solve and publishes a new guide", () =>
@@ -663,34 +723,6 @@ test("cancel stops publication and resume repairs a damaged artifact without tou
     await writeFile(join(dir, "take.mov"), "replacement take");
     await refused(dir, ["run", "guide"], /source.*changed/i);
     expect(await readFile(join(dir, "take.mov"), "utf8")).toBe("replacement take");
-  }));
-
-test("a grade edit keeps inference; a camera edit invalidates the guide and its descendants", () =>
-  withShot(async (dir) => {
-    await approve(dir, 800);
-    const before = await shot(dir, "run");
-    await writeFile(join(dir, "grade.json"), '{"exposure":1}');
-    expect((await shot(dir, "plan")).stages).toMatchObject({
-      generation: { state: "verified" },
-      finish: { state: "stale" },
-    });
-    const graded = await shot(dir, "run");
-    expect(graded.stages.generation.output).toBe(before.stages.generation.output);
-    expect(graded.stages.finish.output).not.toBe(before.stages.finish.output);
-    await writeFile(join(dir, graded.stages.guide.output), "lost guide bytes");
-    const repaired = await shot(dir, "run");
-    expect(repaired.stages.guide.output).not.toBe(graded.stages.guide.output);
-    expect(repaired.stages.generation.output).toBe(graded.stages.generation.output);
-    await writeFile(join(dir, "camera.blend"), "Different angle");
-    expect((await shot(dir, "plan")).stages).toMatchObject({
-      solve: { state: "verified" },
-      guide: { state: "stale" },
-      generation: { state: "stale" },
-      finish: { state: "stale" },
-    });
-    await refused(dir, ["run"], /stale approval/i);
-    expect(await readFile(join(dir, "grade.json"), "utf8")).toBe('{"exposure":1}');
-    expect((await shot(dir, "status")).attempts).toHaveLength(1);
   }));
 
 test.each(["escape", "symlink", "script", "stage", "output symlink"])(
@@ -755,67 +787,12 @@ test("a swapped output directory cannot redirect cleanup outside the shot", () =
     }
   }));
 
-test("two $8 jobs cannot dispatch against $10, and a definite failure still charges the retry budget", () =>
-  withShot(async (dir) => {
-    await refused(dir, ["run", "generation"], /approval required/i);
-    await approve(dir, 1000);
-    const env = { SHOT_FIXTURE_DELAY: "generation", SHOT_FIXTURE_RESULT: "failed" };
-    const first = start(dir, ["run", "generation"], env);
-    const second = start(dir, ["run", "generation"], env);
-    const results = await Promise.all([first.result, second.result]);
-    expect(results.map(([, , stderr]) => stderr).join(" ")).toMatch(/another run/i);
-    expect(results.map(([, , stderr]) => stderr).join(" ")).toMatch(/provider failed/i);
-    await refused(dir, ["resume"], /ceiling exceeded/i);
-    const status = await shot(dir, "status");
-    expect(status.attempts).toMatchObject([{ costCents: 800, state: "failed" }]);
-    expect(
-      (await readdir(join(dir, ".shot"))).filter((name) => name.startsWith("dispatch-")),
-    ).toHaveLength(1);
-  }));
-
-test("an unknown paid result pauses even with enough budget for a retry", () =>
-  withShot(async (dir) => {
-    await approve(dir, 2400);
-    const [code, , stderr] = await start(dir, ["run", "generation"], {
-      SHOT_FIXTURE_RESULT: "unknown",
-    }).result;
-    expect(code).not.toBe(0);
-    expect(stderr).toMatch(/unknown provider status/i);
-    await refused(dir, ["resume"], /unknown provider status/i);
-    const status = await shot(dir, "status");
-    expect(status.attempts).toMatchObject([{ costCents: 800, state: "unknown" }]);
-    expect(
-      (await readdir(join(dir, ".shot"))).filter((name) => name.startsWith("dispatch-")),
-    ).toHaveLength(1);
-  }));
-
-test("a guide losing verification during generation blocks before any spend reservation", () =>
-  withShot(async (dir) => {
-    const before = await shot(dir, "run", "guide");
-    await approve(dir, 800);
-    const run = start(dir, ["run", "generation"], { SHOT_FIXTURE_DELAY: "generation" });
-    try {
-      await waitForStage(dir, "generation");
-      await writeFile(join(dir, before.stages.guide.output), "damaged during generation");
-      const [code, , stderr] = await run.result;
-      expect(code).not.toBe(0);
-      expect(stderr).toMatch(/dependency|dependencies/i);
-      const status = await shot(dir, "status");
-      expect(status.run.state).toBe("blocked");
-      expect(status.attempts).toEqual([]);
-      expect((await readdir(join(dir, ".shot"))).some((name) => name.startsWith("dispatch-"))).toBe(
-        false,
-      );
-      expect((await shot(dir, "resume")).stages.generation.state).toBe("verified");
-    } finally {
-      await run.result;
-    }
-  }));
-
 test("a different verified guide under the same stage inputs needs new spend approval", () =>
   withShot(async (dir) => {
+    const url = "http://127.0.0.1:1";
     const before = await shot(dir, "run", "guide");
-    await approve(dir, 800);
+    await standIn(dir);
+    await approveStandIn(dir, url);
     const alternative = "Different content from a verified guide run";
     await writeFile(join(dir, before.stages.guide.output), alternative);
     const path = join(dir, "shot.json");
@@ -825,7 +802,7 @@ test("a different verified guide under the same stage inputs needs new spend app
       .digest("hex");
     await Bun.write(path, JSON.stringify(manifest));
     expect((await shot(dir, "plan")).stages.guide.state).toBe("verified");
-    await refused(dir, ["run", "generation"], /stale approval/i);
+    await expect(localShot(dir, url, "run", "generation")).rejects.toThrow(/stale approval/i);
     expect((await shot(dir, "status")).attempts).toEqual([]);
   }));
 
@@ -899,27 +876,6 @@ test.each(["camera.blend", "take.mov"])(
       }
     }),
 );
-
-test("resuming an already verified solve does not complete interrupted generation", () =>
-  withShot(async (dir) => {
-    const before = await shot(dir, "run", "guide");
-    await approve(dir, 800);
-    const run = start(dir, ["run", "generation"], { SHOT_FIXTURE_DELAY: "generation" }, true);
-    try {
-      await waitForStage(dir, "generation");
-    } finally {
-      run.child.kill("SIGKILL");
-      expect((await run.result)[0]).toBe(137);
-    }
-    const solve = await shot(dir, "resume", "solve");
-    expect(solve.stages.solve.output).toBe(before.stages.solve.output);
-    expect((await shot(dir, "status")).run).toMatchObject({
-      target: "generation",
-      state: "interrupted",
-    });
-    expect(solve.target).toBe("solve");
-    expect((await shot(dir, "resume")).stages.generation.state).toBe("verified");
-  }));
 
 test("status refreshes a running record if the process finishes before the lock probe", () =>
   withShot(async (dir) => {

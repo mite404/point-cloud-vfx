@@ -16,7 +16,7 @@ import { basename, extname, join, resolve } from "node:path";
 import { z } from "zod";
 import { assessCapture, assessmentOverrides, contactSheet } from "../capture/assessment.ts";
 import { cloudFiles, cloudOptions, cloudSettings, runCloud } from "../cloud/cloud.ts";
-import { comfyClient, graphIssues, type Graph } from "../comfy/client.ts";
+import { comfyClient, graphIssues, InvalidComfyOutput, type Graph } from "../comfy/client.ts";
 import { checkMeridianInputs } from "../comfy/meridian.ts";
 import { conformOptions, conformPlate, validateConformPlate } from "../conform/conform.ts";
 import {
@@ -46,16 +46,16 @@ import { shotConfig } from "./config.ts";
 import { probeCommand } from "../subprocess.ts";
 
 const stages = {
-  assess: { deps: [], files: ["source"], costCents: 0 },
-  prepare: { deps: [], files: ["source"], costCents: 0 },
-  solve: { deps: ["prepare"], files: [], costCents: 0 },
-  masks: { deps: ["solve"], files: [], costCents: 0 },
-  cloud: { deps: ["prepare", "solve", "masks"], files: [], costCents: 0 },
-  scene: { deps: ["prepare", "solve", "masks", "cloud"], files: [], costCents: 0 },
-  coverage: { deps: ["scene"], files: [], costCents: 0 },
-  guide: { deps: ["coverage"], files: ["camera.blend"], costCents: 0 },
-  generation: { deps: ["guide"], files: [], costCents: 800 },
-  finish: { deps: ["generation"], files: ["grade.json"], costCents: 0 },
+  assess: { deps: [], files: ["source"] },
+  prepare: { deps: [], files: ["source"] },
+  solve: { deps: ["prepare"], files: [] },
+  masks: { deps: ["solve"], files: [] },
+  cloud: { deps: ["prepare", "solve", "masks"], files: [] },
+  scene: { deps: ["prepare", "solve", "masks", "cloud"], files: [] },
+  coverage: { deps: ["scene"], files: [] },
+  guide: { deps: ["coverage"], files: ["camera.blend"] },
+  generation: { deps: ["guide"], files: [] },
+  finish: { deps: ["generation"], files: ["grade.json"] },
 } as const;
 type Stage = keyof typeof stages;
 const names = Object.keys(stages) as Stage[];
@@ -113,7 +113,14 @@ const manifestSchema = z.strictObject({
         id: z.uuid(),
         inputHash: hash,
         costCents: z.int().nonnegative(),
-        state: z.enum(["unknown", "failed", "succeeded", "cancelled"]),
+        state: z.enum([
+          "unknown",
+          "failed",
+          "completed",
+          "invalid-output",
+          "succeeded",
+          "cancelled",
+        ]),
         address: z.string().optional(),
         promptId: z
           .string()
@@ -130,11 +137,16 @@ const manifestSchema = z.strictObject({
 type Manifest = z.infer<typeof manifestSchema>;
 type Attempt = Manifest["attempts"][number];
 type ComfyClient = ReturnType<typeof comfyClient>;
+const videoDimensions = z.object({
+  width: z.int().min(1).max(4096),
+  height: z.int().min(1).max(4096),
+});
+type Dimensions = z.infer<typeof videoDimensions>;
 type GenerationPlan = {
   label: "stand-in";
   address: string;
   graph: Graph;
-  inputs: [{ path: string; sha256: string }];
+  inputs: [{ path: string; sha256: string; dimensions: Dimensions }];
   output: { width: number; height: number; frameCount: number };
   costCents: 0;
   ceilingCents: 0;
@@ -165,6 +177,7 @@ const guideVersion = 2;
 const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.json`;
 const generationFrame = (frame: number) => `frames/${String(frame).padStart(5, "0")}.png`;
 const standInUploadLimit = 100 * 1024 * 1024;
+const standInPixelLimit = 96 * 1024 * 1024;
 const frameRange = (count: number) => Array.from({ length: count }, (_, i) => i + 1);
 const matteFolder = "mattes";
 const maskShape = z.object({
@@ -487,7 +500,84 @@ async function generationInput(dir: string, path: string) {
   const bytes = (await input?.stat())?.size;
   if (!input || !bytes || bytes > standInUploadLimit)
     throw new Error(`Missing, empty or oversized guide clip: ${path}`);
-  return { path, sha256: await fileHash(input) };
+  const sha256 = await fileHash(input);
+  const probe = await probeGuide(fdPath(input, process.pid), [
+    "-show_entries",
+    "stream=width,height,sample_aspect_ratio:stream_side_data=rotation",
+  ]);
+  const {
+    streams: [stream],
+  } = z
+    .object({
+      streams: z.tuple([
+        videoDimensions.extend({
+          sample_aspect_ratio: z.enum(["1:1", "N/A"]).optional(),
+          side_data_list: z.array(z.object({ rotation: z.literal(0).optional() })).optional(),
+        }),
+      ]),
+    })
+    .parse(probe);
+  return { path, sha256, dimensions: videoDimensions.parse(stream) };
+}
+
+async function probeGuide(path: string, fields: string[]) {
+  const bytes = await probeCommand(
+    [
+      "ffprobe",
+      "-v",
+      "error",
+      "-threads",
+      "1",
+      "-max_alloc",
+      "134217728",
+      "-protocol_whitelist",
+      "file",
+      "-format_whitelist",
+      "mov,matroska,webm",
+      "-select_streams",
+      "v:0",
+      ...fields,
+      "-of",
+      "json",
+      path,
+    ],
+    15_000,
+  );
+  return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+}
+
+function standInGraph(source: Dimensions, { width, height }: Dimensions): Graph {
+  const scale = Math.min(width / source.width, height / source.height);
+  const fittedWidth = Math.max(1, Math.round(source.width * scale));
+  const fittedHeight = Math.max(1, Math.round(source.height * scale));
+  const left = Math.floor((width - fittedWidth) / 2);
+  const top = Math.floor((height - fittedHeight) / 2);
+  return {
+    load: { class_type: "LoadVideo", inputs: { file: "$guide" } },
+    frames: { class_type: "GetVideoComponents", inputs: { video: ["load", 0] } },
+    scale: {
+      class_type: "ImageScale",
+      inputs: {
+        image: ["frames", 0],
+        width: fittedWidth,
+        height: fittedHeight,
+        upscale_method: "bilinear",
+        crop: "disabled",
+      },
+    },
+    pad: {
+      class_type: "ImagePadForOutpaint",
+      inputs: {
+        image: ["scale", 0],
+        left,
+        top,
+        right: width - fittedWidth - left,
+        bottom: height - fittedHeight - top,
+        feathering: 0,
+      },
+    },
+    save: { class_type: "SaveImage", inputs: { images: ["pad", 0], filename_prefix: "$prefix" } },
+  };
 }
 
 async function inspectGeneration(dir: string, manifest: Manifest, guide: Entry) {
@@ -496,29 +586,12 @@ async function inspectGeneration(dir: string, manifest: Manifest, guide: Entry) 
   try {
     const { width, height, frameCount } = settings;
     const address = comfyClient(Bun.env.COMFYUI_URL ?? "").address;
-    const graph: Graph = {
-      load: { class_type: "LoadVideo", inputs: { file: "$guide" } },
-      frames: { class_type: "GetVideoComponents", inputs: { video: ["load", 0] } },
-      scale: {
-        class_type: "ImageScale",
-        inputs: {
-          image: ["frames", 0],
-          width,
-          height,
-          upscale_method: "bilinear",
-          crop: "disabled",
-        },
-      },
-      save: {
-        class_type: "SaveImage",
-        inputs: { images: ["scale", 0], filename_prefix: "$prefix" },
-      },
-    };
+    const input = await generationInput(dir, generationGuidePath(manifest, guide));
     const dryRun: GenerationPlan = {
       label: "stand-in",
       address,
-      graph,
-      inputs: [await generationInput(dir, generationGuidePath(manifest, guide))],
+      graph: standInGraph(input.dimensions, { width, height }),
+      inputs: [input],
       output: { width, height, frameCount },
       costCents: 0,
       ceilingCents: 0,
@@ -666,9 +739,7 @@ function currentStage(
 }
 
 function generationDisabled(manifest: Manifest, stage: Stage) {
-  return manifest.standIn
-    ? stage === "finish"
-    : stage === "generation" && Boolean(manifest.meridian || manifest.conform);
+  return stage === "finish" || (stage === "generation" && !manifest.standIn);
 }
 
 function verifiedDependencies(stage: Stage, plan: Record<Stage, Entry>) {
@@ -760,19 +831,6 @@ async function dispatch(
   await save(root, manifest);
   await writeNew(join(work, `dispatch-${active.id}`), JSON.stringify(attempt));
   return attempt;
-}
-
-function fixtureResult(attempt: Manifest["attempts"][number]) {
-  switch (process.env.SHOT_FIXTURE_RESULT) {
-    case "unknown":
-      throw new ShotStop(
-        "blocked",
-        "Unknown provider status. Reconcile the recorded attempt before dispatching again.",
-      );
-    case "failed":
-      attempt.state = "failed";
-      throw new Error("Fixture provider failed. Resume to retry within the approval ceiling.");
-  }
 }
 
 async function artifactHashes(candidate: string, files: string[], sync: boolean) {
@@ -1319,6 +1377,23 @@ function unknownComfy(reason: string) {
   );
 }
 
+async function validateGuideSnapshot(path: string, plan: GenerationPlan) {
+  const { frameCount, width, height } = plan.output;
+  const source = plan.inputs[0].dimensions;
+  if (Math.max(source.width * source.height, width * height) * frameCount > standInPixelLimit)
+    throw new ShotStop("blocked", "Stand-in exceeds the decoded pixel budget.");
+  const { frames } = z
+    .object({ frames: z.array(videoDimensions) })
+    .parse(await probeGuide(path, ["-show_frames", "-show_entries", "frame=width,height"]));
+  if (frames.length !== frameCount)
+    throw new ShotStop(
+      "blocked",
+      `Guide clip frame count is ${frames.length}; expected ${frameCount}.`,
+    );
+  if (frames.some((frame) => frame.width !== source.width || frame.height !== source.height))
+    throw new ShotStop("blocked", "Guide clip frame dimensions change within the video.");
+}
+
 async function submitGeneration(
   root: FileHandle,
   work: string,
@@ -1350,6 +1425,7 @@ async function submitGeneration(
       })) !== sha256
     )
       throw new ShotStop("blocked", "Guide clip changed after approval.");
+    await validateGuideSnapshot(join(fdPath(staging, process.pid), "guide-input"), plan);
     await checkStageInputs(root, manifest, "generation", inputHash);
     await checkCancellation(work, active.id);
     await client.upload(Bun.file(join(candidate, "guide-input")), filename);
@@ -1404,8 +1480,7 @@ async function recordComfyCancellation(
 
 function generationCancelled(attempt: Attempt, state: string, stopped?: "queued" | "running") {
   return (
-    attempt.cancelRequested &&
-    (state === "complete" || state === "failed" || (state === "missing" && stopped === "queued"))
+    attempt.cancelRequested && (state === "failed" || (state === "missing" && stopped === "queued"))
   );
 }
 
@@ -1438,10 +1513,21 @@ async function recordComfyProgress(
   attempt: Attempt,
   progress: Attempt["progress"],
 ) {
-  if (attempt.progress === progress) return;
+  const finished = progress === "fetching" && attempt.state === "unknown";
+  if (attempt.progress === progress && !finished) return;
   attempt.progress = progress;
+  const cancelCollection = finished && attempt.cancelRequested;
+  if (finished) {
+    attempt.state = "completed";
+    delete attempt.cancelRequested;
+  }
   active.updatedAt = now();
   await save(root, manifest);
+  if (cancelCollection)
+    throw new ShotStop(
+      "cancelled",
+      "Frame collection cancelled. Resume to fetch the completed prompt.",
+    );
 }
 
 async function collectGeneration(
@@ -1457,7 +1543,8 @@ async function collectGeneration(
   let stopped: "queued" | "running" | undefined;
   let deadline = Date.now() + 10 * 60_000;
   while (Date.now() < deadline) {
-    await recordComfyCancellation(root, work, manifest, attempt, active.id);
+    if (attempt.state === "unknown")
+      await recordComfyCancellation(root, work, manifest, attempt, active.id);
     if (attempt.cancelRequested) deadline = Math.min(deadline, Date.now() + 15_000);
     const status = await client.job(promptId, attempt.id).catch((error: unknown) => {
       throw unknownComfy(`Resume prompt ${promptId}: ${message(error)}.`);
@@ -1484,6 +1571,23 @@ async function collectGeneration(
   throw unknownComfy(`Timed out waiting for ${promptId}. Use resume to check the same prompt.`);
 }
 
+function recoverableAttempt(attempts: Attempt[], inputHash: string, address: string) {
+  const openAttempt = attempts.find(({ state }) => state === "unknown");
+  if (openAttempt && (openAttempt.inputHash !== inputHash || openAttempt.address !== address))
+    throw unknownComfy(
+      "Restore the original graph, inputs and address to recover the recorded job.",
+    );
+  const recorded =
+    openAttempt ??
+    attempts.findLast((attempt) => attempt.inputHash === inputHash && attempt.address === address);
+  if (recorded?.state === "invalid-output")
+    throw new ShotStop(
+      "blocked",
+      "ComfyUI returned invalid frames. Correct the plan and approve it again.",
+    );
+  if (recorded && ["unknown", "completed", "succeeded"].includes(recorded.state)) return recorded;
+}
+
 async function writeGeneration(
   root: FileHandle,
   work: string,
@@ -1495,26 +1599,23 @@ async function writeGeneration(
 ) {
   const plan = entry.dryRun!;
   const { inputHash } = entry;
-  const openAttempt = manifest.attempts.find(({ state }) => state === "unknown");
-  if (openAttempt && (openAttempt.inputHash !== inputHash || openAttempt.address !== plan.address))
-    throw unknownComfy(
-      "Restore the original graph, inputs and address to recover the recorded job.",
-    );
   const client = comfyClient(plan.address);
   const attempt =
-    openAttempt ??
-    manifest.attempts.findLast(
-      ({ state, inputHash: hash, address }) =>
-        state === "succeeded" && hash === inputHash && address === plan.address,
-    ) ??
+    recoverableAttempt(manifest.attempts, inputHash, plan.address) ??
     (await submitGeneration(root, work, staging, manifest, active, inputHash, plan, client));
   const outputs = await collectGeneration(root, work, manifest, active, attempt, client);
+  await checkCancellation(work, active.id);
   const candidate = fdPath(staging);
   await mkdir(join(candidate, "frames"), { mode: 0o700 });
-  await client.frames(outputs.save, `shot-${attempt.id}`, plan.output, async (index, png) => {
-    await checkCancellation(work, active.id);
-    await writeNew(join(candidate, generationFrame(index)), png);
-  });
+  await client
+    .frames(outputs.save, `shot-${attempt.id}`, plan.output, async (index, png) => {
+      await checkCancellation(work, active.id);
+      await writeNew(join(candidate, generationFrame(index)), png);
+    })
+    .catch((error: unknown) => {
+      if (error instanceof InvalidComfyOutput) attempt.state = "invalid-output";
+      throw error;
+    });
   await probeCommand(
     [
       "ffmpeg",
@@ -1612,28 +1713,6 @@ async function checkDirectoryEntry(path: string, opened: FileHandle) {
   }
 }
 
-async function fixtureAttempt(
-  root: FileHandle,
-  work: string,
-  manifest: Manifest,
-  active: Run,
-  inputHash: string,
-) {
-  const { costCents } = stages[active.stage];
-  if (!costCents) return;
-  if (generationDisabled(manifest, active.stage)) {
-    const reason = spendBlock(manifest, inputHash, costCents);
-    if (reason) throw new ShotStop("blocked", reason);
-    throw new ShotStop(
-      "blocked",
-      "Meridian is dry-run only. Configure standIn for local generation.",
-    );
-  }
-  const attempt = await dispatch(root, work, manifest, active, inputHash, costCents);
-  fixtureResult(attempt);
-  return attempt;
-}
-
 async function publishStage(
   root: FileHandle,
   outputs: FileHandle,
@@ -1677,9 +1756,6 @@ async function publishStage(
   }
   await checkDirectoryEntry(temp, staging);
   await checkStageInputs(root, manifest, stage, inputHash);
-  const attempt =
-    generation?.attempt ?? (await fixtureAttempt(root, work, manifest, active, inputHash));
-
   const destination = join(work, outputDir(stage, id));
   await staging.sync();
   await rename(temp, destination);
@@ -1687,7 +1763,7 @@ async function publishStage(
   await verifyOutput(candidate, stage, manifest, expected);
   await outputs.sync();
   manifest.verified[stage] = { id, inputHash, outputHash: expected, verifiedAt: now() };
-  if (attempt) attempt.state = "succeeded";
+  if (generation) generation.attempt.state = "succeeded";
   await save(root, manifest);
 }
 
@@ -1797,12 +1873,19 @@ async function completeCached(
   );
 }
 
-async function execute(root: FileHandle, manifest: Manifest, target: Stage, resume: boolean) {
+function checkGenerationTarget(manifest: Manifest, target: Stage) {
+  if (!generationDisabled(manifest, target)) return;
   if (target === "finish" && manifest.standIn)
     throw new ShotStop(
       "blocked",
       "Stand-in frames cannot be used to finish a generation. Target generation instead.",
     );
+  const detail = manifest.meridian ? "Meridian is dry-run only. " : "";
+  throw new ShotStop("blocked", `${detail}Configure standIn for local generation.`);
+}
+
+async function execute(root: FileHandle, manifest: Manifest, target: Stage, resume: boolean) {
+  checkGenerationTarget(manifest, target);
   const dir = fdPath(root);
   const plan = await inspect(dir, manifest);
   const queue = ordered(target).filter((stage) => plan.stages[stage].state !== "verified");

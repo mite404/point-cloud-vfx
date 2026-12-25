@@ -46,6 +46,9 @@ const savedImage = z.object({
 const saveOutput = z.object({ images: z.tuple([savedImage]) });
 const savedFrames = z.object({ images: z.array(savedImage) });
 
+/** A completed prompt returned output that cannot match the approved result. */
+export class InvalidComfyOutput extends Error {}
+
 export type NodeSchemas = z.infer<typeof objectInfo>;
 export type Graph = Record<
   string,
@@ -190,7 +193,7 @@ async function readPng(response: Response, width: number, height: number, limit:
       if (done) break;
       size += value.length;
       if (size > limit) {
-        throw new Error(`ComfyUI /view exceeds the ${limit}-byte limit.`);
+        throw new InvalidComfyOutput(`ComfyUI /view exceeds the ${limit}-byte limit.`);
       }
       chunks.push(value);
     }
@@ -205,7 +208,7 @@ async function readPng(response: Response, width: number, height: number, limit:
     png.readUInt32BE(16) !== width ||
     png.readUInt32BE(20) !== height
   ) {
-    throw new Error(`ComfyUI /view must be a ${width} × ${height} PNG.`);
+    throw new InvalidComfyOutput(`ComfyUI /view must be a ${width} × ${height} PNG.`);
   }
   return png;
 }
@@ -356,12 +359,17 @@ export function comfyClient(address: string) {
       size: { width: number; height: number; frameCount: number },
       write: (index: number, png: Uint8Array) => Promise<void>,
     ) {
-      const { images } = savedFrames.parse(output);
+      const parsed = savedFrames.safeParse(output);
+      if (!parsed.success)
+        throw new InvalidComfyOutput("ComfyUI history has invalid frame metadata.");
+      const { images } = parsed.data;
       if (images.length !== size.frameCount)
-        throw new Error("ComfyUI frame count differs from the approved count.");
+        throw new InvalidComfyOutput("ComfyUI frame count differs from the approved count.");
       for (const [index, image] of images.entries()) {
         if (image.filename !== `${prefix}_${String(index + 1).padStart(5, "0")}_.png`)
-          throw new Error("ComfyUI frame order or filename does not match the approved job.");
+          throw new InvalidComfyOutput(
+            "ComfyUI frame order or filename does not match the approved job.",
+          );
       }
       for (const [index, image] of images.entries()) {
         const response = await request(`/view?${new URLSearchParams(image)}`);
