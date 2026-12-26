@@ -9,8 +9,12 @@ const stageByCase: Record<string, "generation" | "finishing"> = {
   "generation only": "generation",
   "finishing only": "finishing",
 };
-// "selected generation" leaves finishing eligible, but --stage=generation must not probe for it.
-const unprobed = new Set(["generation and finishing", "selected generation"]);
+// These leave the other stage eligible, but selecting one with --stage must not probe for it.
+const selectedByCase: Record<string, "generation" | "finishing"> = {
+  "selected generation": "generation",
+  "unlinked finishing socket": "finishing",
+};
+const unprobed = new Set(["generation and finishing", ...Object.keys(selectedByCase)]);
 const skippedRoundtrip = {
   id: "roundtrip",
   status: "blocked",
@@ -79,6 +83,7 @@ test.each([
   "upscale model",
   "missing lanczos",
   "missing batch node",
+  "unlinked finishing socket",
   "none",
   "generation and finishing",
   "selected generation",
@@ -278,6 +283,8 @@ function breakConnection(nodes: typeof generationNodes, blocked: string) {
   const upscale = nodes.ImageUpscaleWithModel!.input.required;
   if (blocked === "finishing connection") delete upscale.image;
   if (blocked === "incompatible connection") upscale.image = ["LATENT"];
+  if (blocked === "unlinked finishing socket")
+    nodes.ImageScale!.input.required.mask_image = ["IMAGE"];
   if (blocked === "generation connection")
     delete nodes.MeridianFrozenPrompt!.input.required.conditioning;
 }
@@ -297,7 +304,8 @@ async function runFixture(cwd: string, blocked: string, url: string): Promise<un
   const env = await assetFixture(cwd, blocked);
   const args = ["--json"];
   if (stage) args.push(`--stage=${stage}`);
-  if (blocked === "selected generation") args.push("--stage=generation");
+  const selected = selectedByCase[blocked];
+  if (selected) args.push(`--stage=${selected}`);
   if (blocked === "missing embedding") args.push("--frames=243");
   const subprocess = Bun.spawn([process.execPath, join(cwd, "scripts/preflight.ts"), ...args], {
     cwd,
@@ -324,6 +332,7 @@ function expectBlocker(report: unknown, blocked: string) {
     "upscale model": ["finishing", "finishingNodes"],
     "missing lanczos": ["finishing", "finishingNodes", "lanczos"],
     "missing batch node": ["finishing", "finishingNodes", "ImageBatch"],
+    "unlinked finishing socket": ["finishing", "finishingNodes", "ImageScale.mask_image"],
     "missing embedding": ["generation", "meridianAssets", "fixed_embed_243.pt"],
     "missing Pi3X": ["reconstruction", "pi3xCheckpoint", "pi3x.safetensors"],
     "missing SAM3": ["reconstruction", "sam3Checkpoint", "sam3.pt"],
