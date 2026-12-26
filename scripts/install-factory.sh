@@ -2,7 +2,7 @@
 # Rebuilds the Git-ignored software factory plugin from its pinned source. Settings stay in factory/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-revision="347a4c3d6cae882d413507d20ff4f1fb6062a75f"
+revision="847ee85a13f81be96f9ff351d3b4cb99b28f5164"
 source="${FACTORY_SOURCE:-$HOME/software-factory}"
 [ -d "$source/.git" ] || git clone --quiet https://github.com/mite404/software-factory-test "$source"
 git -C "$source" fetch --quiet origin
