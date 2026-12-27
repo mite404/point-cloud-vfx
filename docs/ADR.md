@@ -181,4 +181,15 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
   sandbox, so the owner starts it by hand.
 - Status: Implemented. Take A solved on the M4 Pro with real weights on 2026-12-27.
 
+## Run Pi3X on MLX in the Mac solve
+
+- Decision: `mac.py` runs Pi3X in half precision on MLX through a pinned fastforks commit. Vista4D
+  still prepares frames, fits focal lengths and saves files.
+- Why: On Take A it peaked at 8.4 GiB against 19 GiB for PyTorch, and took 219 s against 681 s.
+  PyTorch with its built-in attention matched the speed (224 s) but still peaked at 18.7 GiB.
+- Consequence: The Mac solve depends on an alpha project and reads one of its private attributes, so
+  the commit stays pinned. Depth differs from the PyTorch solve by a median 0.1%.
+- Status: Implemented. Two full Take A runs on 2026-12-27 gave identical files and passed the solve
+  validator.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0

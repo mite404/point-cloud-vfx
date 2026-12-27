@@ -759,9 +759,8 @@ test(
           python,
           "-B",
           "-c",
-          `import runpy, sys, types
+          `import runpy, sys
 from pathlib import Path
-sys.modules["torch"] = types.ModuleType("torch")  # The receipt needs no model.
 mac = runpy.run_path(sys.argv[1])
 root, model, plate, out = map(Path, sys.argv[2:])
 size = {"num_frames": 3, "width": 72, "height": 48}

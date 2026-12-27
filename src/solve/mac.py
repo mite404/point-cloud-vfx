@@ -2,6 +2,7 @@
 # requires-python = "==3.12.*"
 # dependencies = [
 #     "einops",
+#     "fastforks-core[mlx]",
 #     "huggingface-hub",
 #     "imageio[ffmpeg]",
 #     "matplotlib",
@@ -16,8 +17,11 @@
 #     "torchvision",
 #     "tqdm",
 # ]
+# [tool.uv.sources.fastforks-core]
+# git = "https://github.com/kleinicke/fastforks"
+# rev = "6fc6a3153ee090f9f9f8e33bac255143da2d2b87"
 # ///
-"""Runs the pinned Vista4D Pi3X solve on Apple silicon, without editing its checkout.
+"""Runs the pinned Vista4D solve on Apple silicon, with Pi3X on Apple's MLX.
 
 uv run src/solve/mac.py <vista4d checkout> <Pi3X folder> <plate.mov> <new output folder>
 """
@@ -26,70 +30,18 @@ import hashlib
 import importlib.util
 import json
 import os
+import platform
 import runpy
 import subprocess
 import sys
 import types
 from pathlib import Path
 
-# PyTorch reads the fallback setting once, while it loads. The camera head's SVD needs it.
-os.environ.update(HF_HUB_OFFLINE="1", PYTORCH_ENABLE_MPS_FALLBACK="1")
-import torch  # noqa: E402
+os.environ["HF_HUB_OFFLINE"] = "1"
 
 REVISION = "0aebdee6384af74868c1ce392719bbe619a405ef"  # Matches revision in solve.ts.
 PIXEL_LIMIT = 255000  # Matches pixelLimit in solve.ts.
-SLICE_BYTES = 1 << 28  # Largest attention table held at once. Lower it if macOS starts swapping.
 HEAD_FRAMES = 4  # Frames the full-resolution depth head handles at once.
-
-
-def sliced_attention(q, k, v, attn_mask=None, dropout_p=0.0, limit=SLICE_BYTES):
-    """Exact attention over (batch, heads, tokens, dim), a few queries at a time.
-
-    MPS otherwise allocates every query-key score at once: hundreds of GB for 73 frames.
-    """
-    if attn_mask is not None or dropout_p:
-        raise ValueError("Sliced attention supports neither masks nor dropout")
-    batch, heads, tokens, dim = q.shape
-    row = heads * k.shape[2] * 4  # bytes of float32 scores for one query
-    rows = max(1, limit // row)
-    group = max(1, rows // tokens)  # whole batch items that fit together
-    out = torch.empty((*q.shape[:-1], v.shape[-1]), dtype=v.dtype, device=v.device)
-    for b in range(0, batch, group):
-        keys = k[b : b + group].transpose(-2, -1)
-        values = v[b : b + group]
-        for t in range(0, tokens, rows):
-            scores = (q[b : b + group, :, t : t + rows] * dim**-0.5) @ keys
-            weights = scores.float().softmax(-1).to(v.dtype)
-            out[b : b + group, :, t : t + rows] = weights @ values
-    return out
-
-
-def encoder_forward(self, x, attn_bias=None):
-    """Replaces DINOv2's xFormers fallback, which also builds the full table."""
-    if attn_bias is not None:
-        raise ValueError("Nested tensors are not supported")
-    b, n, c = x.shape
-    qkv = self.qkv(x).reshape(b, n, 3, self.num_heads, c // self.num_heads)
-    x = sliced_attention(*qkv.permute(2, 0, 3, 1, 4).unbind(0))
-    return self.proj_drop(self.proj(x.transpose(1, 2).reshape(b, n, c)))
-
-
-def batched_head(forward):
-    """Runs a convolution head a few frames at a time. Its frames never interact."""
-
-    def run(self, hidden, **kwargs):
-        parts = [forward(self, part, **kwargs) for part in hidden.split(HEAD_FRAMES)]
-        return [torch.cat(outputs) for outputs in zip(*parts, strict=True)]
-
-    return run
-
-
-def without_priors(model):
-    """Drops the depth, ray and pose inputs, which add zeros here but need a 9 GB mask."""
-    model.use_multimodal = False
-    for name in ("depth_encoder", "depth_emb", "ray_embed", "pose_inject_blk"):
-        delattr(model, name)
-    return model
 
 
 def load_media_helpers(root):
@@ -106,41 +58,38 @@ def load_media_helpers(root):
     spec.loader.exec_module(module)
 
 
-def adapt(root, device):
-    """Points Vista4D's hardcoded CUDA calls at `device` and bounds its attention memory."""
+def load_pi3x(weights):
+    """Loads Pi3X in MLX, wrapped to take and return the PyTorch tensors Vista4D expects."""
+    import mlx.core as mx
+    import numpy as np
+    import torch
+    from fastforks import multiview
+
+    network = multiview.load(
+        "pi3x", device="mlx", dtype="float16", weights=weights / "model.safetensors"
+    )._runner.mlx
+
+    def run(frames):
+        result = network(mx.array(frames[0].float().numpy()), HEAD_FRAMES)
+        # Mac memory is shared, so NumPy and PyTorch read MLX's buffers without a copy.
+        return {
+            name: torch.from_numpy(np.array(result[name], copy=False))[None]
+            for name in ("local_points", "camera_poses")
+        }
+
+    return run
+
+
+def adapt(root):
+    """Swaps Vista4D's Pi3X for the MLX one. Vista4D still does everything else."""
     os.environ["XFORMERS_DISABLED"] = "1"
     sys.path.insert(0, str(root))
     load_media_helpers(root)
-
-    autocast = torch.amp.autocast
-    torch.amp.autocast = lambda device_type, *args, **kwargs: autocast(
-        device if device_type == "cuda" else device_type, *args, **kwargs
-    )
-    from pi3.models.dinov2.layers import attention as encoder
-    from pi3.models.layers import attention as decoder
-    from pi3.models.layers.conv_head import ConvHead
     from utils.recon_and_seg import recon_pi3
 
-    decoder.scaled_dot_product_attention = sliced_attention
-    encoder.MemEffAttention.forward = encoder_forward
-    ConvHead.forward = batched_head(ConvHead.forward)
-
     run = recon_pi3.run_pi3
-    recon_pi3.init_pi3 = lambda model_id, **_: (
-        without_priors(recon_pi3.Pi3X.from_pretrained(model_id)).to(device).eval()
-    )
-    recon_pi3.run_pi3 = lambda video, **kwargs: run(video, **{**kwargs, "device": device})
-
-
-def check_attention(device):
-    """Stops before a long run if this Mac's sliced attention disagrees with PyTorch on the CPU."""
-    make = torch.Generator().manual_seed(1)
-    q, k, v = (torch.randn(2, 4, 300, 64, generator=make) for _ in range(3))
-    expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-    actual = sliced_attention(q.to(device), k.to(device), v.to(device), limit=1 << 20).cpu()
-    error = (actual - expected).abs().max().item()
-    if not error < 1e-4:
-        raise SystemExit(f"Attention on {device} is wrong by {error}. Update macOS or PyTorch.")
+    recon_pi3.init_pi3 = lambda model_id, **_: load_pi3x(Path(model_id))
+    recon_pi3.run_pi3 = lambda video, **kwargs: run(video, **{**kwargs, "device": "cpu"})
 
 
 def clean_checkout(root):
@@ -199,8 +148,8 @@ def write_receipt(root, model, plate, output):
 
 
 if __name__ == "__main__":
-    if not torch.backends.mps.is_available():
-        raise SystemExit("This solve needs an Apple silicon Mac with macOS 14 or newer.")
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        raise SystemExit("This solve needs an Apple silicon Mac.")
     if len(sys.argv) != 5:
         raise SystemExit(__doc__)
     checkout, weights, movie, destination = (Path(arg).resolve() for arg in sys.argv[1:])
@@ -209,8 +158,7 @@ if __name__ == "__main__":
     if not clean_checkout(checkout):
         raise SystemExit(f"Vista4D must be a clean checkout at {REVISION}.")
     sys.dont_write_bytecode = True
-    check_attention("mps")
-    adapt(checkout, "mps")
+    adapt(checkout)
     sys.argv = command(checkout, weights, movie, destination, plate_size(movie))
     destination.mkdir(parents=True)
     runpy.run_path(sys.argv[0], run_name="__main__")

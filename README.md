@@ -516,9 +516,11 @@ checkout at the revision above, and the approved Pi3X weights in a local folder 
 uv run src/solve/mac.py ~/Vista4D ~/models/Pi3X ~/plate.mov ~/take-a-solve
 ```
 
-The script checks the Mac's attention math first, then runs Vista4D's own solve in slices that keep
-memory bounded. It disables Hugging Face downloads but does not block the network. Copy the finished
-folder back, record both approvals here, and publish it into the shot:
+The script runs Pi3X on MLX, Apple's machine learning library, through a pinned commit of
+[fastforks](https://github.com/kleinicke/fastforks). Vista4D still prepares the frames, fits the
+focal lengths and writes the files. The script disables Hugging Face downloads but does not block
+the network. Copy the finished folder back, record both approvals here, and publish it into the
+shot:
 
 ```sh
 PI3X_SOLVE=take-a-solve bun run shot run shots/take-a solve
@@ -527,14 +529,14 @@ PI3X_SOLVE=take-a-solve bun run shot run shots/take-a solve
 The runner refuses a solve made from a different plate, then applies the same checks as a local
 solve. Mac solves have relative scale only.
 
-On 2026-12-27, Take A's 73 frames took 11 min 21 s on a 24 GB M4 Pro with the real weights. Memory
-peaked at 19 GB and macOS swapped, so close other apps first. An earlier run with 1 GiB attention
-slices reached 21 GB and did not finish, so the script now uses 256 MiB slices. If the Mac still
-swaps heavily, lower `SLICE_BYTES` in `src/solve/mac.py`.
+On 2026-12-27, Take A's 73 frames took 3 min 39 s on a 24 GB M4 Pro with the real weights. Memory
+peaked at 8.4 GiB and swap did not grow. The earlier PyTorch version took 11 min 21 s and peaked at
+19 GiB. Depth differs between the two by a median 0.1%, and by more than 1% on 0.5% of the sampled
+pixels.
 
-That solve holds still. Hall points placed from frame 0 land within a median 0.4% of the depth in
-frame 72, and the solved push-in enlarges the far windows by 3.1%, against 2.9% measured on the
-plate.
+The PyTorch solve holds still. Hall points placed from frame 0 land within a median 0.4% of the
+depth in frame 72, and the solved push-in enlarges the far windows by 3.1%, against 2.9% measured on
+the plate.
 
 To repeat the local acceptance check with the checksum-pinned Mixkit master, run:
 
