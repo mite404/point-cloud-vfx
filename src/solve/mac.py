@@ -38,7 +38,7 @@ import torch  # noqa: E402
 
 REVISION = "0aebdee6384af74868c1ce392719bbe619a405ef"  # Matches revision in solve.ts.
 PIXEL_LIMIT = 255000  # Matches pixelLimit in solve.ts.
-SLICE_BYTES = 1 << 30  # Largest attention table held at once. Lower it if macOS starts swapping.
+SLICE_BYTES = 1 << 28  # Largest attention table held at once. Lower it if macOS starts swapping.
 HEAD_FRAMES = 4  # Frames the full-resolution depth head handles at once.
 
 

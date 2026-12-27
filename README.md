@@ -525,8 +525,16 @@ PI3X_SOLVE=take-a-solve bun run shot run shots/take-a solve
 ```
 
 The runner refuses a solve made from a different plate, then applies the same checks as a local
-solve. Mac solves have relative scale only. The model matched the original on a CPU with small
-random weights. It has not yet run on a Mac or with real weights.
+solve. Mac solves have relative scale only.
+
+On 2026-12-27, Take A's 73 frames took 11 min 21 s on a 24 GB M4 Pro with the real weights. Memory
+peaked at 19 GB and macOS swapped, so close other apps first. An earlier run with 1 GiB attention
+slices reached 21 GB and did not finish, so the script now uses 256 MiB slices. If the Mac still
+swaps heavily, lower `SLICE_BYTES` in `src/solve/mac.py`.
+
+That solve holds still. Hall points placed from frame 0 land within a median 0.4% of the depth in
+frame 72, and the solved push-in enlarges the far windows by 3.1%, against 2.9% measured on the
+plate.
 
 To repeat the local acceptance check with the checksum-pinned Mixkit master, run:
 
@@ -536,8 +544,7 @@ TEST_SOLVE_TAKE_A=shots/source/mixkit-43213.mp4 bun test src/solve/solve.test.ts
 
 On 2026-12-24, the checksum-pinned Take A passed with 73 frames at 1920 × 1080 and 24 fps, with
 zero crop and unit scale in the plate-to-solve pixel transform. The stand-in test checks the
-media and artifact handling without CUDA or model weights. A GPU run is still needed to validate
-Pi3X's depth and camera quality.
+media and artifact handling without CUDA or model weights.
 
 ## Correct subject and sky masks without repeating the solve
 
