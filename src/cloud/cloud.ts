@@ -58,7 +58,8 @@ export async function runCloud(
       destination,
       JSON.stringify(settings),
     ],
-    300_000,
+    // Real depth took over 5 minutes for 73 frames at 0.02 spacing.
+    1_800_000,
   );
   const error = new TextDecoder().decode(output).trim();
   if (error) throw new Error(`Cloud: ${error}`);
