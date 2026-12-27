@@ -62,7 +62,9 @@ import { pairFiles, pairLength, pairPlan, writePair } from "../render/pair.ts";
 import { runCoverage } from "../scene/coverage.ts";
 import { runScene, sceneCacheFiles, sceneOptions } from "../scene/scene.ts";
 import {
+  copyMacSolve,
   hashCheckpoint,
+  macSolve,
   runSam3,
   runSolve,
   sam3Preflight,
@@ -1556,7 +1558,21 @@ async function writeConformOutput(
   return expected;
 }
 
-async function approvedSolveRuntime(requested?: string) {
+async function approvedSolve(options: Manifest["solve"]) {
+  const mac = await macSolve(options?.metersPerUnit);
+  if (mac?.reasons) throw new ShotStop("blocked", mac.reasons.join(" "));
+  const solver = mac ?? (await approvedSolveRuntime());
+  const requested = options?.checkpointSha256;
+  if (requested && requested !== solver.receipt.checkpointSha256) {
+    throw new ShotStop(
+      "blocked",
+      "Pi3X checkpoint SHA-256 does not match shot.solve.checkpointSha256.",
+    );
+  }
+  return solver;
+}
+
+async function approvedSolveRuntime() {
   const { runtime, report } = await solvePreflight();
   if (!runtime) {
     const reasons = report.checks.flatMap((check) =>
@@ -1564,14 +1580,29 @@ async function approvedSolveRuntime(requested?: string) {
     );
     throw new ShotStop("blocked", reasons.join(" "));
   }
-  const checkpointSha256 = await hashCheckpoint(runtime);
-  if (requested && requested !== checkpointSha256) {
-    throw new ShotStop(
-      "blocked",
-      "Pi3X checkpoint SHA-256 does not match shot.solve.checkpointSha256.",
-    );
+  return { runtime, receipt: { checkpointSha256: await hashCheckpoint(runtime) } };
+}
+
+async function produceSolve(
+  solver: Awaited<ReturnType<typeof approvedSolve>>,
+  root: FileHandle,
+  plate: FileHandle,
+  staging: FileHandle,
+  shape: Awaited<ReturnType<typeof solvePlate>>,
+  scale?: number,
+) {
+  if ("folder" in solver) {
+    if (solver.receipt.plateSha256 !== (await fileHash(plate))) {
+      throw new ShotStop("blocked", "The Mac solve used a different prepared plate.");
+    }
+    await copyMacSolve(solver.folder, fdPath(staging), shape.count);
+    return "mps";
   }
-  return { runtime, checkpointSha256 };
+  await runSolve(solver.runtime, root, plate, staging, shape, scale);
+  if (solver.receipt.checkpointSha256 !== (await hashCheckpoint(solver.runtime))) {
+    throw new Error("Pi3X checkpoint SHA-256 changed during the solve.");
+  }
+  return "cuda";
 }
 
 async function writeSolveOutput(
@@ -1580,9 +1611,8 @@ async function writeSolveOutput(
   manifest: Manifest,
   files: string[],
 ) {
-  const { runtime, checkpointSha256 } = await approvedSolveRuntime(
-    manifest.solve?.checkpointSha256,
-  );
+  const solver = await approvedSolve(manifest.solve);
+  const { checkpointSha256 } = solver.receipt;
   const prepared = manifest.verified.prepare;
   if (!prepared || !(await verifiedFile(fdPath(root), "prepare", manifest))) {
     throw new ShotStop(
@@ -1598,12 +1628,9 @@ async function writeSolveOutput(
   const destination = fdPath(staging, process.pid);
   const shape = await solvePlate(input, await map.readFile("utf8"));
   const scale = manifest.solve?.metersPerUnit;
-  await runSolve(runtime, root, plate, staging, shape, scale);
-  if (checkpointSha256 !== (await hashCheckpoint(runtime))) {
-    throw new Error("Pi3X checkpoint SHA-256 changed during the solve.");
-  }
+  const device = await produceSolve(solver, root, plate, staging, shape, scale);
   const hashes = await artifactHashes(fdPath(staging), files.slice(1), true);
-  const record = await solveRecord(input, destination, shape, checkpointSha256, scale);
+  const record = await solveRecord(input, destination, shape, checkpointSha256, device, scale);
   if (!hashes) throw new Error("Solve did not produce all expected artifacts.");
   const bytes = `${JSON.stringify(record, null, 2)}\n`;
   await writeNew(join(fdPath(staging), artifact), bytes);

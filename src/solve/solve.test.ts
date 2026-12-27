@@ -746,6 +746,65 @@ test(
   30_000,
 );
 
+test(
+  "a Mac solve is accepted without a local runtime, but only for this plate and once approved",
+  () =>
+    fixture(async (dir, env) => {
+      const prepared = await shot(dir, env, "run", "prepare");
+      const plate = join(dir, dirname(prepared.stages.prepare.output), "plate.mov");
+      const folder = join(dir, "mac");
+      await mkdir(folder);
+      const make = Bun.spawnSync(
+        [
+          python,
+          "-B",
+          "-c",
+          `import runpy, sys, types
+from pathlib import Path
+sys.modules["torch"] = types.ModuleType("torch")  # The receipt needs no model.
+mac = runpy.run_path(sys.argv[1])
+root, model, plate, out = map(Path, sys.argv[2:])
+size = {"num_frames": 3, "width": 72, "height": 48}
+sys.argv = mac["command"](root, model, plate, out, size)
+runpy.run_path(sys.argv[0], run_name="__main__")
+mac["write_receipt"](root, model, plate, out)
+`,
+          join(import.meta.dir, "mac.py"),
+          env.VISTA4D_ROOT!,
+          dirname(env.PI3X_CHECKPOINT!),
+          plate,
+          folder,
+        ],
+        { env: { ...process.env, ...env } },
+      );
+      expect(make.stderr.toString()).toBe("");
+      const mac = { PATH: env.PATH!, PI3X_SOLVE: folder, VISTA4D_ROOT: "", PI3X_CHECKPOINT: "" };
+      const refused = async (reason: RegExp) => {
+        const [code, , error] = await start(dir, mac, "resume").result;
+        expect(code).not.toBe(0);
+        expect(error).toMatch(reason);
+      };
+      await refused(/No Vista4D approval.*No Pi3X approval/);
+      await approve(dir);
+      const receipt = join(folder, "mac-solve.json");
+      const original = await Bun.file(receipt).json();
+      await Bun.write(receipt, JSON.stringify({ ...original, plateSha256: "0".repeat(64) }));
+      await refused(/different prepared plate/);
+      await Bun.write(receipt, JSON.stringify(original));
+      const { stages } = await shot(dir, mac, "resume");
+      expect(stages.solve.state).toBe("verified");
+      const record = await Bun.file(join(dir, stages.solve.output)).json();
+      expect(record.settings).toMatchObject({
+        device: "mps",
+        checkpointSha256: Bun.spawnSync(["sha256sum", env.PI3X_CHECKPOINT!])
+          .stdout.toString()
+          .split(" ")[0],
+      });
+      expect(await Bun.file(join(env.VISTA4D_ROOT!, "probe.log")).exists()).toBe(false);
+    }),
+  30_000,
+);
+
 async function waitForSolver(dir: string) {
   for (let i = 0; i < 200; i++) {
     for (const candidate of await rejected(dir).catch(() => [])) {

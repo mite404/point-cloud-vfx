@@ -506,6 +506,28 @@ does not set the scale. Failed jobs keep their log and rejected outputs under `.
 leave the last verified solve intact. If the runner dies, the solver stops and holds the shot lock
 until it exits. Use `bun run shot resume shots/take-a` to retry once the lock is released.
 
+### Solve on an Apple silicon Mac
+
+The shot runner needs Linux, so the Mac runs only this one step. Copy the prepared `plate.mov` from
+the folder named by `stages.prepare.output` to the Mac. The Mac also needs `uv`, a clean Vista4D
+checkout at the revision above, and the approved Pi3X weights in a local folder ending in `Pi3X`.
+
+```sh
+uv run src/solve/mac.py ~/Vista4D ~/models/Pi3X ~/plate.mov ~/take-a-solve
+```
+
+The script checks the Mac's attention math first, then runs Vista4D's own solve in slices that keep
+memory bounded. It disables Hugging Face downloads but does not block the network. Copy the finished
+folder back, record both approvals here, and publish it into the shot:
+
+```sh
+PI3X_SOLVE=take-a-solve bun run shot run shots/take-a solve
+```
+
+The runner refuses a solve made from a different plate, then applies the same checks as a local
+solve. Mac solves have relative scale only. The model matched the original on a CPU with small
+random weights. It has not yet run on a Mac or with real weights.
+
 To repeat the local acceptance check with the checksum-pinned Mixkit master, run:
 
 ```sh

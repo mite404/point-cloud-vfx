@@ -1,5 +1,14 @@
 import { constants } from "node:fs";
-import { access, open, realpath, stat, type FileHandle } from "node:fs/promises";
+import {
+  access,
+  copyFile,
+  mkdir,
+  open,
+  readFile,
+  realpath,
+  stat,
+  type FileHandle,
+} from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { permissions } from "../preflight/permissions.ts";
@@ -40,6 +49,14 @@ const frameMap = z.object({
   fps: z.literal(24),
   picture: size,
   frames: z.array(z.object({ outputIndex: z.int().nonnegative() })).nonempty(),
+});
+
+const macReceiptFile = "mac-solve.json";
+const macReceipt = z.strictObject({
+  vistaRevision: z.literal(revision),
+  pixelLimit: z.literal(pixelLimit),
+  checkpointSha256: z.hash("sha256", { enc: "hex" }),
+  plateSha256: z.hash("sha256", { enc: "hex" }),
 });
 
 /** Optional measured scale and requested model content identity for a shot. */
@@ -143,6 +160,31 @@ export async function hashCheckpoint(runtime: Runtime) {
   await using file = await open(runtime.checkpoint, "r");
   for await (const bytes of file.createReadStream({ autoClose: false })) hash.update(bytes);
   return hash.digest("hex");
+}
+
+/** Reads the finished Mac solve named by PI3X_SOLVE, or a reason to refuse it. */
+export async function macSolve(metersPerUnit?: number) {
+  const folder = envPath("PI3X_SOLVE");
+  if (!folder) return undefined;
+  const { vistaApproval, pi3xApproval } = await permissions();
+  const reasons: string[] = [vistaApproval, pi3xApproval].filter((reason) => reason !== true);
+  if (metersPerUnit !== undefined)
+    reasons.push("A Mac solve has relative scale. Remove solve.metersPerUnit from shot.json.");
+  if (reasons.length) return { reasons };
+  try {
+    const bytes = await readFile(join(folder, macReceiptFile), "utf8");
+    return { folder, receipt: macReceipt.parse(JSON.parse(bytes)) };
+  } catch {
+    return { reasons: [`No finished Mac solve at ${folder}. ${macReceiptFile} is unusable.`] };
+  }
+}
+
+/** Copies a Mac solve's raw files into staging, with its receipt as the log. @throws If one is missing. */
+export async function copyMacSolve(folder: string, staging: string, count: number) {
+  await mkdir(join(staging, "depths"));
+  await copyFile(join(folder, macReceiptFile), join(staging, "solve.log"), constants.COPYFILE_EXCL);
+  for (const name of solveFiles(count))
+    await copyFile(join(folder, name), join(staging, name), constants.COPYFILE_EXCL);
 }
 
 /** Checks the approvals and offline runtime needed to generate missing mattes. */
@@ -312,6 +354,7 @@ export async function solveRecord(
   candidate: string,
   { width, height, count }: Awaited<ReturnType<typeof solvePlate>>,
   checkpointSha256: string,
+  device: "cuda" | "mps",
   metersPerUnit?: number,
 ) {
   const parsed = geometryReport.safeParse(
@@ -333,7 +376,7 @@ export async function solveRecord(
     ...geometry,
     version: 2,
     vistaRevision: revision,
-    settings: { model: "Pi3X", checkpointSha256, pixelLimit, segKeywords: [] },
+    settings: { model: "Pi3X", device, checkpointSha256, pixelLimit, segKeywords: [] },
     frameCount: count,
     fps: 24,
     plate: { width, height },

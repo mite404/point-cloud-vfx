@@ -173,4 +173,12 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
   approval of external frames. A grade edit only replaces finish output.
 - Status: Preview only. No local route can mark an export finished.
 
+## Accept a depth solve made on the owner's Mac
+
+- Decision: Run the pinned Vista4D solve on a Mac through `mac.py`, then import its raw files.
+- Why: The owner has a 24 GB M4 Pro and no CUDA device, and the shot runner needs Linux.
+- Consequence: A receipt binds the import to one plate and checkpoint. The Mac run has no network
+  sandbox, so the owner starts it by hand.
+- Status: Implemented. Not yet run on a Mac or with real weights.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0
