@@ -99,7 +99,7 @@ test.each([
           : { status: "unpriced" },
         outputs: { png: `${args.outputPrefix}/frames`, mp4: `${args.outputPrefix}/movie` },
       });
-      expect(await readdir(output)).toEqual(["graph.json", "recipe.json"]);
+      expect((await readdir(output)).sort()).toEqual(["graph.json", "recipe.json"]);
     });
   },
 );
@@ -377,7 +377,7 @@ test("dry runs publish both files together without clobbering another output", a
     await rm(output, { recursive: true });
     const retry = Bun.spawnSync([processExec, "src/comfy/meridian.ts", path, output], options);
     expect(retry.exitCode, retry.stderr.toString()).toBe(0);
-    expect(await readdir(output)).toEqual(["graph.json", "recipe.json"]);
+    expect((await readdir(output)).sort()).toEqual(["graph.json", "recipe.json"]);
   });
 });
 
@@ -406,7 +406,7 @@ test("a dry run writes only inside its own shot", async () => {
       expect(await readdir(other)).toEqual(["shot.json"]);
     }
     expect(dryRun(path, join(take, "dry-run")).exitCode).toBe(0);
-    expect(await readdir(join(take, "dry-run"))).toEqual(["graph.json", "recipe.json"]);
+    expect((await readdir(join(take, "dry-run"))).sort()).toEqual(["graph.json", "recipe.json"]);
   });
 });
 
