@@ -123,7 +123,9 @@ def measure(plate, work, density, spacing):
             str(work / "solve"),
             str(work / "masks"),
             str(out),
-            json.dumps(dict(density=density, pointSpacing=spacing, subjectMarginPixels=3)),
+            json.dumps(
+                dict(density=density, pointSpacing=spacing, subjectMarginPixels=3, cleanEdges=False)
+            ),
         ],
         text=True,
     )

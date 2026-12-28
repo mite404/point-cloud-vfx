@@ -587,18 +587,29 @@ works offline without model weights. Changing an artist matte rebuilds masks and
 reusing the solve. Changing `cloud` settings rebuilds the cloud without changing its inputs.
 
 Set `"cloud": { "density": "preview", "pointSpacing": 0.04, "subjectMarginPixels": 3 }` in
-`shot.json` for a smaller cloud. The default `full` mode keeps every usable subject pixel and
-merges the set at 0.01 solve units. Preview defaults to 0.04 solve units and also samples subject
-points at that spacing within each frame. Both modes keep the first point in each set voxel, even
-outside the first camera's view. Spacing is the width of a voxel, not a minimum distance between
-neighbouring points. A square margin around the subject mask excludes a further three solve pixels
+`shot.json` for a smaller cloud. The default `full` mode does not thin the subject, and it merges
+the set at 0.01 solve units. Preview defaults to 0.04 solve units and also samples subject points at
+that spacing within each frame. Both modes keep the first point in each set voxel, even outside the
+first camera's view. Spacing is the width of a voxel, not a minimum distance between neighbouring
+points. A square margin around the subject mask excludes a further three solve pixels
 from the set by default. Set `subjectMarginPixels` to 0 through 256 to adjust it.
 
-The cloud drops sky and non-positive or non-finite depth. It also drops both pixels at a depth
-jump greater than 5% of the nearer depth between two usable horizontal or vertical neighbours.
-This local rule rejects steep edges but does not recover missing depth. It samples the nearest
-prepared plate pixel to each transformed solve pixel centre. The projection follows
-[Vista4D](https://github.com/Eyeline-Labs/Vista4D)'s Apache-2.0 unprojection in
+The cloud drops sky and non-positive or non-finite depth. The solve blurs depth across an outline,
+so points there would float between the two surfaces. The cloud cleans outlines by default. An
+outline is a depth jump greater than 5% of the nearer depth between two usable neighbours:
+
+- In the set, it moves nearby points onto the near or far surface. It takes their colour from
+  further inside the near surface, and drops the few that match neither.
+- In the subject, it trims one pixel from the matte, then rim pixels that match the colour of a
+  distant wall, then loose specks. It moves stray points inside the body to the nearest body depth.
+  This also fills pixels whose depth is missing.
+
+The pixel sizes were tuned on Take A at 1920 × 1080 and shrink with a smaller solve. Set
+`"cleanEdges": false` under `cloud` if the cleanup removes a small prop or part of a performer. The
+cloud then only drops both pixels at each jump, and every point keeps its own plate colour.
+
+The cloud samples the nearest prepared plate pixel to each transformed solve pixel centre. The
+projection follows [Vista4D](https://github.com/Eyeline-Labs/Vista4D)'s Apache-2.0 unprojection in
 `utils/point_cloud/point_cloud.py` at `0aebdee6384af74868c1ce392719bbe619a405ef`. It treats depth
 as camera Z.
 
@@ -619,7 +630,8 @@ including frames with no subject. Each uncompressed NumPy v1.0 array is row-majo
 
 Run `uv run --locked --offline python -B -m scripts.measure_cloud` after fetching Take A. The
 script checks the master hash, conforms 73 frames at 24 fps with a 1280 × 720 centre crop, and
-supplies made-up cameras, depth and masks. **This is not a reconstruction.** It checks every
+supplies made-up cameras, depth and masks. It turns `cleanEdges` off so that every point keeps its
+own plate colour. **This is not a reconstruction.** It checks every
 saved RGB triple against the prepared plate at the point's recorded source pixel.
 
 One run per density on 2026-12-24 in the orb's 3 GiB memory cgroup:
@@ -658,7 +670,7 @@ Select `Set` or `Subject` and open the **Cloud Points** modifier:
   in renders. Choose **Preview** or **Full** to override it on that object. **Full** uses the
   verified cloud as built. Rerun `cloud` at full density if it was built in preview mode.
 - **Edge Filter** on `Subject` hides the one-pixel rim of the subject matte. It leaves the source
-  mesh and static set unchanged.
+  mesh and static set unchanged. With `cleanEdges` on, the cloud has already dropped most of it.
 - **Mirror Enabled** adds reflected points and leaves the originals in place. It starts off on
   both objects. Turn it on for `Set`, `Subject`, or both to choose what reflects.
 - **Mirror Reveal Distance** limits the reflection to points within that distance of the plane,

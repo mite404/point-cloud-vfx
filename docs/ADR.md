@@ -192,6 +192,16 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Status: Implemented. Two full Take A runs on 2026-12-27 gave identical files and passed the solve
   validator.
 
+## Rebuild outlines when building the cloud
+
+- Decision: The cloud stage moves blurred outline points onto one surface and trims the matte with
+  fixed rules, on by default. `cleanEdges: false` restores the old rule of dropping both pixels.
+- Why: Real depth ramps over 3 to 6 pixels at an outline, which left ragged pillars and a bright
+  rim. The owner compared both on Take A and chose the clean version.
+- Consequence: An outline point can differ from its source pixel in depth and colour. The pixel
+  sizes come from one shot, and the cleanup can remove a prop smaller than 60 pixels.
+- Status: Implemented. Only Take A has real depth to judge it on.
+
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0
 
 ## Route the Files pane LSP by language

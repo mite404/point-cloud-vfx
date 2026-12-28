@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 test.each([
   ["geometry", "saved clouds match a moving camera and retain the right subject pixels"],
+  ["edges", "blurred outlines snap to a surface and two performers keep their own depth"],
   ["report", "the cloud worker leaves an existing report target untouched"],
   ["subject", "a renamed subject directory cannot redirect later point files"],
 ])(

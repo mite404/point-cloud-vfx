@@ -244,10 +244,11 @@ def verify(root, out, scenes, spacing, density):
 
 
 def settings(density):
-    return dict(density=density, pointSpacing=0.173, subjectMarginPixels=MARGIN)
+    # These checks compare every point with its own plate pixel, which edge cleanup may move.
+    return dict(density=density, pointSpacing=0.173, subjectMarginPixels=MARGIN, cleanEdges=False)
 
 
-def run_worker(root, out, density):
+def run_worker(root, out, density, **changes):
     return subprocess.check_output(
         [
             sys.executable,
@@ -258,7 +259,7 @@ def run_worker(root, out, density):
             str(root / "solve"),
             str(root / "masks"),
             str(out),
-            json.dumps(settings(density)),
+            json.dumps({**settings(density), **changes}),
         ],
         text=True,
     )
@@ -271,6 +272,74 @@ def check_geometry(root, scenes):
         result = run_worker(root, out, density)
         assert not result.strip(), result
         verify(root, out, scenes, settings(density)["pointSpacing"], density)
+
+
+WALL, PILLAR, NEAR, FAR = (
+    (12, (90, 110, 150)),
+    (6, (200, 180, 150)),
+    (5, (40, 30, 30)),
+    (9, (30, 60, 40)),
+)
+
+
+def blurred_scene(performers):
+    """A pillar and two performers before a wall, with the blur a real solve leaves at outlines."""
+    depth = np.full((H, W), WALL[0], np.float32)
+    picture = np.full((H, W, 3), WALL[1], np.uint8)
+    subject = np.zeros((H, W), bool)
+    depth[:, 100:200], picture[:, 100:200] = PILLAR
+    if performers:
+        for left, (z, colour) in ((400, NEAR), (700, FAR)):
+            box = np.s_[150:400, left : left + 60]
+            depth[box], picture[box] = z, colour
+            # The matte holds some wall on every side but the right, where it stops short.
+            subject[146:404, left - 4 : left + 57] = True
+    depth, picture = cv2.blur(depth, (5, 5)), cv2.blur(picture, (5, 5))
+    if performers:
+        depth[250:256, 425:431] = WALL[0]  # The wall's depth showing through a performer.
+        subject[60:65, 560:565] = True
+    return depth, None, None, np.zeros((H, W), bool), subject, picture
+
+
+def check_edges(root):
+    still = [(0, np.zeros(3))] * 2
+    lens = (900, 900, 960, 270)
+    with patch.multiple(
+        sys.modules[__name__], VIEWS=still, W=1920, H=540, PW=1920, PH=540, DX=0, DY=0, K=lens
+    ):
+        # The second frame has no performer.
+        write_inputs(root, [blurred_scene(True), blurred_scene(False)])
+    clouds = {}
+    for clean in (False, True):
+        out = root / str(clean)
+        out.mkdir()
+        changes = dict(cleanEdges=clean, pointSpacing=0.001, subjectMarginPixels=3)
+        result = run_worker(root, out, "full", **changes)
+        assert not result.strip(), result
+        clouds[clean] = [read_cloud(out / name) for name in ("set", "subject/00000")]
+        assert len(read_cloud(out / "subject/00001")[0]) == 0
+
+    def on(cloud, surface):
+        return np.isclose(cloud[0][:, 2], surface[0], rtol=0.01)
+
+    (hall, performers), (raw_hall, _) = clouds[True], clouds[False]
+    assert (on(hall, PILLAR) | on(hall, WALL)).all(), "a point floats between two surfaces"
+    for surface in (PILLAR, WALL):
+        colours = hall[1][on(hall, surface)].astype(int)
+        assert np.abs(colours - surface[1]).max() <= 6, "an outline kept the other surface's colour"
+    width, raw_width = (
+        len(np.unique(cloud[2][on(cloud, PILLAR), 1])) for cloud in (hall, raw_hall)
+    )
+    assert raw_width < width <= 100, ("pillar width", raw_width, width)
+
+    x, y = performers[2][:, 1:].T
+    for surface, left in ((NEAR, 400), (FAR, 700)):
+        mine = (x >= left - 4) & (x < left + 64)
+        assert on(performers, surface)[mine].all(), "a performer left their own depth"
+        assert 54 * 250 <= mine.sum() <= 58 * 254, ("performer area", mine.sum())
+        assert np.abs(performers[1][mine].astype(int) - WALL[1]).max(axis=1).min() > 10
+    assert ((x == 428) & (y == 253)).any(), "the hole in the performer stayed open"
+    assert not ((x > 500) & (x < 650)).any(), "a loose speck survived"
 
 
 def check_report(root):
@@ -319,6 +388,8 @@ if __name__ == "__main__":
         match sys.argv[1]:
             case "geometry":
                 check_geometry(root, scenes)
+            case "edges":
+                check_edges(root / "blurred")
             case "report":
                 check_report(root)
             case "subject":

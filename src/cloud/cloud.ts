@@ -7,15 +7,18 @@ export const cloudOptions = z.strictObject({
   density: z.enum(["preview", "full"]).default("full"),
   pointSpacing: z.number().positive().optional(),
   subjectMarginPixels: z.int().min(0).max(256).default(3),
+  cleanEdges: z.boolean().default(true),
 });
 
 /** Resolves sampling defaults before hashing or running the cloud. */
 export function cloudSettings(options?: z.infer<typeof cloudOptions>) {
-  const { density, pointSpacing, subjectMarginPixels } = options ?? cloudOptions.parse({});
+  const { density, pointSpacing, subjectMarginPixels, cleanEdges } =
+    options ?? cloudOptions.parse({});
   return {
     density,
     pointSpacing: pointSpacing ?? (density === "full" ? 0.01 : 0.04),
     subjectMarginPixels,
+    cleanEdges,
   };
 }
 

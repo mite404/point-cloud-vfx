@@ -9,13 +9,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from src.cloud.edges import EDGE_JUMP, REACH, clean_set, clean_subject, grow, scaled, usable
 from src.conform.plate import decoded_pictures
 from src.masks.masks import mask_at
 from src.solve.validate import cameras, read_depth
 
 FIELDS = {"xyz": "<f4", "rgb": "|u1", "source": "<u4"}
 POINT = np.dtype([(name, dtype, (3,)) for name, dtype in FIELDS.items()])
-EDGE_JUMP = 0.05
 
 
 @contextmanager
@@ -28,18 +28,6 @@ def pinned(path, directory=False):
         yield Path(f"/proc/self/fd/{fd}")
     finally:
         os.close(fd)
-
-
-def usable(depth):
-    valid = np.isfinite(depth) & (depth > 0)
-    edges = np.zeros_like(valid)
-    for a, b in ((np.s_[:, :-1], np.s_[:, 1:]), (np.s_[:-1, :], np.s_[1:, :])):
-        with np.errstate(invalid="ignore"):
-            jump = np.abs(depth[a] - depth[b]) > EDGE_JUMP * np.minimum(depth[a], depth[b])
-        edge = valid[a] & valid[b] & jump
-        edges[a] |= edge
-        edges[b] |= edge
-    return valid & ~edges
 
 
 def unproject(x, y, depth, pose, lens):
@@ -64,12 +52,11 @@ def plate_pixels(transform, width, height, plate_size):
     return u.astype(np.intp), v.astype(np.intp)
 
 
-def points(selected, depth, pose, lens, picture, pixels, index):
+def points(selected, depth, pose, lens, colours, index):
     y, x = np.nonzero(selected)
-    u, v = pixels
     rows = np.empty(len(x), dtype=POINT)
     rows["xyz"] = unproject(x, y, depth[y, x], pose, lens)
-    rows["rgb"] = picture[v[y, x], u[y, x]]
+    rows["rgb"] = colours[y, x]
     rows["source"] = np.column_stack((np.full(len(x), index), x, y))
     if not np.isfinite(rows["xyz"]).all():
         raise ValueError("Point coordinates exceed float32 range")
@@ -111,7 +98,7 @@ def collect(db, plate, solve, masks, out, settings, record):
     width, height = (record["solve"][key] for key in ("width", "height"))
     plate_size = tuple(record["plate"][key] for key in ("width", "height"))
     count = record["frameCount"]
-    pixels = plate_pixels(record["pixelTransform"]["solveToPlate"], width, height, plate_size)
+    u, v = plate_pixels(record["pixelTransform"]["solveToPlate"], width, height, plate_size)
     margin = settings["subjectMarginPixels"]
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2 * margin + 1,) * 2)
     spacing = settings["pointSpacing"]
@@ -143,14 +130,24 @@ def collect(db, plate, solve, masks, out, settings, record):
                 limit = 2 * width * height + 64 * 1024
                 sky = mask_at(sky_file, f"sky/{name}.png", width, height, limit)
                 subject = mask_at(subject_file, f"subject/{name}.png", width, height, limit)
-            valid = usable(depth) & ~sky
-            subject_rows = points(valid & subject, depth, pose, lens, picture, pixels, index)
+            colours = picture[v, u]
+            if settings["cleanEdges"]:
+                set_depth, in_set, set_colours, outline = clean_set(depth, colours)
+                subject_depth, in_subject = clean_subject(depth, set_depth, subject, colours)
+                # Near the performer an outline can snap onto them and leave a ghost in the set.
+                in_set &= ~(outline & grow(subject, 2 * scaled(REACH, depth.shape)))
+            else:
+                subject_depth, set_depth, set_colours = depth, depth, colours
+                in_set = usable(depth)
+                in_subject = in_set & subject
+            subject_rows = points(in_subject & ~sky, subject_depth, pose, lens, colours, index)
             if settings["density"] == "preview":
                 _, subject_rows = first_per_voxel(subject_rows, spacing)
             write_cloud(subject_out / name, len(subject_rows), [subject_rows])
             subjects.append(len(subject_rows))
             excluded = cv2.dilate(subject.astype(np.uint8), kernel) != 0
-            set_rows = points(valid & ~excluded, depth, pose, lens, picture, pixels, index)
+            in_set &= ~sky & ~excluded
+            set_rows = points(in_set, set_depth, pose, lens, set_colours, index)
             keys, rows = first_per_voxel(set_rows, spacing)
             with db:
                 db.executemany(
