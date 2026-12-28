@@ -17,6 +17,80 @@ For reference, see the [source tutorial](docs/claude-point-cloud-mirror.md) and
 [approval]: docs/point-cloud-prd.md#who-controls-the-shot
 [premise]: docs/point-cloud-prd.md#test-the-premise-before-paying-for-a-final-render
 
+## Quick start
+
+The `shot` command takes one clip through the stages below. It needs x64 Linux. On an Apple silicon
+Mac, only [the depth solve](#solve-on-an-apple-silicon-mac) runs.
+
+```text
+ take.mov
+    |
+ prepare     cut and convert the clip to 24 fps
+ solve       recover depth and the camera
+ masks       separate the performer and the sky
+ cloud       build the coloured points
+ scene       open them in Blender: mirror, new camera
+ coverage    show the gaps your camera would see
+    |        you approve the camera
+ guide       render the new view
+    |
+    +-- pair          prepare clips for the Meridian model
+    +-- generation    run a free stand-in, not a real model
+            |
+         repair       fix marked regions from the original
+            |         you choose the frames to keep
+         upscale      enlarge them
+            |
+         finish       export ProRes and H.264 previews
+```
+
+1. Install FFmpeg, then run `.agents/setup`.
+2. Put your clip and this `shot.json` in `shots/my-shot/`. It selects 73 frames, about 3 seconds.
+
+   ```json
+   {
+     "version": 1,
+     "source": "take.mov",
+     "conform": { "startSeconds": 0, "frameCount": 73 }
+   }
+   ```
+
+3. Check the clip, then prepare it.
+
+   ```sh
+   bun run shot run shots/my-shot assess
+   bun run shot run shots/my-shot prepare
+   ```
+
+   `assess` reports risks and does not fail the run. Even the test clip, Take A, gets `reshoot`.
+   Only a detected cut stops you, and then you need a new trim.
+
+4. [Solve the depth](#solve-depth-and-cameras-from-a-prepared-plate). This step needs approved
+   model weights and either a CUDA GPU or a Mac.
+5. Add [masks](#correct-subject-and-sky-masks-without-repeating-the-solve), then build the scene.
+
+   ```sh
+   bun run shot run shots/my-shot scene
+   ```
+
+6. [Move the camera and approve it](#review-a-camera-move), then run `guide`.
+
+| Command                                  | What it does                                 |
+| ---------------------------------------- | -------------------------------------------- |
+| `bun run shot plan <shot> [stage]`       | Show what would run, without running it      |
+| `bun run shot run <shot> [stage]`        | Run up to a stage, reusing finished work     |
+| `bun run shot status <shot>`             | Show progress and where the outputs are      |
+| `bun run shot cancel <shot>`             | Stop at the next safe point                  |
+| `bun run shot resume <shot> [stage]`     | Continue a stopped run                       |
+| `bun run preflight`                      | Check the tools, models and approvals        |
+| `bash scripts/edit-scene.sh <shot>`      | Make the Blender file you edit the camera in |
+| `bun run meridian <shot.json> <new-dir>` | Write a Meridian job without running it      |
+| `bun run vista4d <shot.json> <new-dir>`  | Export a 49-frame Vista4D trial              |
+| `uv run src/solve/mac.py`                | Solve depth on a Mac                         |
+
+`<shot>` is the shot's folder. Without a stage, `plan` and `run` go all the way to `finish`, and
+`resume` keeps the last run's stage.
+
 ## Video references
 
 - [MIRROR](https://www.youtube.com/watch?v=8ufp9DB_oOU) by Masaki Mizuno shows the 3D mirror
