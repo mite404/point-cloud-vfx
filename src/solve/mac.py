@@ -53,6 +53,7 @@ def load_media_helpers(root):
         package.__path__ = []
         sys.modules[package.__name__] = package
     spec = importlib.util.spec_from_file_location(name, root / f"{'/'.join(parts)}.py")
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)

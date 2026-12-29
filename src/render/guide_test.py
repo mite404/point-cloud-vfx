@@ -119,7 +119,9 @@ def check_view_transform(root):
             )
             path = root / f"{transform}.png"
             ba(session, "render.frame", path=str(path), frame=1, samples=8, attach="none")
-            rgb = cv2.imread(str(path))[:, :, ::-1]
+            image = cv2.imread(str(path))
+            assert image is not None
+            rgb = image[:, :, ::-1]
             error = np.abs(rgb[48, [24, 48, 71]].astype(int) - CHART).max(axis=1)
             assert np.all((error <= 2) == matches), f"{transform} chart error: {error}"
         (root / "AgX.blend").replace(root / "camera.blend")
@@ -216,6 +218,7 @@ def check(root):
                 and time.monotonic() < deadline
             ):
                 time.sleep(0.02)
+            assert run.stderr is not None
             assert (cache / "00002.json").is_file(), (
                 run.stderr.read().decode() if run.poll() is not None else "no checkpoints"
             )

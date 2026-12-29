@@ -2,6 +2,7 @@ import json
 import sys
 from os import fstat
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -42,7 +43,7 @@ def save(path, pixels):
 def compose(stage, plate, count, width, height, byte_limit, generation):
     for folder in (*KINDS, "overlays"):
         (stage / folder).mkdir()
-    report = dict(
+    report: dict[str, Any] = dict(
         version=1,
         width=width,
         height=height,

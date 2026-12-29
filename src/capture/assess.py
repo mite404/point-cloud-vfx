@@ -88,6 +88,7 @@ def video_frames(source):
             stdout=subprocess.PIPE,
         ) as decoder,
     ):
+        assert decoder.stdout is not None
         while signature := decoder.stdout.readline():
             width, height = map(int, decoder.stdout.readline().split())
             if signature != b"P6\n" or decoder.stdout.readline() != b"255\n":
@@ -132,8 +133,8 @@ def matched_motion(before, after):
     good = [a for a, b in matches if a.distance < 0.72 * b.distance]
     if len(good) < 4:
         return None
-    start = np.float32([points[m.queryIdx].pt for m in good])
-    stop = np.float32([next_points[m.trainIdx].pt for m in good])
+    start = np.asarray([points[m.queryIdx].pt for m in good], np.float32)
+    stop = np.asarray([next_points[m.trainIdx].pt for m in good], np.float32)
     model, inlier = cv.findHomography(start, stop, cv.USAC_MAGSAC, 2.0)
     return None if model is None else (start, stop, model, inlier.ravel().astype(bool))
 
@@ -181,7 +182,9 @@ def fitted_motion(before, after, shape):
         for y in range(bent_rows[0] + 1, bent_rows[-1])
         if y not in bent_rows
     )
-    grid = np.float32([[[x * width, y * height] for y in (0.2, 0.5, 0.8) for x in (0.2, 0.5, 0.8)]])
+    grid = np.asarray(
+        [[[x * width, y * height] for y in (0.2, 0.5, 0.8) for x in (0.2, 0.5, 0.8)]], np.float32
+    )
     mapped = cv.perspectiveTransform(grid, model)[0]
     if not np.isfinite(mapped).all():
         return None
@@ -306,12 +309,13 @@ def measure(frames, times):
     tiles, cuts, scores, motion = [], [], [], []
     unknown_cuts = []
     sample_indexes = set(np.round(np.linspace(0, len(times) - 1, min(len(times), 12))).astype(int))
-    sift = cv.SIFT_create(nfeatures=900)
+    sift = cv.SIFT_create(nfeatures=900)  # ty: ignore[missing-attribute] # opencv stubs omit it
     before = previous_gray = previous_thumb = previous_features = None
     anchor = 0
     timed = zip(times, frames, strict=True)
     current = next(timed)
     for index, following in enumerate(chain(timed, [None])):
+        assert current is not None
         seconds, frame = current
         current = following
         if index in sample_indexes:
@@ -321,9 +325,14 @@ def measure(frames, times):
         thumb = cv.resize(gray, (96, 64), interpolation=cv.INTER_AREA)
         boundary = None
         # Fine texture can change abruptly even when downsampling leaves the same thumbnail.
-        if index > 0 and (
-            cv.absdiff(thumb, previous_thumb).mean() > 11
-            or cv.absdiff(gray, previous_gray).mean() > 22
+        # Both previous images exist exactly after the first frame.
+        if (
+            previous_gray is not None
+            and previous_thumb is not None
+            and (
+                cv.absdiff(thumb, previous_thumb).mean() > 11
+                or cv.absdiff(gray, previous_gray).mean() > 22
+            )
         ):
             after = cv.cvtColor(following[1], cv.COLOR_BGR2GRAY) if following else None
             boundary = discontinuity(

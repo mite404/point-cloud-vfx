@@ -19,6 +19,12 @@ EDGES = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]]  # RGB
 POINT = np.array([0.5, 0, 2, 1])
 
 
+def read_gray(path):
+    image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    assert image is not None
+    return image
+
+
 def export(root, name, failure=None):
     output = root / name
     run = subprocess.run(
@@ -116,8 +122,7 @@ def read_bundle(output, width, height, top):
             guide_ok, point_cloud = guide.read()
             assert ok and guide_ok and source.shape == point_cloud.shape == (height, width, 3)
             alpha_src, dynamic_src, alpha_pc, dynamic_pc = [
-                cv2.imread(str(output / folder / name), cv2.IMREAD_GRAYSCALE) > 127
-                for folder in folders
+                read_gray(output / folder / name) > 127 for folder in folders
             ]
             assert all(
                 m.shape == (height, width) for m in (alpha_src, dynamic_src, alpha_pc, dynamic_pc)
@@ -288,7 +293,7 @@ return true;
     masks = list((offscreen.parent / "frames").glob("*-subject.png"))
     assert len(masks) == 49
     for path in masks:
-        assert not cv2.imread(str(path), cv2.IMREAD_GRAYSCALE).any()
+        assert not read_gray(path).any()
     export(root, edit, "geometry")
 
 

@@ -209,13 +209,16 @@ def export(scratch, destination, frames_dir, encoding, grade):
         if distortion is not None:
             # Both sides of the saved map use upright coordinates; the delivery is crop-local.
             distortion = distortion[y : y + height, x : x + width] - np.array([x, y], np.float32)
+        assert encoder.stdin is not None
         try:
             for frame in range(count):
                 image = cv.imread(str(frames_dir / f"{frame:05}.png"), cv.IMREAD_COLOR)
                 if image is None or image.shape != (height, width, 3):
                     raise ValueError(f"Upscale frame {frame} does not match the conformed crop")
                 if distortion is not None:
-                    image = cv.remap(image, distortion, None, cv.INTER_LINEAR)
+                    image = cv.remap(  # ty: ignore[no-matching-overload] # OpenCV accepts map2=None
+                        image, distortion, None, cv.INTER_LINEAR
+                    )
                 encoder.stdin.write(memoryview(image).cast("B"))
             encoder.stdin.close()
             if encoder.wait():

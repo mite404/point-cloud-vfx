@@ -32,7 +32,12 @@ def render(path, mode):
         mask[:, 375:465] = 255
     else:
         mask[:, 25:175] = 255
-    writer = cv.VideoWriter(path, cv.VideoWriter_fourcc(*"FFV1"), 24, (WIDTH, HEIGHT))
+    writer = cv.VideoWriter(
+        path,
+        cv.VideoWriter_fourcc(*"FFV1"),  # ty: ignore[missing-attribute] # opencv stubs omit it
+        24,
+        (WIDTH, HEIGHT),
+    )
     assert writer.isOpened()
     x, y = np.meshgrid(np.arange(WIDTH, dtype=np.float32), np.arange(HEIGHT, dtype=np.float32))
     if mode == "matched-cut":

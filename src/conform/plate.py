@@ -164,7 +164,7 @@ def lens_map(lens, size, destination=None):
         return inverse
     w, h = size
     grid = np.indices((h, w), dtype=np.float32)[::-1].transpose(1, 2, 0).copy()
-    forward = cv.undistortPointsIter(
+    forward = cv.undistortPointsIter(  # ty: ignore[no-matching-overload] # OpenCV accepts R=None
         grid.reshape(-1, 1, 2),
         camera,
         distortion,
@@ -176,7 +176,9 @@ def lens_map(lens, size, destination=None):
         if not np.isfinite(first).all():
             raise ValueError("Lens calibration produces non-finite coordinates.")
         inside = ((first >= 0) & (first <= [w - 1, h - 1])).all(axis=-1)
-        recovered = cv.remap(second, first, None, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE)
+        recovered = cv.remap(  # ty: ignore[no-matching-overload] # OpenCV accepts map2=None
+            second, first, None, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE
+        )
         if (
             not np.any(inside)
             or np.linalg.norm(recovered[inside] - grid[inside], axis=-1).max() > LENS_ERROR
@@ -188,11 +190,18 @@ def lens_map(lens, size, destination=None):
 
 
 @contextmanager
-def ffmpeg(args, log=None, **kwargs):
-    with subprocess.Popen([*FFMPEG, *args], stderr=log or subprocess.PIPE, **kwargs) as process:
+def ffmpeg(args, log=None, stdin=None, stdout=None, pass_fds=()):
+    with subprocess.Popen(
+        [*FFMPEG, *args],
+        stdin=stdin,
+        stdout=stdout,
+        stderr=log or subprocess.PIPE,
+        pass_fds=pass_fds,
+    ) as process:
 
         def error_message():
             if log is None:
+                assert process.stderr is not None
                 return process.stderr.read().decode().strip()
             log.seek(max(0, log.seek(0, 2) - 4096))
             return log.read().decode(errors="replace").strip()
@@ -344,7 +353,9 @@ def packet_pixel_aspects(lines):
         ):
             name, value = field[1], int(field[2])
             if name == b"aspect_ratio_idc" and 0 < value < len(standard):
-                aspect = Fraction(*standard[value])
+                entry = standard[value]
+                assert entry is not None  # index 0 means unspecified, and 0 < value excludes it
+                aspect = Fraction(*entry)
             elif name == b"sar_width":
                 sar_width = value
             elif name == b"sar_height" and sar_width and value:
@@ -414,7 +425,9 @@ def mapped_pictures(source, mapping, stream, picture, lens):
                 if rotation:
                     frame = np.rot90(frame, rotation // 90).copy()
                 if lens is not None:
-                    frame = cv.remap(frame, lens, None, cv.INTER_LINEAR)
+                    frame = cv.remap(  # ty: ignore[no-matching-overload] # OpenCV accepts map2=None
+                        frame, lens, None, cv.INTER_LINEAR
+                    )
                 frame = frame[y : y + h, x : x + w]
             yield frame
             previous = index

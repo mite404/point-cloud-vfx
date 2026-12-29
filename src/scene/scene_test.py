@@ -476,7 +476,9 @@ def check_scene(work, session, width, height, count, anchor):
             )
             path = moved / f"{name}.png"
             ba(session, "render.frame", path=str(path), frame=1, samples=8, attach="none")
-            image = cv2.imread(str(path)).astype(np.int16)
+            loaded = cv2.imread(str(path))
+            assert loaded is not None
+            image = loaded.astype(np.int16)
             blue, green, red = image.transpose(2, 0, 1)
             fx, _, cx, cy = fixture.K
             x, y = round(cx + fixture.DX + fx * 0.65 / 2), round(cy + fixture.DY)

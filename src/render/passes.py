@@ -41,7 +41,8 @@ def split(path, layer, hole_colour, prefix=None, sample_path=None, reference=Non
         ):
             if reference is not None:
                 mode = cv2.IMREAD_COLOR if suffix == "colour" else cv2.IMREAD_GRAYSCALE
-                if not np.array_equal(cv2.imread(f"{reference}-{suffix}.png", mode), pixels):
+                reference_pixels = cv2.imread(f"{reference}-{suffix}.png", mode)
+                if reference_pixels is None or not np.array_equal(reference_pixels, pixels):
                     return dict(mismatch=suffix)
                 continue
             if not cv2.imwrite(f"{prefix}-{suffix}.png", pixels):
