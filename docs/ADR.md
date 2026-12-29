@@ -193,3 +193,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
   validator.
 
 [setup]: https://ampcode.com/threads/T-01a2a192-f2ef-76a8-8cb3-097bf2ee1af0
+
+## Route the Files pane LSP by language
+
+- Decision: One bridge serves TypeScript and Python language servers on the socket Amp reads.
+- Why: Amp opens one LSP endpoint per workspace, so each request must reach the server for its file.
+- Consequence: The bridge rewrites reply ids and drops duplicate initialize replies. A new
+  language needs one server command and one file-extension rule.
+- Status: Accepted and built.

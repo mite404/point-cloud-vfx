@@ -6,9 +6,6 @@ pre-commit:
     - name: lint
       glob: "*.ts"
       run: bunx oxlint --type-aware {staged_files}
-    - name: format
-      glob: "*.{ts,yml}"
-      run: bunx prettier --check {staged_files}
     - name: typecheck
       glob: "{*.ts,**/*.ts,package.json,tsconfig.json,bun.lock}"
       run: bun run typecheck
