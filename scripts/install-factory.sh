@@ -8,4 +8,6 @@ source="${FACTORY_SOURCE:-$HOME/software-factory}"
 git -C "$source" fetch --quiet origin
 git -C "$source" checkout --quiet "$revision"
 (cd "$source" && bun install --frozen-lockfile)
-bun "$source/factory/setup-factory.ts" --repo "$PWD" --refresh
+# An orb may not have a personal skill's files on disk, so use the project's copy of poteto-mode.
+bun "$source/factory/setup-factory.ts" --repo "$PWD" --refresh \
+  --store "$PWD/.agents/skills/poteto-mode/scripts/orch/store.ts"
