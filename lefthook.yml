@@ -4,7 +4,8 @@ pre-commit:
       glob: "*.py"
       run: uv run ruff check {staged_files} && uv run ruff format --check {staged_files}
     - name: lint
-      glob: "*.ts"
+      # The same folders as `bun run lint`. In lefthook's globs, `*` also matches subfolders.
+      glob: "{src,scripts}/*.ts"
       run: bunx oxlint --type-aware {staged_files}
     - name: typecheck
       glob: "{*.ts,**/*.ts,package.json,tsconfig.json,bun.lock}"

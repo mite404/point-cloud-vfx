@@ -1,5 +1,7 @@
 # Agent instructions
 
+- Load the `poteto-mode` skill before starting a task. Skip it for casual questions or when the
+  user opts out.
 - Run `.agents/setup` once. The pre-commit hook checks format, lint, types and dead code.
 - Give each commit one full test run, in CI. Before pushing, run only the tests that cover your
   change and those that need ComfyUI, which CI skips. CI does not repeat on `main` for a commit that
