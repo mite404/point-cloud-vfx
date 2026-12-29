@@ -19,6 +19,8 @@ if [ "$(node --version 2>/dev/null || true)" != "v$node_version" ]; then
     tar -xJ -C "$HOME/.local" --strip-components=1
 fi
 uv sync --locked
+uv tool install ruff==0.17.8
+uv tool install ty==1.5.0
 scripts/install-baku.sh
 bun install --frozen-lockfile
 # Only the thread that runs the factory needs its plugin, so a failure here must not block an orb.
