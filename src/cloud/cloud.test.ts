@@ -5,6 +5,7 @@ test.each([
   ["edges", "blurred outlines snap to a surface and two performers keep their own depth"],
   ["report", "the cloud worker leaves an existing report target untouched"],
   ["subject", "a renamed subject directory cannot redirect later point files"],
+  ["voxels", "points far from the camera merge in the same order as near ones"],
 ])(
   "cloud %s: %s",
   (check) => {

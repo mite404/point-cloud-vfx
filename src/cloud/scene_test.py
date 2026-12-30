@@ -3,7 +3,7 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from unittest.mock import patch
 
 import cv2
@@ -378,6 +378,27 @@ def check_subject(root):
     assert (out / "original-subject/00001-source.npy").is_file()
 
 
+def check_voxels():
+    rng = np.random.default_rng(3)
+    # The second view reaches past the 2^20 cells that pack into one integer, on both sides.
+    views = [np.zeros(2000, worker.POINT) for _ in range(3)]
+    for index, (rows, reach) in enumerate(zip(views, (4, 2**21, 4), strict=True)):
+        rows["xyz"] = rng.uniform(-4, 4, (2000, 3))
+        rows["xyz"][::2, index] *= reach / 4
+        rows["source"][:] = [[index, i, i] for i in range(2000)]
+    expected = {}
+    for row in np.concatenate(views):
+        expected.setdefault(tuple(np.floor(row["xyz"].astype(float))), row.tobytes())
+    with TemporaryFile() as file:
+        voxels = worker.Voxels(file, 1)
+        for rows in views:
+            voxels.add(rows)
+        saved = b"".join(batch.tobytes() for batch in voxels.batches())
+    assert saved == b"".join(expected[cell] for cell in sorted(expected)), (
+        "lost voxel order or point"
+    )
+
+
 if __name__ == "__main__":
     scratch = Path(".amp/in").resolve()
     scratch.mkdir(parents=True, exist_ok=True)
@@ -394,3 +415,5 @@ if __name__ == "__main__":
                 check_report(root)
             case "subject":
                 check_subject(root)
+            case "voxels":
+                check_voxels()

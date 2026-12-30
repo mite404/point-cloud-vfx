@@ -708,16 +708,17 @@ supplies made-up cameras, depth and masks. It turns `cleanEdges` off so that eve
 own plate colour. **This is not a reconstruction.** It checks every
 saved RGB triple against the prepared plate at the point's recorded source pixel.
 
-One run per density on 2026-12-24 in the orb's 3 GiB memory cgroup:
+One run per density on 2026-12-30 in an orb with 4 cores:
 
 | Density | Set points | Subject points | Output bytes | Peak RSS (KiB) | Wall time (s) |
 | ------- | ---------: | -------------: | -----------: | -------------: | ------------: |
-| Preview |     13,644 |         14,280 |      783,803 |        216,396 |         59.32 |
-| Full    |    214,215 |      6,186,312 |  172,844,228 |        247,436 |         99.69 |
+| Preview |     13,644 |         14,280 |      783,828 |        459,252 |          4.23 |
+| Full    |    214,215 |      6,186,312 |  172,844,253 |        516,152 |          4.88 |
 
 Every RGB triple matched in both runs. GNU `time` measured the cloud worker only; the figures
-exclude plate preparation and colour verification. Output bytes exclude the temporary on-disk
-voxel index. The run checks memory and disk on this fixture and does not predict real solve costs.
+exclude plate preparation and colour verification. Output bytes exclude the temporary file that
+holds the set's points. The run does not predict real solve costs: the 1920 × 1080 Take A solve took
+28 s and 1.2 GB with `cleanEdges` on.
 
 ## Build the Blender scene
 
