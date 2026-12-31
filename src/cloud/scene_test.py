@@ -386,7 +386,7 @@ def check_voxels():
         rows["xyz"] = rng.uniform(-4, 4, (2000, 3))
         rows["xyz"][::2, index] *= reach / 4
         rows["source"][:] = [[index, i, i] for i in range(2000)]
-    expected = {}
+    expected: dict[tuple, bytes] = {}
     for row in np.concatenate(views):
         expected.setdefault(tuple(np.floor(row["xyz"].astype(float))), row.tobytes())
     with TemporaryFile() as file:
