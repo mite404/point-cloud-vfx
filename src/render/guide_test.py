@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 import uuid
@@ -69,6 +70,36 @@ for (const obj of D.objects.values().filter(o => /^Subject \\d/.test(o.name))) {
   obj.data.update();
 }
 return true;
+"""
+
+OVERLAP = """
+import { rm } from "node:fs/promises";
+import { renderGuide } from "./src/render/guide.ts";
+const [root, width, height] = process.argv.slice(1);
+const settings = {
+  holeColour: [128, 128, 128],
+  percentage: 50,
+  plate: { width: Number(width), height: Number(height) },
+};
+const render = (onFrame) => renderGuide(root, [1, 2, 3, 4, 5], settings, onFrame);
+const later = Promise.withResolvers();
+const timer = setTimeout(() => later.reject(new Error("saving frame 1 held back frame 2")), 30_000);
+const saved = [];
+await render(async (frame) => {
+  if (frame === 1) await later.promise;
+  if (frame === 2) later.resolve();
+  saved.push(frame);
+});
+clearTimeout(timer);
+await rm(`${root}/guide.blend`);
+const kept = [];
+const error = await render(async (frame) => {
+  if (frame === 2) throw new Error("disk full");
+  kept.push(frame);
+}).catch((error) => error.message);
+const atFailure = kept.length;
+await Bun.sleep(1000);
+console.log(JSON.stringify({ saved: saved.sort(), error, kept, late: kept.length - atFailure }));
 """
 
 
@@ -195,6 +226,22 @@ def check_passes(directory, size, count, offset=0, *, subject_z=0, fy_over_fx=1)
         np.testing.assert_allclose(rgb[y[0], sides].astype(int), [CHART[0]] * 2, atol=2)
 
 
+def check_overlap(root, count):
+    reviewed = root / shot(root, "plan", "guide")["stages"]["coverage"]["output"]
+    with TemporaryDirectory(prefix="guide-overlap-") as work:
+        bundle = Path(work).resolve() / "scene"
+        shutil.copytree(reviewed.parent, bundle)
+        run = subprocess.run(
+            ["bun", "-e", OVERLAP, str(bundle), "96", "96"], capture_output=True, text=True
+        )
+    assert run.returncode == 0, run.stderr
+    result = json.loads(run.stdout)
+    assert result["saved"] == list(range(1, count + 1))
+    # After a failed save, frames under way may finish. No new ones start, and none run on.
+    assert result["error"] == "disk full" and result["late"] == 0, result
+    assert not {2, 5} & set(result["kept"]), result
+
+
 def check(root):
     count = 5
     inputs(root, 96, 96, count, False, False, lenses=[(50, 50, 25, 15)] * count, markers=True)
@@ -205,6 +252,7 @@ def check(root):
     check_view_transform(root)
     write_manifest(root, guide=dict(holeColour=HOLE))
     key = approve(root)
+    check_overlap(root, count)
     cache = root / ".shot" / f"guide-frames-{key}"
     args = ["bun", "src/shot/cli.ts"]
     with subprocess.Popen(
@@ -222,7 +270,10 @@ def check(root):
             assert (cache / "00002.json").is_file(), (
                 run.stderr.read().decode() if run.poll() is not None else "no checkpoints"
             )
+            # Tiny frames could all finish before the cancel command starts.
+            run.send_signal(signal.SIGSTOP)
             subprocess.run([*args, "cancel", str(root)], capture_output=True, check=True)
+            run.send_signal(signal.SIGCONT)
             assert b"cancelled" in run.communicate(timeout=30)[1]
         finally:
             if run.poll() is None:

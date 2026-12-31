@@ -1882,7 +1882,7 @@ async function saveGuideFrame(
   }
   const hashes = await artifactHashes(cache, names, true);
   if (!hashes) throw new Error(`Guide frame ${frame} is incomplete.`);
-  const temp = join(cache, "checkpoint.tmp");
+  const temp = join(cache, `${record}.tmp`);
   await rm(temp, { force: true });
   await writeNew(temp, checkpointRecord(inputHash, frame, hashes));
   await rename(temp, join(cache, record));
@@ -1898,7 +1898,11 @@ async function copyGuideFrames(cache: string, frames: string, inputHash: string,
     for (const name of names) {
       await using input = await checked(cache, name);
       if (!input) throw new Error(`Missing guide frame file: ${name}`);
-      await copyFile(fdPath(input), join(frames, name), constants.COPYFILE_EXCL);
+      await copyFile(
+        fdPath(input),
+        join(frames, name),
+        constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
+      );
     }
     if (JSON.stringify(await artifactHashes(frames, names, true)) !== JSON.stringify(hashes))
       throw new Error(`Guide frame ${frame} changed during publication.`);

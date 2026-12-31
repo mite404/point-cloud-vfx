@@ -93,6 +93,16 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Consequence: Each checkpoint names its approval and frame. Publication verifies each frame.
 - Status: Implemented for the approved working camera.
 
+## Render the guide in two Blender sessions
+
+- Decision: Two confined sessions share the frame queue. Each saves one frame while it renders the
+  next.
+- Why: Cycles rebuilds its ray index over the whole cloud for every render, and Baku 0.7.5 does not
+  keep it between frames. Building it leaves cores idle, and Blender also waited on every save.
+- Consequence: Frames finish out of order, so each checkpoint stands alone. Memory doubles. A failed
+  frame stops both sessions from starting another.
+- Status: Implemented. More sessions would go faster on a large CPU, at up to 3.3 GB each.
+
 ## Record ComfyUI submission before sending the prompt
 
 - Decision: Save the client job ID before submission and the prompt ID before checking status.

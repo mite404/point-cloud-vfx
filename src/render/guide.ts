@@ -11,6 +11,7 @@ export const guideOptions = z.strictObject({
   percentage: z.int().min(1).max(100).default(100),
 });
 const repo = join(import.meta.dir, "../..");
+type Session = Parameters<Parameters<typeof withReviewedScene>[1]>[0];
 /** Lossless colour clip published with the verified guide. */
 export const guideCondition = "condition.mov";
 const row = z.tuple([z.number(), z.number(), z.number(), z.number()]);
@@ -144,7 +145,8 @@ s.cycles.use_denoising = s.cycles.use_adaptive_sampling = false;
 s.cycles.samples = 8;
 r.image_settings.media_type = 'MULTI_LAYER_IMAGE';
 r.image_settings.color_depth = '32';
-r.image_settings.exr_codec = 'ZIP';
+// The split reads and deletes these files at once, so compressing them only costs time.
+r.image_settings.exr_codec = 'NONE';
 r.filepath = params.path;
 if (params.setup) return { layer: layer.name, scales };
 const bpy = await import('bpy');
@@ -211,8 +213,12 @@ async function splitPasses(frame: number, ...args: string[]) {
   return z.object({ holeShare: z.number(), softEdgeShare: z.number() }).parse(stats);
 }
 
-/** Renders only requested frames and hands off each complete frame before starting the next.
- * @throws If Blender, EXR decoding, or the consumer fails. */
+// Blender sessions at once. Each one holds the whole cloud, so another costs up to 3.3 GB.
+const sessions = 2;
+
+/** Renders only requested frames and hands off each complete frame while later ones render.
+ * Frames can finish out of order, and `onFrame` can run for two frames at once.
+ * @throws If Blender, EXR decoding, or the consumer fails, once every session has stopped. */
 export async function renderGuide(
   root: string,
   frames: number[],
@@ -227,33 +233,23 @@ export async function renderGuide(
   },
   onFrame: (frame: number) => Promise<void>,
 ) {
-  if (!frames.length) return;
-  await withReviewedScene(root, async (call) => {
-    const path = join(root, "raw.exr");
-    const samplePath = join(root, "sample.exr");
-    const configured = join(root, "guide.blend");
-    const params = (frame: number, radius: number) => ({
-      frame,
-      radius,
-      plate,
-      percentage,
-      path,
-      camera: replay?.frames[frame - 1],
-      aspect: replay?.aspect,
-    });
-    const output = (label: string) => [
-      join(root, label),
-      samplePath,
-      ...(replay ? [join(replay.guide, label)] : []),
-    ];
-    // Baku must reload geometry edits before Cycles evaluates the changed graph.
+  const configured = join(root, "guide.blend");
+  const params = (frame: number, radius: number) => ({
+    frame,
+    radius,
+    plate,
+    percentage,
+    camera: replay?.frames[frame - 1],
+    aspect: replay?.aspect,
+  });
+  const configure = async (call: Session) => {
     const setup = await call("script_run", {
       ...reviewedScriptSettings,
       code: render,
-      params: { ...params(frames[0]!, 1), setup: true },
+      params: { ...params(frames[0]!, 1), path: join(root, "raw.exr"), setup: true },
       post: { save: configured },
     });
-    const { layer, scales } = z
+    return z
       .object({
         result: z.object({
           layer: z.string(),
@@ -261,41 +257,87 @@ export async function renderGuide(
         }),
       })
       .parse(setup).result;
+  };
+  const renderFrame = async (call: Session, frame: number, scales: [string, string][]) => {
+    const label = String(frame).padStart(5, "0");
+    const renders = [];
+    for (const radius of frame === 1 && !replay ? [0.75, 1, 1.5] : [1]) {
+      const path = join(root, `${label}-raw-${radius}.exr`);
+      const samplePath = join(root, `${label}-sample.exr`);
+      const reply = await call("script_run", {
+        ...reviewedScriptSettings,
+        code: render,
+        params: { ...params(frame, radius), path, samplePath, scales },
+        timeout_ms: 300_000,
+      });
+      const { result: camera } = z.object({ result: z.json() }).parse(reply);
+      renders.push({ radius, path, samplePath, camera });
+    }
+    return renders;
+  };
+  const finishFrame = async (
+    frame: number,
+    layer: string,
+    renders: Awaited<ReturnType<typeof renderFrame>>,
+  ) => {
+    const label = String(frame).padStart(5, "0");
+    const variants = [];
+    for (const { radius, path, samplePath, camera } of renders) {
+      const output = [
+        join(root, label),
+        samplePath,
+        ...(replay ? [join(replay.guide, label)] : []),
+      ];
+      const stats = await splitPasses(
+        frame,
+        path,
+        layer,
+        JSON.stringify(holeColour),
+        ...(radius === 1 ? output : []),
+      );
+      if (radius === 1) await writeFile(join(root, `${label}-camera.json`), JSON.stringify(camera));
+      variants.push({ factor: radius, ...stats });
+    }
+    if (renders.length > 1)
+      await writeFile(join(root, "00001-radius.json"), JSON.stringify({ frame, variants }));
+    for (const { path, samplePath } of renders)
+      await Promise.all([path, samplePath].map((file) => rm(file, { force: true })));
+    await onFrame(frame);
+  };
+
+  const queue = [...frames];
+  let ready: ReturnType<typeof configure> | undefined;
+  const work = async (call: Session) => {
+    const { layer, scales } = await (ready ??= configure(call));
+    // Baku must reload geometry edits before Cycles evaluates the changed graph.
     await call("session_open", {
       path: configured,
       run_scripts: false,
       offline_assets: true,
       no_default_extensions: true,
     });
-    for (const frame of frames) {
-      const label = String(frame).padStart(5, "0");
-      const variants = [];
-      const radii = frame === 1 && !replay ? [0.75, 1, 1.5] : [1];
-      for (const radius of radii) {
-        await Promise.all([path, samplePath].map((file) => rm(file, { force: true })));
-        const reply = await call("script_run", {
-          ...reviewedScriptSettings,
-          code: render,
-          params: { ...params(frame, radius), samplePath, scales },
-          timeout_ms: 300_000,
-        });
-        const { result: camera } = z.object({ result: z.json() }).parse(reply);
-        const stats = await splitPasses(
-          frame,
-          path,
-          layer,
-          JSON.stringify(holeColour),
-          ...(radius === 1 ? output(label) : []),
-        );
-        if (radius === 1)
-          await writeFile(join(root, `${label}-camera.json`), JSON.stringify(camera));
-        variants.push({ factor: radius, ...stats });
+    let finishing = Promise.resolve();
+    try {
+      for (let frame = queue.shift(); frame !== undefined; frame = queue.shift()) {
+        const renders = await renderFrame(call, frame, scales);
+        await finishing;
+        finishing = finishFrame(frame, layer, renders);
+        // A failure surfaces at the next await. Until then, no session may start another frame.
+        finishing.catch(() => (queue.length = 0));
       }
-      if (radii.length > 1)
-        await writeFile(join(root, "00001-radius.json"), JSON.stringify({ frame, variants }));
-      await onFrame(frame);
+    } finally {
+      await finishing;
     }
-  });
+  };
+  const results = await Promise.allSettled(
+    Array.from({ length: Math.min(sessions, frames.length) }, () =>
+      withReviewedScene(root, work).catch((error: unknown) => {
+        queue.length = 0;
+        throw error;
+      }),
+    ),
+  );
+  for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 
 /** Encodes a clean condition clip and a separately labelled review clip. @throws If FFmpeg fails. */
@@ -307,21 +349,18 @@ export async function guideClips(frames: string, dir: string, percentage: number
     "setsar=1",
     `drawtext=text='GUIDE PREVIEW ${percentage} pct   Frame %{n}':start_number=1:x=8:y=6:fontsize=16:fontcolor=white`,
   ];
-  const source = [
-    "ffmpeg",
-    "-v",
-    "error",
-    "-framerate",
-    "24",
-    "-start_number",
-    "1",
-    "-i",
-    join(frames, "%05d-colour.png"),
-    "-an",
-  ];
   await probeCommand(
     [
-      ...source,
+      "ffmpeg",
+      "-v",
+      "error",
+      "-framerate",
+      "24",
+      "-start_number",
+      "1",
+      "-i",
+      join(frames, "%05d-colour.png"),
+      "-an",
       "-vf",
       "setsar=1",
       "-c:v",
@@ -335,12 +374,7 @@ export async function guideClips(frames: string, dir: string, percentage: number
       "-pix_fmt",
       "rgb24",
       join(dir, guideCondition),
-    ],
-    300_000,
-  );
-  await probeCommand(
-    [
-      ...source,
+      "-an",
       "-vf",
       filters.join(","),
       "-c:v",
@@ -351,6 +385,6 @@ export async function guideClips(frames: string, dir: string, percentage: number
       "yuv420p",
       join(dir, "preview.mp4"),
     ],
-    300_000,
+    600_000,
   );
 }
