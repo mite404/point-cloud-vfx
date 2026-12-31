@@ -1,14 +1,37 @@
-import { dlopen } from "bun:ffi";
-import { constants } from "node:fs";
+import { dlopen, read } from "bun:ffi";
+import { constants, fstatSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
+import { constants as osConstants } from "node:os";
 import { relative } from "node:path";
 
 /** Opens directories without following a symlink at the final path component. */
 export const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
-/** Addresses an open file by descriptor. Pass the owner PID when a child needs the path. */
-export const fdPath = (file: FileHandle, pid: number | "self" = "self") =>
-  `/proc/${pid}/fd/${file.fd}`;
+/** Addresses an open file by descriptor. Pass the owner PID when a child needs the path.
+ * macOS has no `/proc`, so there the path names the file's volume and inode instead. */
+export function fdPath(file: FileHandle, pid: number | "self" = "self") {
+  if (process.platform !== "darwin") return `/proc/${pid}/fd/${file.fd}`;
+  const { dev, ino } = fstatSync(file.fd, { bigint: true });
+  return `/.vol/${dev}/${ino}`;
+}
+
+/** Takes a macOS `flock`, which has no command there. The lock lives as long as the descriptor.
+ * @returns False when another process holds the lock. @throws On any other failure. */
+export function flockDarwin(fd: number, mode: "exclusive" | "shared", wait: boolean) {
+  const library = dlopen("/usr/lib/libSystem.B.dylib", {
+    flock: { args: ["i32", "i32"], returns: "i32" },
+    __error: { args: [], returns: "ptr" },
+  });
+  try {
+    const operation = (mode === "shared" ? 1 : 2) | (wait ? 0 : 4 /* LOCK_NB */);
+    if (library.symbols.flock(fd, operation) === 0) return true;
+    const errno = read.i32(library.symbols.__error()!);
+    if (errno === osConstants.errno.EWOULDBLOCK) return false;
+    throw new Error(`Cannot lock the shot directory: flock error ${errno}.`);
+  } finally {
+    library.close();
+  }
+}
 
 /** Checks containment of already resolved paths, including the root itself. */
 export function isInside(root: string, path: string) {

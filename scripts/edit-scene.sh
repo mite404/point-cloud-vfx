@@ -15,12 +15,12 @@ for asset in plate.mov cloud-full; do
     printf 'Move the existing %s aside before linking the current scene.\n' "$path" >&2
     exit 1
   fi
-  ln -sT -- "$target" "$path"
+  ln -s -- "$target" "$path"
 done
 
 camera="$shot/camera.blend"
 if [[ ! -e "$camera" && ! -L "$camera" ]]; then
-  cp --reflink=auto --no-clobber -T -- "$shot/$bundle/camera.blend" "$camera"
+  cp -n -- "$shot/$bundle/camera.blend" "$camera"
 fi
 [[ -f "$camera" && ! -L "$camera" ]]
 printf '%s\n' "$camera"

@@ -50,7 +50,7 @@ import {
   matteNames,
   processMasks,
 } from "../masks/masks.ts";
-import { directoryFlags, fdPath } from "../publish.ts";
+import { directoryFlags, fdPath, flockDarwin } from "../publish.ts";
 import {
   frameFiles,
   guideClips,
@@ -1353,6 +1353,7 @@ function spendBlock(manifest: Manifest, inputHash: string, costCents: number) {
 }
 
 async function tryLock(fd: number, mode: "exclusive" | "shared", wait = false) {
+  if (process.platform === "darwin") return flockDarwin(fd, mode, wait);
   // The parent retains the same open file description after flock exits, even across SIGKILL.
   const timing = wait ? [] : ["--nonblock"];
   const result = await Bun.spawn(
@@ -1766,7 +1767,7 @@ async function writeSceneOutput(
   count: number,
   files: string[],
 ) {
-  const scratch = await mkdtemp(join(tmpdir(), "shot-scene-"));
+  const scratch = await realpath(await mkdtemp(join(tmpdir(), "shot-scene-")));
   try {
     await mkdir(join(scratch, "subject"));
     for (const [stage, inputs] of [

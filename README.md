@@ -19,8 +19,8 @@ For reference, see the [source tutorial](docs/claude-point-cloud-mirror.md) and
 
 ## Quick start
 
-The `shot` command takes one clip through the stages below. It needs x64 Linux. On an Apple silicon
-Mac, only [the depth solve](#solve-on-an-apple-silicon-mac) runs.
+The `shot` command takes one clip through the stages below. It runs on x64 Linux or an Apple silicon
+Mac. On a Mac, [solve the depth](#solve-on-an-apple-silicon-mac) with its own command.
 
 ```text
  take.mov
@@ -44,7 +44,9 @@ Mac, only [the depth solve](#solve-on-an-apple-silicon-mac) runs.
          finish       export ProRes and H.264 previews
 ```
 
-1. Install FFmpeg, then run `.agents/setup`.
+1. Install FFmpeg, then run `.agents/setup`. On a Mac, run `brew install ffmpeg jq uv` and install
+   Bun 1.5, then run `scripts/setup-mac.sh` instead. Homebrew's FFmpeg cannot draw the labels on
+   preview videos, so the script links one that can for `bun run` commands in this repository only.
 2. Put your clip and this `shot.json` in `shots/my-shot/`. It selects 73 frames, about 3 seconds.
 
    ```json
@@ -188,12 +190,12 @@ CPU orb report, version 1, recorded at `2026-12-23T07:14:14.005Z` for 73 frames:
 
 ## Plan and resume a local shot
 
-The shot runner requires Linux with `/proc` and util-linux `flock`. An unconfigured shot writes
-small JSON fixtures without running Blender, contacting a provider or spending money. The `assess`
-target and an explicit `prepare` trim read video locally using FFmpeg, FFprobe and OpenCV. With an
-explicit trim, `solve` runs the local depth and camera job described below. For `generation`,
-set `standIn` to run the free local ComfyUI job. Meridian is planning-only. `finish` exports a
-preview from an approved sequence; it never queues generation.
+The shot runner requires macOS, or Linux with `/proc` and util-linux `flock`. An unconfigured shot
+writes small JSON fixtures without running Blender, contacting a provider or spending money. The
+`assess` target and an explicit `prepare` trim read video locally using FFmpeg, FFprobe and OpenCV.
+With an explicit trim, `solve` runs the local depth and camera job described below. For
+`generation`, set `standIn` to run the free local ComfyUI job. Meridian is planning-only. `finish`
+exports a preview from an approved sequence; it never queues generation.
 
 Put a source clip and this `shot.json` in a shot directory, for example `shots/take-a/`:
 
@@ -582,9 +584,10 @@ until it exits. Use `bun run shot resume shots/take-a` to retry once the lock is
 
 ### Solve on an Apple silicon Mac
 
-The shot runner needs Linux, so the Mac runs only this one step. Copy the prepared `plate.mov` from
-the folder named by `stages.prepare.output` to the Mac. The Mac also needs `uv`, a clean Vista4D
-checkout at the revision above, and the approved Pi3X weights in a local folder ending in `Pi3X`.
+The `solve` stage needs CUDA, so a Mac solves with this command instead. Use the prepared
+`plate.mov` from the folder named by `stages.prepare.output`. The Mac also needs `uv`, a clean
+Vista4D checkout at the revision above, and the approved Pi3X weights in a local folder ending in
+`Pi3X`.
 
 ```sh
 uv run src/solve/mac.py ~/Vista4D ~/models/Pi3X ~/plate.mov ~/take-a-solve
@@ -593,8 +596,7 @@ uv run src/solve/mac.py ~/Vista4D ~/models/Pi3X ~/plate.mov ~/take-a-solve
 The script runs Pi3X on MLX, Apple's machine learning library, through a pinned commit of
 [fastforks](https://github.com/kleinicke/fastforks). Vista4D still prepares the frames, fits the
 focal lengths and writes the files. The script disables Hugging Face downloads but does not block
-the network. Copy the finished folder back, record both approvals here, and publish it into the
-shot:
+the network. Record both approvals, then publish the finished folder into the shot:
 
 ```sh
 PI3X_SOLVE=take-a-solve bun run shot run shots/take-a solve
@@ -825,19 +827,18 @@ To start from a preset, set `scene.move` in `shot.json` before running `scene`. 
 looking at it as the angle increases. Positions are in the Blender scene's basis, with Z up.
 The amount ramps from zero over the shot. Replace the example target with one in your scene.
 
-Save edits in place beside `shot.json` so `//plate.mov` and `//cloud-full/` keep resolving when
-you reopen the working file. Keep **Working Camera** active and remove any markers that switch
-to another camera. After rebuilding `scene`, move the old asset links aside and rerun the setup
-command to link the new assets. To start editing a new preset, move the old `camera.blend` aside
-as well. Coverage reads a private copy of the edited file and the verified plate and cache.
-Coverage requires Linux with Landlock ABI 2 or newer, and confines Baku before opening the file.
-ABI 2 (kernels before 6.2) blocks reading and writing outside files but not emptying them, so open
-scenes only from people you trust there.
-Keep other assets embedded and leave the bundled references and Cloud Points modifiers intact.
-Coverage refuses linked Blender libraries,
-external images and fonts, disk caches, and non-bundle clip or PLY inputs. Append linked objects
-or make them local before review. To review the unedited move or a generated preset, leave the
-shot-root `camera.blend` absent.
+Save edits in place beside `shot.json` so `//plate.mov` and `//cloud-full/` keep resolving when you
+reopen the working file. Keep **Working Camera** active and remove any markers that switch to
+another camera. After rebuilding `scene`, move the old asset links aside and rerun the setup command
+to link the new assets. To start editing a new preset, move the old `camera.blend` aside as well.
+Coverage reads a private copy of the edited file and the verified plate and cache. Coverage requires
+macOS, or Linux with Landlock ABI 2 or newer, and confines Baku before opening the file. On a Mac,
+the confined Baku can still read system files. ABI 2 (kernels before 6.2) blocks reading and writing
+outside files but not emptying them, so open scenes only from people you trust there. Keep other
+assets embedded and leave the bundled references and Cloud Points modifiers intact. Coverage refuses
+linked Blender libraries, external images and fonts, disk caches, and non-bundle clip or PLY inputs.
+Append linked objects or make them local before review. To review the unedited move or a generated
+preset, leave the shot-root `camera.blend` absent.
 
 ```sh
 bun run shot run shots/take-a coverage

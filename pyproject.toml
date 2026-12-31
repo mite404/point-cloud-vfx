@@ -6,6 +6,8 @@ requires-python = "==3.13.*"
 dependencies = [
     "opencv-python-headless>=4.12,<5",
     "openexr>=3.4,<4",
+    # Homebrew's FFmpeg has no drawtext filter, so scripts/setup-mac.sh links this one instead.
+    "imageio-ffmpeg==0.8.2; sys_platform == 'darwin'",
 ]
 
 [tool.uv]

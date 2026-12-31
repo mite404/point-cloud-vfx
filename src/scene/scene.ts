@@ -3,6 +3,7 @@ import { copyFile, mkdir, open, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { z } from "zod";
 import { bakuSession } from "../baku/cli.ts";
+import { fdPath } from "../publish.ts";
 import { probeCommand } from "../subprocess.ts";
 import { build } from "./build.ts";
 
@@ -94,7 +95,7 @@ export async function runScene(
   for (const name of sceneCacheFiles(count)) {
     await copyFile(
       join(root, name),
-      `/proc/self/fd/${cache.fd}/${basename(name)}`,
+      join(fdPath(cache), basename(name)),
       constants.COPYFILE_EXCL,
     );
   }

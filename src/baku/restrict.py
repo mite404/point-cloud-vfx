@@ -1,4 +1,5 @@
 import ctypes
+import json
 import os
 import shutil
 import sys
@@ -15,7 +16,7 @@ class PathRule(ctypes.Structure):
 
 def restrict(bundle, runtime, executable):
     if sys.platform != "linux" or os.uname().machine not in ("x86_64", "aarch64"):
-        raise OSError("Coverage requires Linux Landlock on x86-64 or ARM64")
+        raise OSError("Coverage requires macOS, or Linux Landlock on x86-64 or ARM64")
     libc = ctypes.CDLL(None, use_errno=True)
 
     def checked(result):
@@ -60,6 +61,27 @@ def restrict(bundle, runtime, executable):
         os.close(rules)
 
 
+def seatbelt(bundle, runtime, executable):
+    """Writes the macOS sandbox profile. The last rule that matches wins."""
+
+    def under(*paths):
+        return " ".join(f"(subpath {json.dumps(os.path.realpath(p))})" for p in paths)
+
+    install = executable.parent.parent
+    # ponytail: system files stay readable. Deny them too once Blender's reads on macOS are known.
+    return f"""(version 1)
+(allow default)
+(deny network*)
+(allow network-bind network-inbound {under(runtime)})
+(deny process-exec*)
+(allow process-exec* {under(install)})
+(deny file-write*)
+(allow file-write* {under(bundle, runtime)} (literal "/dev/null"))
+(deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/folders"))
+(allow file-read-data {under(bundle, runtime, install)})
+"""
+
+
 if __name__ == "__main__":
     bundle, runtime, socket = sys.argv[1:]
     try:
@@ -67,11 +89,16 @@ if __name__ == "__main__":
         if not cli:
             raise OSError("Cannot locate Baku")
         executable = Path(cli).resolve().with_name("ba-daemon")
-        restrict(bundle, runtime, executable)
+        command = [str(executable), "--socket", socket, "--no-gpu", "--no-default-extensions"]
+        if sys.platform == "darwin":
+            profile = seatbelt(bundle, runtime, executable)
+            command = ["/usr/bin/sandbox-exec", "-p", profile, *command]
+        else:
+            restrict(bundle, runtime, executable)
         os.chdir(bundle)
         os.execve(
-            executable,
-            [str(executable), "--socket", socket, "--no-gpu", "--no-default-extensions"],
+            command[0],
+            command,
             {"HOME": runtime, "BAKU_RUNTIME_DIR": runtime, "TMPDIR": runtime, "PATH": "/usr/bin"},
         )
     except OSError as error:

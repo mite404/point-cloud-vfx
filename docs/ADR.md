@@ -192,6 +192,26 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Status: Implemented. Two full Take A runs on 2026-12-27 gave identical files and passed the solve
   validator.
 
+## Run the shot on an Apple silicon Mac
+
+- Decision: On macOS, `/.vol/<volume>/<inode>` paths replace `/proc/<pid>/fd` paths, the runner
+  calls `flock` directly, and `sandbox-exec` confines the Blender that opens an artist's scene.
+- Why: The owner composes in Blender on a Mac. It has no `/proc`, `flock` command or Landlock, and
+  a `/.vol` path keeps naming the same file after its folder moves.
+- Consequence: The Mac sandbox blocks the network, other programs, and files in home folders and on
+  other volumes, but Blender can still read system files. `sandbox-exec` is deprecated by Apple.
+- Status: Implemented. Take A ran from cloud to pair on the M4 Pro on 2026-12-29. CI tests Linux
+  only.
+
+## Link a pinned FFmpeg on the Mac
+
+- Decision: `scripts/setup-mac.sh` links the FFmpeg from the `imageio-ffmpeg` package into
+  `node_modules/.bin`. FFprobe still comes from Homebrew.
+- Why: Homebrew's `ffmpeg` lacks `drawtext`, and its `ffmpeg-full` adds dozens of packages and can
+  upgrade shared ones.
+- Consequence: Only `bun run` commands find it. Running `src/shot/cli.ts` directly uses Homebrew's.
+- Status: Implemented.
+
 ## Rebuild outlines when building the cloud
 
 - Decision: The cloud stage moves blurred outline points onto one surface and trims the matte with

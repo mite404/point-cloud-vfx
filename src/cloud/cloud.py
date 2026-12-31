@@ -29,9 +29,12 @@ def pinned(path, directory=False):
     flags = os.O_DIRECTORY if directory else os.O_NONBLOCK
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | flags)
     try:
-        if not directory and not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not directory and not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Expected a regular file: {path.name}")
-        yield Path(f"/proc/self/fd/{fd}")
+        # macOS has no /proc, but it can address an open file by volume and inode.
+        mac = sys.platform == "darwin"
+        yield Path(f"/.vol/{info.st_dev}/{info.st_ino}" if mac else f"/proc/self/fd/{fd}")
     finally:
         os.close(fd)
 
