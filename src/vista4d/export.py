@@ -34,7 +34,8 @@ def camera_archive(path, frames, calibration, guide_size, fitted, padding):
     affine, basis, _ = world_from_solve(calibration, dict(units="solve"))
     poses = np.array([frame["pose"] for frame in frames], dtype=np.float64)
     k = np.array([frame["k"] for frame in frames], dtype=np.float64)
-    rotations = poses[:, :3, :3].copy()
+    # The replay needs the exact matrix, so a scaled camera arrives with its scale.
+    rotations = poses[:, :3, :3] / np.linalg.norm(poses[:, :3, :3], axis=1, keepdims=True)
     if (
         not np.allclose(rotations.transpose(0, 2, 1) @ rotations, np.eye(3), atol=1e-5)
         or not np.allclose(np.linalg.det(rotations), 1, atol=1e-5)

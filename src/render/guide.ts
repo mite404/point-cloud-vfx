@@ -40,12 +40,17 @@ if (params.camera) {
   if (params.setup) {
     work.animation_data_clear();
     work.data.animation_data_clear();
+    const parent = D.objects.new('Replay Parent', null);
+    s.collection.objects.link(parent);
+    work.parent = parent;
+    work.rotation_mode = 'QUATERNION';
+    work.rotation_quaternion = [1, 0, 0, 0];
+    work.location = [0, 0, 0];
   }
   const { Matrix } = await import('mathutils');
-  const pose = Matrix(params.camera.pose);
-  work.rotation_mode = 'QUATERNION';
-  work.rotation_quaternion = pose.to_quaternion();
-  work.location = pose.to_translation();
+  // Blender rounds a matrix it splits into location and rotation, which moves rays at point edges.
+  // The parent inverse keeps every value as it is.
+  work.matrix_parent_inverse = Matrix(params.camera.pose);
   for (const [key, value] of Object.entries(params.camera.data)) work.data[key] = value;
   [r.pixel_aspect_x, r.pixel_aspect_y] = params.aspect;
 }

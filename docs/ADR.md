@@ -177,7 +177,8 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 
 - Decision: Compare scene geometry independently of the camera, then replay the Working Camera.
 - Why: The source plate can show edits that the Working Camera cannot see.
-- Consequence: Export both padded videos, all four masks, calibrated cameras and a pinned recipe.
+- Consequence: Export both padded videos, all four masks, calibrated cameras and a pinned recipe. The
+  replay uses Blender's exact camera matrix, so every compared pass must match the guide exactly.
 - Status: Implemented as a local dry run for 49-frame shots with unedited geometry.
 
 ## Repair from the verified guide camera and plate

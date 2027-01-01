@@ -37,10 +37,9 @@ const frames = Array.from({length: params.frameCount}, (_, index) => {
   if (s.camera?.name !== 'Working Camera') throw new Error('Expected the approved Working Camera');
   const camera = s.camera.evaluated_get(deps);
   if (camera.data.type !== 'PERSP') throw new Error('Vista4D requires a perspective camera');
-  const matrix = Matrix(camera.matrix_world).normalized();
+  const pose = Matrix(camera.matrix_world), matrix = pose.normalized();
   const project = (x, y) => {
-    const world = matrix.matmul(Vector([x, y, -1]));
-    const uv = world_to_camera_view(s, camera, world);
+    const uv = world_to_camera_view(s, camera, matrix.matmul(Vector([x, y, -1])));
     return [uv.x * params.width, (1 - uv.y) * params.height];
   };
   const [cx, cy] = project(0, 0);
@@ -48,7 +47,7 @@ const frames = Array.from({length: params.frameCount}, (_, index) => {
   const data = {};
   for (const key of ['lens', 'sensor_fit', 'sensor_width', 'sensor_height', 'shift_x', 'shift_y',
     'clip_start', 'clip_end']) data[key] = camera.data[key];
-  return {pose: Array.from({length: 4}, (_, i) => [...matrix[i]]), k: [fx, fy, cx, cy], data};
+  return {pose: Array.from({length: 4}, (_, i) => [...pose[i]]), k: [fx, fy, cx, cy], data};
 });
 return {frames, aspect: [r.pixel_aspect_x, r.pixel_aspect_y]};
 `;

@@ -197,6 +197,8 @@ def check(root):
             code="""
 const camera = D.objects.get('Working Camera');
 camera.delta_location.x = 0.04;
+// Scale does not change the picture, and the exported camera must leave it out.
+camera.scale = [2, 2, 2];
 const rig = D.collections.new('Camera Rig');
 C.scene.collection.children.link(rig);
 const aim = D.objects.new('Aim', null);

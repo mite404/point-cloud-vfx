@@ -50,10 +50,7 @@ def split(path, layer, hole_colour, prefix=None, sample_path=None, reference=Non
         if reference is not None:
             with OpenEXR.File(f"{reference}-depth.exr") as image:
                 approved = image.channels()["Z"].pixels
-            # A replayed quaternion can move a ray by a few float32 rounding steps.
-            if approved.shape != depth.shape or not np.allclose(
-                depth, approved, atol=1e-6, rtol=1e-5
-            ):
+            if not np.array_equal(depth, approved):
                 return dict(mismatch="depth")
             return stats
         with OpenEXR.File({}, {"Z": depth}) as image:
