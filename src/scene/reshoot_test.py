@@ -387,6 +387,44 @@ copy.keyframe_insert('hide_render', {frame: 2});
     assert all(row["subjectHoleShare"] < 0.17 for row in rows), rows
 
 
+def check_animated_set(root, session):
+    inputs(root, 160, 90, 3, False, False, markers=True)
+    output = root / shot(root, "run", "scene")["stages"]["scene"]["output"]
+    open_working_copy(root, session, output.with_name("camera.blend"))
+    ba(session, "script.run", code=GEOMETRY, params=dict(x=0))
+    ba(
+        session,
+        "script.run",
+        code=EVALUATE,
+        params=dict(density="Preview", radius=0.18, render=True),
+    )
+    ba(
+        session,
+        "script.run",
+        code="""
+const set = D.objects.get('Set');
+const tree = set.modifiers.get('Cloud Points').node_group;
+const points = tree.nodes.values().find(n => n.bl_idname === 'GeometryNodeMeshToPoints');
+const clock = tree.nodes.new('GeometryNodeInputSceneTime');
+const grow = tree.nodes.new('ShaderNodeMath');
+grow.operation = 'MULTIPLY';
+grow.inputs[1].default_value = 0.15;
+tree.links.new(clock.outputs['Frame'], grow.inputs[0]);
+tree.links.new(grow.outputs[0], points.inputs['Radius']);
+// Unused nodes must not stop the review.
+tree.nodes.new('GeometryNodeInputSceneTime');
+tree.nodes.new('ShaderNodeMath');
+// The subject shares this graph, so it would grow too.
+D.objects.get('Subject').hide_render = true;
+set.update_tag();
+""",
+        post=dict(save=str(root / "camera.blend")),
+    )
+    report = root / shot(root, "run", "coverage")["stages"]["coverage"]["output"]
+    holes = [row["frameHoleShare"] for row in json.loads(report.read_text())["frames"]]
+    assert holes[0] > holes[1] > holes[2], f"the set's own animation must reach coverage: {holes}"
+
+
 def check_external(root, session):
     inputs(root, 160, 90, 3, False, False, markers=True)
     output = root / shot(root, "run", "scene")["stages"]["scene"]["output"]
@@ -457,6 +495,7 @@ if __name__ == "__main__":
         check_blocked_stage(Path(directory) / "check_blocked_stage")
         for case in (
             check_mirror,
+            check_animated_set,
             check_copies,
             check_external,
             check,

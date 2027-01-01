@@ -94,7 +94,40 @@ const settings = {
   height: Math.max(4, Math.round(params.height * factor)), percentage: 100,
   frame_start: 1, frame_end: params.count, samples: 4, device: 'CPU', worker: 'local',
 };
+// Cycles indexes every point again when one changes, unless a cloud has two instances. Then it keeps
+// that cloud's index between frames, so give each set a second instance beyond the camera's range.
+function keepIndex(mod) {
+  const tree = mod.node_group = mod.node_group.copy();
+  const links = () => [...tree.links.values()];
+  // A set never reads the subject's frames. Left in place, their clock marks the set as animated.
+  const roleSwitches = links().filter(l => l.from_node.type === 'GROUP_INPUT' &&
+    l.from_socket.name === 'Use Subject Frames' && l.to_node.bl_idname === 'GeometryNodeSwitch')
+    .map(l => l.to_node.name);
+  for (const name of roleSwitches)
+    for (const link of [...tree.nodes.get(name).inputs['True'].links]) tree.links.remove(link);
+  const end = tree.nodes.values().find(n => n.type === 'GROUP_OUTPUT').name;
+  const used = new Set([end]);
+  for (const name of used)
+    for (const link of links()) if (link.to_node.name === name) used.add(link.from_node.name);
+  // Removing a node can invalidate handles to the others, so look each one up by name.
+  const clocks = [...tree.nodes.values()].filter(n => n.bl_idname === 'GeometryNodeInputSceneTime')
+    .map(n => n.name).filter(name => !used.has(name));
+  for (const name of clocks) tree.nodes.remove(tree.nodes.get(name));
+  const output = tree.nodes.get(end);
+  const whole = tree.nodes.new('GeometryNodeGeometryToInstance');
+  const line = tree.nodes.new('GeometryNodeMeshLine');
+  line.inputs['Count'].default_value = 2;
+  line.inputs['Offset'].default_value = [0, 0, 1e7];
+  const place = tree.nodes.new('GeometryNodeInstanceOnPoints');
+  tree.links.new(output.inputs['Geometry'].links[0].from_socket, whole.inputs[0]);
+  tree.links.new(line.outputs['Mesh'], place.inputs['Points']);
+  tree.links.new(whole.outputs[0], place.inputs['Instance']);
+  tree.links.new(place.outputs['Instances'], output.inputs['Geometry']);
+}
+for (const obj of set) keepIndex(obj.modifiers.get('Cloud Points'));
+r.use_persistent_data = true;
 await ba.render.sequence({...settings, out_dir: params.root + '/combined'});
+r.use_persistent_data = false;
 for (const obj of set) obj.hide_render = true;
 function isolate(tree, reflected) {
   const original = tree.links.values().find(l => l.from_node.type === 'GROUP_INPUT' &&

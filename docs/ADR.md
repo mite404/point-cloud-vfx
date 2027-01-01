@@ -104,6 +104,16 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 - Status: Implemented. On the M4 Pro, a third session saved about 2 of 60 seconds, within the
   variation between runs, and raised peak memory from 5.8 to 6.3 GiB.
 
+## Keep the set's ray index between coverage frames
+
+- Decision: Coverage draws each set cloud as two instances, one beyond the camera's range, and keeps
+  Cycles' render data between frames.
+- Why: Cycles indexed the whole cloud again on every frame because the subject changed. It keeps a
+  separate index only for geometry with more than one instance.
+- Consequence: A static set is indexed once. A set the artist animates is still indexed per frame. A
+  pixel's colour can shift by one level, but hole counts on Take A did not change.
+- Status: Implemented for coverage. The guide still indexes the whole cloud for every render.
+
 ## Record ComfyUI submission before sending the prompt
 
 - Decision: Save the client job ID before submission and the prompt ID before checking status.
