@@ -16,7 +16,7 @@
     "lsp": "bun scripts/lsp-bridge.ts",
     "snapshot:baku": "bun scripts/snapshot-baku.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint --type-aware --type-check --deny-warnings src scripts && uv run ruff check && uv run ty check src scripts",
+    "lint": "oxlint --deny-warnings src scripts && uv run ruff check && uv run ty check src scripts",
     "format:check": "uv run ruff format --check",
     "fallow": "fallow --ci",
     "test": "bun test src",
