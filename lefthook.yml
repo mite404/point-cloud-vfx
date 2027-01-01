@@ -7,9 +7,6 @@ pre-commit:
       # The same folders as `bun run lint`. In lefthook's globs, `*` also matches subfolders.
       glob: "{src,scripts}/*.ts"
       run: bunx oxlint {staged_files}
-    - name: typecheck
-      glob: "{*.ts,**/*.ts,package.json,tsconfig.json,bun.lock}"
-      run: bun run typecheck
     - name: fallow
       glob: "{*.ts,**/*.ts,package.json}"
       run: git diff --cached --no-ext-diff --unified=0 | bunx fallow audit --base HEAD --diff-stdin

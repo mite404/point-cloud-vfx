@@ -1,0 +1,5 @@
+{
+  "end": [
+    { "name": "fallow", "cmd": "bunx fallow audit --quiet", "whole": true }
+  ]
+}
