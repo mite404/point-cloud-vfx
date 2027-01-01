@@ -295,7 +295,7 @@ const masksVersion = 1;
 const cloudVersion = 1;
 const sceneVersion = 9;
 const coverageVersion = 3;
-const guideVersion = 6;
+const guideVersion = 7;
 const pairVersion = 3;
 const checkpointName = (frame: number) => `${String(frame).padStart(5, "0")}.json`;
 const generationFrame = (frame: number) => `frames/${String(frame).padStart(5, "0")}.png`;

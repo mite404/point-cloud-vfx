@@ -902,9 +902,10 @@ renders all four passes from the same samples in one Cycles render per frame. Th
 also compares 0.75×, 1× and 1.5× the approved point radii. Compare the hole share with the share of
 partially covered pixels as a measure of edge softness. The comparison does not change the radius.
 
-Two confined Blender sessions share the frames. Each splits and saves one frame while it renders the
-next, so frames can finish out of order. Each session holds the whole cloud in memory. After a
-cancel, frames already rendering are saved before the runner stops.
+Two confined Blender sessions share the frames in batches of up to nine. Each splits and saves one
+batch while it renders the next, so frames can finish out of order. Each session holds the whole
+cloud in memory. A cancel waits for the batches already rendering, and resume renders any of their
+frames that were not saved.
 
 The runner checks frame hashes on resume and rerenders missing or damaged frames in the same
 input-hash store. Open `preview.mp4` beside the result for a numbered 24 fps review clip. It is a

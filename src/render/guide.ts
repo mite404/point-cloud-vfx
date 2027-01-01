@@ -1,7 +1,7 @@
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { reviewedScriptSettings, withReviewedScene } from "../scene/coverage.ts";
+import { keepIndex, reviewedScriptSettings, withReviewedScene } from "../scene/coverage.ts";
 import { probeCommand } from "../subprocess.ts";
 
 const byte = z.int().min(0).max(255);
@@ -31,8 +31,9 @@ export const guideCamera = z.object({
 });
 
 const render = `
+${keepIndex}
 const s = C.scene, r = s.render;
-s.frame_set(params.frame);
+s.frame_set(params.frames[0]);
 const work = D.objects.get('Working Camera');
 if (work?.name !== s.camera?.name) throw new Error('Expected the approved Working Camera');
 if (params.camera) {
@@ -84,9 +85,12 @@ if (params.setup) {
   const groups = new Set();
   const mirrors = new Set();
   for (const obj of s.objects) {
-    const group = obj.modifiers.get('Cloud Points')?.node_group;
-    if (group?.interface.items_tree.get('Use Subject Frames')) groups.add(group.name);
-    else if (obj.type !== 'CAMERA') obj.hide_render = true;
+    const mod = obj.modifiers.get('Cloud Points');
+    const role = mod?.node_group?.interface.items_tree.get('Use Subject Frames');
+    if (role) {
+      if (!mod.properties.inputs[role.identifier].value) keepIndex(mod);
+      groups.add(mod.node_group.name);
+    } else if (obj.type !== 'CAMERA') obj.hide_render = true;
   }
   for (const name of groups) {
     const group = D.node_groups.get(name);
@@ -147,30 +151,39 @@ r.image_settings.media_type = 'MULTI_LAYER_IMAGE';
 r.image_settings.color_depth = '32';
 // The split reads and deletes these files at once, so compressing them only costs time.
 r.image_settings.exr_codec = 'NONE';
-r.filepath = params.path;
 if (params.setup) return { layer: layer.name, scales };
 const bpy = await import('bpy');
-if (![...bpy.ops.render.render({write_still:true})].includes('FINISHED'))
-  throw new Error('Guide render did not finish');
+const { Matrix } = await import('mathutils');
+// Cycles keeps the set's ray index only within one animation render.
+r.use_persistent_data = true;
+s.frame_start = params.frames[0];
+s.frame_end = params.frames.at(-1);
+s.frame_step = 1;
+function renderFrames(path) {
+  r.filepath = path;
+  if (![...bpy.ops.render.render({animation: true})].includes('FINISHED'))
+    throw new Error('Guide render did not finish');
+}
+renderFrames(params.path);
 // A multisample AOV can average two point centres into a surface that does not exist.
 if (params.radius === 1 && !params.camera) {
   const layerSamples = layer.samples;
   s.cycles.samples = 1;
   layer.samples = 1;
-  r.filepath = params.samplePath;
-  if (![...bpy.ops.render.render({write_still:true})].includes('FINISHED'))
-    throw new Error('Repair correspondence render did not finish');
+  renderFrames(params.samplePath);
   layer.samples = layerSamples;
 }
-const camera = work.evaluated_get(C.evaluated_depsgraph_get());
-if (camera.data.type !== 'PERSP') return null;
-const frame = [...camera.data.view_frame({scene:s})];
-const x = frame.map(p => p[0] / -p[2]), y = frame.map(p => p[1] / -p[2]);
-const { Matrix } = await import('mathutils');
-return {
-  rays: [Math.min(...x), Math.max(...x), Math.min(...y), Math.max(...y)],
-  worldFromCamera: [...Matrix(camera.matrix_world).normalized()].map(row => [...row]),
-};
+return params.frames.map(number => {
+  s.frame_set(number);
+  const camera = work.evaluated_get(C.evaluated_depsgraph_get());
+  if (camera.data.type !== 'PERSP') return null;
+  const frame = [...camera.data.view_frame({scene:s})];
+  const x = frame.map(p => p[0] / -p[2]), y = frame.map(p => p[1] / -p[2]);
+  return {
+    rays: [Math.min(...x), Math.max(...x), Math.min(...y), Math.max(...y)],
+    worldFromCamera: [...Matrix(camera.matrix_world).normalized()].map(row => [...row]),
+  };
+});
 `;
 
 /** Frame-store filenames in hash order, including the radius comparison for frame one. */
@@ -215,6 +228,21 @@ async function splitPasses(frame: number, ...args: string[]) {
 
 // Blender sessions at once. Each one holds the whole cloud, so another costs up to 3.3 GB.
 const sessions = 2;
+// Raw passes take 96 bytes per pixel. Each session can hold two batches of them on disk.
+const batchBytes = 2e9;
+
+// Cycles indexes the set twice per batch, whatever its length. A longer batch makes cancel slower.
+function batches(frames: number[], replay: boolean, pixels: number) {
+  const size = replay ? 1 : Math.min(9, Math.floor(batchBytes / (96 * pixels)));
+  const result: number[][] = [];
+  for (const frame of frames) {
+    const last = result.at(-1);
+    // Frame one renders alone, because it repeats at other radii.
+    if (last && last[0] !== 1 && last.length < size && last.at(-1) === frame - 1) last.push(frame);
+    else result.push([frame]);
+  }
+  return result;
+}
 
 /** Renders only requested frames and hands off each complete frame while later ones render.
  * Frames can finish out of order, and `onFrame` can run for two frames at once.
@@ -234,19 +262,20 @@ export async function renderGuide(
   onFrame: (frame: number) => Promise<void>,
 ) {
   const configured = join(root, "guide.blend");
-  const params = (frame: number, radius: number) => ({
-    frame,
+  const params = (batch: number[], radius: number) => ({
+    frames: batch,
     radius,
     plate,
     percentage,
-    camera: replay?.frames[frame - 1],
+    // A replayed camera has no animation, so its batches hold one frame.
+    camera: replay?.frames[batch[0]! - 1],
     aspect: replay?.aspect,
   });
   const configure = async (call: Session) => {
     const setup = await call("script_run", {
       ...reviewedScriptSettings,
       code: render,
-      params: { ...params(frames[0]!, 1), path: join(root, "raw.exr"), setup: true },
+      params: { ...params([frames[0]!], 1), setup: true },
       post: { save: configured },
     });
     return z
@@ -258,31 +287,40 @@ export async function renderGuide(
       })
       .parse(setup).result;
   };
-  const renderFrame = async (call: Session, frame: number, scales: [string, string][]) => {
-    const label = String(frame).padStart(5, "0");
-    const renders = [];
-    for (const radius of frame === 1 && !replay ? [0.75, 1, 1.5] : [1]) {
-      const path = join(root, `${label}-raw-${radius}.exr`);
-      const samplePath = join(root, `${label}-sample.exr`);
+  const renderBatch = async (call: Session, batch: number[], scales: [string, string][]) => {
+    const renders: { radius: number; cameras: z.core.util.JSONType[] }[] = [];
+    for (const radius of batch[0] === 1 && !replay ? [0.75, 1, 1.5] : [1]) {
       const reply = await call("script_run", {
         ...reviewedScriptSettings,
         code: render,
-        params: { ...params(frame, radius), path, samplePath, scales },
-        timeout_ms: 300_000,
+        params: {
+          ...params(batch, radius),
+          // Blender writes the frame number over the hashes.
+          path: join(root, `#####-raw-${radius}.exr`),
+          samplePath: join(root, "#####-sample.exr"),
+          scales,
+        },
+        timeout_ms: 300_000 * batch.length,
       });
-      const { result: camera } = z.object({ result: z.json() }).parse(reply);
-      renders.push({ radius, path, samplePath, camera });
+      const { result: cameras } = z
+        .object({ result: z.array(z.json()).length(batch.length) })
+        .parse(reply);
+      renders.push({ radius, cameras });
     }
-    return renders;
+    return batch.map((frame, index) => ({
+      frame,
+      renders: renders.map(({ radius, cameras }) => ({ radius, camera: cameras[index]! })),
+    }));
   };
   const finishFrame = async (
-    frame: number,
     layer: string,
-    renders: Awaited<ReturnType<typeof renderFrame>>,
+    { frame, renders }: Awaited<ReturnType<typeof renderBatch>>[number],
   ) => {
     const label = String(frame).padStart(5, "0");
+    const samplePath = join(root, `${label}-sample.exr`);
     const variants = [];
-    for (const { radius, path, samplePath, camera } of renders) {
+    for (const { radius, camera } of renders) {
+      const path = join(root, `${label}-raw-${radius}.exr`);
       const output = [
         join(root, label),
         samplePath,
@@ -297,15 +335,19 @@ export async function renderGuide(
       );
       if (radius === 1) await writeFile(join(root, `${label}-camera.json`), JSON.stringify(camera));
       variants.push({ factor: radius, ...stats });
+      await rm(path);
     }
+    await rm(samplePath, { force: true });
     if (renders.length > 1)
       await writeFile(join(root, "00001-radius.json"), JSON.stringify({ frame, variants }));
-    for (const { path, samplePath } of renders)
-      await Promise.all([path, samplePath].map((file) => rm(file, { force: true })));
     await onFrame(frame);
   };
+  const finishBatch = async (layer: string, batch: Awaited<ReturnType<typeof renderBatch>>) => {
+    for (const rendered of batch) await finishFrame(layer, rendered);
+  };
 
-  const queue = [...frames];
+  const pixels = plate.width * plate.height * (percentage / 100) ** 2;
+  const queue = batches(frames, Boolean(replay), pixels);
   let ready: ReturnType<typeof configure> | undefined;
   const work = async (call: Session) => {
     const { layer, scales } = await (ready ??= configure(call));
@@ -318,11 +360,11 @@ export async function renderGuide(
     });
     let finishing = Promise.resolve();
     try {
-      for (let frame = queue.shift(); frame !== undefined; frame = queue.shift()) {
-        const renders = await renderFrame(call, frame, scales);
+      for (let batch = queue.shift(); batch; batch = queue.shift()) {
+        const rendered = await renderBatch(call, batch, scales);
         await finishing;
-        finishing = finishFrame(frame, layer, renders);
-        // A failure surfaces at the next await. Until then, no session may start another frame.
+        finishing = finishBatch(layer, rendered);
+        // A failure surfaces at the next await. Until then, no session may start another batch.
         finishing.catch(() => (queue.length = 0));
       }
     } finally {
@@ -330,7 +372,7 @@ export async function renderGuide(
     }
   };
   const results = await Promise.allSettled(
-    Array.from({ length: Math.min(sessions, frames.length) }, () =>
+    Array.from({ length: Math.min(sessions, queue.length) }, () =>
       withReviewedScene(root, work).catch((error: unknown) => {
         queue.length = 0;
         throw error;

@@ -95,12 +95,11 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
 
 ## Render the guide in two Blender sessions
 
-- Decision: Two confined sessions share the frame queue. Each saves one frame while it renders the
-  next.
-- Why: Cycles rebuilds its ray index over the whole cloud for every render, and Baku 0.7.5 does not
-  keep it between frames. Building it leaves cores idle, and Blender also waited on every save.
+- Decision: Two confined sessions share the queue of frame batches. Each saves one batch while it
+  renders the next.
+- Why: Building the ray index leaves cores idle, and Blender also waited on every save.
 - Consequence: Frames finish out of order, so each checkpoint stands alone. Memory doubles. A failed
-  frame stops both sessions from starting another.
+  frame stops both sessions from starting another batch.
 - Status: Implemented. On the M4 Pro, a third session saved about 2 of 60 seconds, within the
   variation between runs, and raised peak memory from 5.8 to 6.3 GiB.
 
@@ -112,7 +111,18 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
   separate index only for geometry with more than one instance.
 - Consequence: A static set is indexed once. A set the artist animates is still indexed per frame. A
   pixel's colour can shift by one level, but hole counts on Take A did not change.
-- Status: Implemented for coverage. The guide still indexes the whole cloud for every render.
+- Status: Implemented for coverage. The guide does the same within each batch of frames.
+
+## Render the guide in short animation batches
+
+- Decision: Each guide session renders up to nine frames as one animation, once for the picture and
+  once for the repair points, with the set drawn as two instances.
+- Why: Cycles indexed the whole cloud twice per frame. It keeps the set's index only within one
+  animation render.
+- Consequence: A batch renders fully before its frames are saved, so a cancel or crash can lose up
+  to two batches per session. Large frames use shorter batches to limit disk use. Colours can shift
+  by a few levels in a few pixels, so old guides need a new approval.
+- Status: Implemented. Frame one and the Vista4D check still render one frame at a time.
 
 ## Record ComfyUI submission before sending the prompt
 

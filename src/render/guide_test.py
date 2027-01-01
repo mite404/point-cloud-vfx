@@ -33,6 +33,9 @@ camera.rotation_euler = [Math.PI/2, 0, 0];
 camera.data.lens = 36;
 camera.data.shift_x = camera.data.shift_y = 0;
 if (params.width) s.render.resolution_x = params.width;
+// Saved playback settings must not skip a guide frame.
+s.frame_start = 3;
+s.frame_step = 2;
 if (params.boundary) {
   s.cycles.use_layer_samples = 'USE';
   s.view_layers.values().find(v => v.use).samples = 8;
