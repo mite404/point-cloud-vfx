@@ -101,7 +101,8 @@ The first entries come from the [setup thread][setup] and the PRD it implements.
   keep it between frames. Building it leaves cores idle, and Blender also waited on every save.
 - Consequence: Frames finish out of order, so each checkpoint stands alone. Memory doubles. A failed
   frame stops both sessions from starting another.
-- Status: Implemented. More sessions would go faster on a large CPU, at up to 3.3 GB each.
+- Status: Implemented. On the M4 Pro, a third session saved about 2 of 60 seconds, within the
+  variation between runs, and raised peak memory from 5.8 to 6.3 GiB.
 
 ## Record ComfyUI submission before sending the prompt
 
